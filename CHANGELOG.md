@@ -23,6 +23,10 @@ therefore cannot see pre-releases.
   to the repository owner, and adds to that issue while it remains open, so
   the failure that would let the archive expire reaches a person instead of
   staying a red run nobody looks at.
+- CI now verifies the APT repository the way apt consumes it: it backfills
+  the real release assets, builds a signed copy, runs the pre-publish
+  verify gate, and drives `apt-get update` against the result in an
+  isolated apt root, so a repository apt cannot use fails at PR time.
 
 ### Changed
 
@@ -48,6 +52,16 @@ therefore cannot see pre-releases.
   release whose assets fail verification is skipped with a warning instead of
   blocking a new release or failing the same refresh every week, while the
   newest release is still required: if it cannot be produced the run fails.
+- The weekly APT refresh no longer fails on releases whose `SHA256SUMS`
+  records `./name`, the form `sha256sum ./*.deb` writes. v0.3.1's manifest
+  names `./appector_0.3.1_all.deb`, which the backfill refused as
+  unverifiable even though `sha256sum --check` accepted it, so the newest
+  release could not be published and the metadata was never re-signed.
+- `apt update` no longer prints "Skipping acquire … doesn't support
+  architecture 'amd64'": the repository now lists `Architectures: all amd64`
+  and publishes `main/binary-amd64/Packages` as a copy of the `all` index, so
+  an amd64 host acquires an index for its architecture instead of being warned
+  that the repository does not support it.
 
 ## [0.3.1] - 2026-11-15
 

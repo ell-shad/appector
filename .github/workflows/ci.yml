@@ -73,6 +73,8 @@ jobs:
           shellcheck scripts/generate-apt-signing-key.sh
           sh -n scripts/report-refresh-failure.sh
           shellcheck scripts/report-refresh-failure.sh
+          sh -n scripts/check-apt-repository.sh
+          shellcheck scripts/check-apt-repository.sh
 
       - name: Build and inspect Debian package
         run: |
@@ -97,10 +99,34 @@ jobs:
           test -f apt-repo/dists/stable/Release
           test -f apt-repo/dists/stable/main/binary-all/Packages
           test -f apt-repo/dists/stable/main/binary-all/Packages.gz
+          # Every architecture Release advertises must ship an index, or apt
+          # prints "Skipping acquire ... doesn't support architecture
+          # 'amd64'" on amd64 hosts (issue #30).
+          test -f apt-repo/dists/stable/main/binary-amd64/Packages
+          test -f apt-repo/dists/stable/main/binary-amd64/Packages.gz
+          grep -q '^Architectures: all amd64$' apt-repo/dists/stable/Release
           test -f "$(find apt-repo/pool -name '*.deb' -print -quit)"
           # No signing key exists in CI. The release workflow is what must
           # produce signatures; publishing unsigned metadata would be
           # rejected by apt, so it is guarded there instead.
+
+      - name: Backfill real release assets into the pool
+        # Guards issue #29: the weekly refresh refuses the newest release if
+        # its SHA256SUMS does not list its package. The manifests written by
+        # `sha256sum ./*.deb` record `./name`; running against the real
+        # releases proves the backfill accepts them.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p backfilled
+          BACKFILL_LENIENT=1 sh ./scripts/fetch-release-debs.sh backfilled
+          test -n "$(find backfilled -maxdepth 1 -name 'appector_*.deb' -print -quit)"
+
+      - name: Verify the repository the way apt consumes it
+        # Builds a signed copy, runs the same verify gate the publish
+        # workflow runs, then drives a real apt client against it in an
+        # isolated apt root: no root, no host apt state.
+        run: sh ./scripts/check-apt-repository.sh
 
   # The main job runs the suite with actions/setup-python's Python, which
   # cannot import the system python3-gi — so every GTK-dependent test

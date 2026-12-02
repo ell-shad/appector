@@ -23,7 +23,14 @@ BUILD_SCRIPT = REPO_ROOT / "scripts" / "build-apt-repo.sh"
 SUITE = "stable"
 COMPONENT = "main"
 ARCHITECTURE = "all"
+# The index is scanned for `all`; every native target apt asks for by default
+# must also be listed in Release and ship an index, or apt prints
+# "Skipping acquire ... doesn't support architecture 'amd64'".
+NATIVE_ARCHITECTURE = "amd64"
+ARCHITECTURES = f"{ARCHITECTURE} {NATIVE_ARCHITECTURE}"
 MAIN_DIR = Path("main") / "a" / "appector"
+
+HAVE_APT_GET = shutil.which("apt-get") is not None
 
 HAVE_SCANPACKAGES = shutil.which("dpkg-scanpackages") is not None
 HAVE_DPKG_DEB = shutil.which("dpkg-deb") is not None
@@ -143,7 +150,7 @@ class AptRepositoryLayoutTests(unittest.TestCase):
         self.assertEqual(fields.get("Origin"), "Appector")
         self.assertEqual(fields.get("Suite"), SUITE)
         self.assertEqual(fields.get("Codename"), SUITE)
-        self.assertEqual(fields.get("Architectures"), ARCHITECTURE)
+        self.assertEqual(fields.get("Architectures"), ARCHITECTURES)
         self.assertEqual(fields.get("Components"), COMPONENT)
         self.assertTrue(fields.get("Date"), "Release must carry a Date")
 
@@ -188,17 +195,23 @@ class AptRepositoryLayoutTests(unittest.TestCase):
         """A new index added without a Release entry would be ignored."""
         _, checksums = parse_release(self._release_text())
         listed = {relative for _, _, relative in checksums}
-        binary_dir = (
-            self.output / "dists" / SUITE / COMPONENT / f"binary-{ARCHITECTURE}"
-        )
-        # Files only, recursively: by-hash/SHA256/<digest> index copies are
-        # files under a directory, and directories themselves are not
-        # checksum entries.
-        on_disk = {
-            f"{COMPONENT}/binary-{ARCHITECTURE}/{path.relative_to(binary_dir)}"
-            for path in binary_dir.rglob("*")
-            if path.is_file()
-        }
+        # Files only, recursively, from every architecture apt may acquire:
+        # by-hash/SHA256/<digest> index copies are files under a directory,
+        # and directories themselves are not checksum entries.
+        on_disk = set()
+        for architecture in ARCHITECTURES.split():
+            binary_dir = (
+                self.output
+                / "dists"
+                / SUITE
+                / COMPONENT
+                / f"binary-{architecture}"
+            )
+            on_disk.update(
+                f"{COMPONENT}/binary-{architecture}/{path.relative_to(binary_dir)}"
+                for path in binary_dir.rglob("*")
+                if path.is_file()
+            )
         self.assertEqual(on_disk, listed)
 
     def test_packages_filename_is_pool_relative(self):
@@ -254,6 +267,44 @@ class AptRepositoryLayoutTests(unittest.TestCase):
                         if line.startswith(f"{name}: ")
                     )[name],
                 )
+
+    def test_every_advertised_architecture_ships_the_all_index(self):
+        """apt asks for `main/binary-amd64` on amd64; if only `binary-all` is
+        shipped it prints "doesn't support architecture 'amd64'" (issue #30).
+
+        The packages are `Architecture: all`, so the native target's index is
+        a copy of `binary-all`; apt accepts an `all` package in it and the
+        pool stays a single set of files.
+        """
+        all_index = (
+            self.output
+            / "dists"
+            / SUITE
+            / COMPONENT
+            / f"binary-{ARCHITECTURE}"
+            / "Packages"
+        ).read_text()
+        for architecture in ARCHITECTURES.split():
+            for name in ("Packages", "Packages.gz"):
+                with self.subTest(architecture=architecture, index=name):
+                    path = (
+                        self.output
+                        / "dists"
+                        / SUITE
+                        / COMPONENT
+                        / f"binary-{architecture}"
+                        / name
+                    )
+                    self.assertTrue(
+                        path.is_file(),
+                        f"Release lists {architecture} but {name} is missing",
+                    )
+                    if name == "Packages":
+                        self.assertEqual(
+                            path.read_text(),
+                            all_index,
+                            f"binary-{architecture} must serve the same index",
+                        )
 
     def test_unsigned_build_warns_and_emits_no_signatures(self):
         self.assertFalse(
@@ -432,6 +483,24 @@ class ReleaseBackfillTests(unittest.TestCase):
             "the released package must reach the pool",
         )
 
+    def test_a_manifest_of_dot_slash_names_is_accepted(self):
+        """The release workflow writes `sha256sum ./*.deb`, so the manifest
+        records `./name`. `sha256sum --check` accepts that form, so the
+        backfill must count it as "listed" (issue #29: v0.3.1's manifest
+        names `./appector_0.3.1_all.deb` and the newest release was refused
+        as unverifiable)."""
+        deb = self.assets / "appector_0.3.0_all.deb"
+        (self.assets / "SHA256SUMS").write_text(
+            f"{hashlib.sha256(deb.read_bytes()).hexdigest()}  "
+            "./appector_0.3.0_all.deb\n"
+        )
+        result = self._run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(
+            (self.output / "appector_0.3.0_all.deb").is_file(),
+            "a `./` manifest entry must not block a valid release",
+        )
+
     def test_asset_that_does_not_match_its_checksum_is_rejected(self):
         (self.assets / "SHA256SUMS").write_text(
             "0" * 64 + "  appector_0.3.0_all.deb\n"
@@ -599,6 +668,94 @@ class AptRepositoryBuildFailureTests(unittest.TestCase):
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("not found", result.stderr)
+
+
+@unittest.skipUnless(
+    HAVE_SCANPACKAGES and HAVE_DPKG_DEB and HAVE_APT_GET,
+    "dpkg-dev, dpkg and apt-get are required",
+)
+class AptClientBehaviourTests(unittest.TestCase):
+    """What apt itself does with the repository, in an isolated apt root.
+
+    The layout can be internally consistent and still print
+    "Skipping acquire ... doesn't support architecture 'amd64'" on every
+    update (issue #30), so that notice is checked against a real apt rather
+    than only against the file layout.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        if shutil.which("apt-cache") is None:
+            raise unittest.SkipTest("apt-cache is required")
+        cls._scratch = tempfile.TemporaryDirectory()
+        root = Path(cls._scratch.name)
+        cls.dist = root / "dist"
+        cls.dist.mkdir()
+        build_test_package(cls.dist)
+        cls.output = root / "apt-repo"
+        result = subprocess.run(
+            ["sh", str(BUILD_SCRIPT), str(cls.dist), str(cls.output)],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            raise unittest.SkipTest(
+                f"build-apt-repo.sh failed: {result.stderr.strip()[-400:]}"
+            )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._scratch.cleanup()
+
+    def _apt_root(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        for directory in (
+            root / "etc/apt/sources.list.d",
+            root / "var/lib/apt/lists/partial",
+            root / "var/cache/apt/archives/partial",
+            root / "var/lib/dpkg",
+        ):
+            directory.mkdir(parents=True)
+        (root / "var/lib/dpkg/status").write_text("")
+        (root / "etc/apt/sources.list.d/appector.list").write_text(
+            f"deb [trusted=yes] file://{self.output} {SUITE} {COMPONENT}\n"
+        )
+        return root
+
+    def _apt(self, root, command, *arguments):
+        return subprocess.run(
+            [
+                command,
+                "-o", f"Dir={root}",
+                "-o", "Debug::NoLocking=1",
+                "-o", "APT::Get::List-Cleanup=0",
+                *arguments,
+            ],
+            capture_output=True,
+            text=True,
+        )
+
+    def test_apt_update_fetches_every_advertised_architecture(self):
+        root = self._apt_root()
+        result = self._apt(root, "apt-get", "update")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        combined = result.stdout + result.stderr
+        self.assertNotIn(
+            "doesn't support architecture",
+            combined,
+            "apt must not warn that the repository has no amd64 index",
+        )
+        self.assertNotIn("Skipping acquire", combined)
+        for architecture in ARCHITECTURES.split():
+            self.assertIn(f"stable/main {architecture} Packages", combined)
+
+    def test_apt_cache_sees_the_package(self):
+        root = self._apt_root()
+        self.assertEqual(self._apt(root, "apt-get", "update").returncode, 0)
+        policy = self._apt(root, "apt-cache", "policy", "appector")
+        self.assertEqual(policy.returncode, 0, policy.stderr)
+        self.assertIn("appector", policy.stdout)
 
 
 @unittest.skipUnless(HAVE_DPKG_DEB, "dpkg-deb is required")
