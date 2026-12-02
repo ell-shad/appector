@@ -11,8 +11,8 @@ Status legend: ⬜ not started · 🟡 in progress · ✅ done · ⛔ blocked
 
 | Issue | Title | Root cause | Code fix | Test | Deploy | Close |
 |---|---|---|---|---|---|---|
-| [#29](https://github.com/ell-shad/appector/issues/29) | APT repository refresh failed | `listed()` rejects `sha256sum ./*.deb` manifests written as `./name`, so the newest release (v0.3.1) is refused as unverifiable and the weekly refresh never re-signs | ✅ | ✅ | ⬜ | ⬜ |
-| [#30](https://github.com/ell-shad/appector/issues/30) | Error When Fetching Updates From Terminal | The repository only shipped `binary-all` and `Architectures: all`, so amd64 apt prints "Skipping acquire … doesn't support architecture 'amd64'" | ✅ | ✅ | ⬜ | ⬜ |
+| [#29](https://github.com/ell-shad/appector/issues/29) | APT repository refresh failed | `listed()` rejects `sha256sum ./*.deb` manifests written as `./name`, so the newest release (v0.3.1) is refused as unverifiable and the weekly refresh never re-signs | ✅ | ✅ | ✅ | ✅ closed |
+| [#30](https://github.com/ell-shad/appector/issues/30) | Error When Fetching Updates From Terminal | The repository only shipped `binary-all` and `Architectures: all`, so amd64 apt prints "Skipping acquire … doesn't support architecture 'amd64'" | ✅ | ✅ | ✅ | 🟡 awaiting reporter confirmation |
 
 Both issues must be fixed **in that order**: #29 restores the ability to
 re-sign and publish fresh metadata, and #30 then changes what that metadata
@@ -58,20 +58,20 @@ tag equals `$newest_tag`.
 | M2 | Fix `listed()` to accept `./name` (and `*name`) | ✅ | `scripts/fetch-release-debs.sh` |
 | M3 | Regression test for a `./` manifest on the newest release | ✅ | `ReleaseBackfillTests.test_a_manifest_of_dot_slash_names_is_accepted` |
 | M4 | Harden manifest generation to bare basenames | ✅ | `.github/workflows/release.yml` (`sha256sum *.deb`) |
-| M5 | Land the changes and re-run the refresh | ⬜ | `gh workflow run "Publish APT repository" --ref main -f refresh=true` |
-| M6 | Verify a re-signed, non-expired archive; close issue #29 | ⬜ | See acceptance criteria |
+| M5 | Land the changes and re-run the refresh | ✅ | PR #31 merged; refresh run [46890085823](https://github.com/ell-shad/appector/actions/runs/46890085823) green |
+| M6 | Verify a re-signed, non-expired archive; close issue #29 | ✅ | `Valid-Until: Fri, 01 Jan 2027`; signed `apt-get update` against the live repo succeeds; issue closed |
 
 ### Acceptance criteria
 
-- [ ] `gh workflow run "Publish APT repository" --ref main -f refresh=true`
+- [x] `gh workflow run "Publish APT repository" --ref main -f refresh=true`
       succeeds through **Re-sign the repository metadata**, **Verify the
       repository before publishing**, and **Publish to GitHub Pages**.
-- [ ] `https://ell-shad.github.io/appector/dists/stable/InRelease` verifies
+- [x] `https://ell-shad.github.io/appector/dists/stable/InRelease` verifies
       against `apt/keys/appector-archive-keyring.asc` and carries a
       `Valid-Until` at least ~30 days out.
-- [ ] `appector_0.3.1_all.deb` is present in
+- [x] `appector_0.3.1_all.deb` is present in
       `pool/main/a/appector/` and listed in `main/binary-all/Packages`.
-- [ ] Issue #29 is closed with a link to the successful run.
+- [x] Issue #29 is closed with a link to the successful run.
 
 ### Verification
 
@@ -111,20 +111,22 @@ symptom.)
 | M3 | Verify Release checksums cover every advertised target | ✅ | `test_every_index_file_present_is_checksummed` (now walks every `binary-*`) |
 | M4 | Regression test that every advertised architecture ships the index | ✅ | `test_every_advertised_architecture_ships_the_all_index` |
 | M5 | apt-level test: no notice, index fetched, package visible | ✅ | `AptClientBehaviourTests` (real `apt-get update` + `apt-cache policy` in an isolated apt root) |
-| M6 | Land the changes and re-run the refresh | ⬜ | `gh workflow run "Publish APT repository" --ref main -f refresh=true` |
-| M7 | Verify on Debian 13 `amd64`; close issue #30 | ⬜ | See acceptance criteria |
+| M6 | Land the changes and re-run the refresh | ✅ | PR #31 merged; refresh run [46890085823](https://github.com/ell-shad/appector/actions/runs/46890085823) green; live repo now serves `binary-amd64` |
+| M7 | Verify on Debian 13 `amd64`; close issue #30 | 🟡 | Verified against the live repo from this machine (apt fetches `stable/main amd64 Packages`, zero architecture notices); awaiting the reporter's Debian 13 confirmation |
 
 ### Acceptance criteria
 
-- [ ] `Release`/`InRelease` carry `Architectures: all amd64`.
-- [ ] `https://ell-shad.github.io/appector/dists/stable/main/binary-amd64/Packages`
+- [x] `Release`/`InRelease` carry `Architectures: all amd64`.
+- [x] `https://ell-shad.github.io/appector/dists/stable/main/binary-amd64/Packages`
       returns 200 and lists the same `Architecture: all` packages as
       `binary-all`.
-- [ ] `scripts/verify-apt-repo.sh` passes (Release checksums cover
+- [x] `scripts/verify-apt-repo.sh` passes (Release checksums cover
       `binary-amd64` and its `by-hash` copies).
 - [ ] On Debian 13 `amd64`, `apt-get update` no longer prints
       `Skipping acquire … doesn't support architecture 'amd64'`, and
-      `apt-get install appector` still works.
+      `apt-get install appector` still works. *(Verified on the live repo
+      from this machine; the reporter has been asked to confirm on Debian
+      13.8.0.)*
 - [ ] Issue #30 is closed with a link to the successful run.
 
 ### Verification
@@ -142,7 +144,8 @@ apt-cache policy appector
 
 ## Current state and next actions
 
-Implemented on branch `fix/apt-repository-issues`:
+Merged to `main` in [PR #31](https://github.com/ell-shad/appector/pull/31)
+(commit `31be672`, merge `6daae1f`); CI green on the branch and on `main`:
 
 - `scripts/fetch-release-debs.sh` — `listed()` now strips a leading `*` and a
   leading `./` before comparing a manifest entry to the package basename.
@@ -162,9 +165,16 @@ Implemented on branch `fix/apt-repository-issues`:
   backfill of the **real** GitHub release assets (which is what exposes the
   `./name` manifest of v0.3.1), alongside the existing lint and unit tests.
 
-Remaining, in order:
+Refresh re-run: [46890085823](https://github.com/ell-shad/appector/actions/runs/46890085823)
+— every step green. Published metadata: `Date: Wed, 02 Dec 2026 13:19:39
++0000`, `Valid-Until: Fri, 01 Jan 2027 13:19:39 +0000`, `Architectures: all
+amd64`, `main/binary-amd64/Packages` → HTTP 200, and a signed `apt-get
+update` against the live repository fetches `stable/main amd64 Packages`
+with zero architecture notices and resolves `appector 0.3.1`.
 
-1. Review and merge the change; close issue #29 only after M5/M6 and issue #30
-   only after M6/M7.
-2. Re-run the refresh, confirm the new `InRelease` and `binary-amd64` are
-   served, then confirm on Debian 13 `amd64` that the notice is gone.
+Remaining:
+
+1. Issue #29 is **closed**.
+2. Issue #30 stays open until the reporter confirms on Debian 13.8.0
+   `amd64` that the notice is gone (comment posted with the evidence);
+   close it once confirmed.
