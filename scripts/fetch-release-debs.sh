@@ -81,9 +81,20 @@ newest_tag=$(head -n 1 "$tags")
 # listed NAME: is NAME named in SHA256SUMS? `sha256sum --check` only proves
 # the files its manifest names, so a package the manifest does not mention
 # would otherwise be served with no provenance at all.
+#
+# The manifest is parsed leniently: `sha256sum` may prefix binary-mode
+# entries with `*` and `sha256sum ./*.deb` writes the path as `./name`. Both
+# forms still verify with `sha256sum --check`, so both must count as "listed"
+# or a release whose manifest merely records the same file the way the release
+# workflow wrote it would be refused as unverifiable.
 listed() {
     awk -v want="$1" '
-        { file = $2; sub(/^\*/, "", file); if (file == want) found = 1 }
+        {
+            file = $2
+            sub(/^\*/, "", file)
+            sub(/^\.\//, "", file)
+            if (file == want) found = 1
+        }
         END { exit(found ? 0 : 1) }
     ' "${download_dir:?}/SHA256SUMS"
 }

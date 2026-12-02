@@ -6,6 +6,8 @@
 #   pool/main/a/appector/appector_<version>_all.deb
 #   dists/stable/main/binary-all/Packages
 #   dists/stable/main/binary-all/Packages.gz
+#   dists/stable/main/binary-amd64/Packages     (a copy of binary-all)
+#   dists/stable/main/binary-amd64/Packages.gz  (a copy of binary-all)
 #   dists/stable/Release
 #   dists/stable/InRelease            (only when a signing key is supplied)
 #   dists/stable/Release.gpg          (only when a signing key is supplied)
@@ -28,8 +30,19 @@ OUTPUT_ROOT=${2:-"$ROOT/apt-repo"}
 
 SUITE=stable
 COMPONENT=main
-ARCHITECTURE=all
 SECTION=utils
+
+# Every released .deb is `Architecture: all`, so the Packages index is
+# scanned for `all` and the pool only ever contains architecture-independent
+# packages. apt nevertheless asks for the host architecture first
+# (`main/binary-amd64/...` on amd64) and prints "Skipping acquire ... doesn't
+# support architecture 'amd64'" when Release does not list it (GitHub issue
+# #30). Publishing each native target as a copy of the `all` index silences
+# that notice without splitting the pool; the packages are still
+# architecture-independent and install on every listed architecture.
+ARCHITECTURE=all
+NATIVE_ARCHITECTURES=amd64
+ARCHITECTURES="$ARCHITECTURE $NATIVE_ARCHITECTURES"
 
 log() { printf '%s\n' "$*" >&2; }
 fail() { log "error: $*"; exit 1; }
@@ -73,6 +86,9 @@ POOL_RETENTION=5
 
 rm -rf "$OUTPUT_ROOT"
 mkdir -p "$POOL_DIR" "$BINARY_DIR"
+for arch in $NATIVE_ARCHITECTURES; do
+    mkdir -p "$DISTS_DIR/$COMPONENT/binary-$arch"
+done
 
 # Retention seeding (S12): when a previous repository snapshot is provided,
 # carry its pool forward so the new index keeps listing the previous releases
@@ -130,10 +146,20 @@ find "$POOL_DIR" -maxdepth 1 -name 'appector_*.deb' -type f -print \
 # -n keeps the source file so the Release checksum can cover it too.
 gzip -9 -n -c "$BINARY_DIR/Packages" > "$BINARY_DIR/Packages.gz"
 
+# apt acquires `main/binary-<arch>` for every architecture listed in Release.
+# The packages are `Architecture: all`, so their index is identical under
+# every native target; copying it (rather than re-scanning) keeps the served
+# contents provably the same as `binary-all`.
+for arch in $NATIVE_ARCHITECTURES; do
+    cp "$BINARY_DIR/Packages" "$DISTS_DIR/$COMPONENT/binary-$arch/Packages"
+    cp "$BINARY_DIR/Packages.gz" "$DISTS_DIR/$COMPONENT/binary-$arch/Packages.gz"
+    log "published binary-$arch index"
+done
+
 # ---------------------------------------------------------------------------
 # Release
 # ---------------------------------------------------------------------------
-python3 - "$OUTPUT_ROOT" "$SUITE" "$COMPONENT" "$ARCHITECTURE" "$SECTION" \
+python3 - "$OUTPUT_ROOT" "$SUITE" "$COMPONENT" "$ARCHITECTURES" "$SECTION" \
     <<'PY'
 import hashlib
 import os
@@ -142,25 +168,28 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 root = Path(sys.argv[1])
-suite, component, architecture, section = sys.argv[2:6]
+suite, component, architectures, section = sys.argv[2:6]
 dists = root / "dists" / suite
 
+# Every target listed in `Architectures:` must ship an index apt can acquire,
+# and every shipped index must be checksummed here or apt ignores it.
 entries = []
-for relative in sorted([
-    f"{component}/binary-{architecture}/Packages",
-    f"{component}/binary-{architecture}/Packages.gz",
-]):
-    path = dists / relative
-    data = path.read_bytes()
-    entries.append((relative, hashlib.sha256(data).hexdigest(), len(data)))
-    # The By-Hash copy of this index is itself an index file: it belongs
-    # in the Release checksums (clients with Acquire-By-Hash: yes fetch
-    # exactly this name) and in the on-disk layout.
-    hashed_relative = (
-        f"{component}/binary-{architecture}/by-hash/SHA256/"
-        f"{hashlib.sha256(data).hexdigest()}"
-    )
-    entries.append((hashed_relative, hashlib.sha256(data).hexdigest(), len(data)))
+for architecture in architectures.split():
+    for relative in sorted([
+        f"{component}/binary-{architecture}/Packages",
+        f"{component}/binary-{architecture}/Packages.gz",
+    ]):
+        path = dists / relative
+        data = path.read_bytes()
+        entries.append((relative, hashlib.sha256(data).hexdigest(), len(data)))
+        # The By-Hash copy of this index is itself an index file: it belongs
+        # in the Release checksums (clients with Acquire-By-Hash: yes fetch
+        # exactly this name) and in the on-disk layout.
+        hashed_relative = (
+            f"{component}/binary-{architecture}/by-hash/SHA256/"
+            f"{hashlib.sha256(data).hexdigest()}"
+        )
+        entries.append((hashed_relative, hashlib.sha256(data).hexdigest(), len(data)))
 
 date = datetime.now(timezone.utc).strftime("%a, %d %b %Y %H:%M:%S +0000")
 
@@ -180,7 +209,7 @@ lines = [
     "Label: Appector",
     f"Suite: {suite}",
     f"Codename: {suite}",
-    f"Architectures: {architecture}",
+    f"Architectures: {architectures}",
     f"Components: {component}",
     f"Section: {section}",
     "Description: Appector Debian package repository",
