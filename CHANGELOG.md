@@ -23,6 +23,10 @@ therefore cannot see pre-releases.
   to the repository owner, and adds to that issue while it remains open, so
   the failure that would let the archive expire reaches a person instead of
   staying a red run nobody looks at.
+- CI now verifies the APT repository the way apt consumes it: it backfills
+  the real release assets, builds a signed copy, runs the pre-publish
+  verify gate, and drives `apt-get update` against the result in an
+  isolated apt root, so a repository apt cannot use fails at PR time.
 
 ### Changed
 

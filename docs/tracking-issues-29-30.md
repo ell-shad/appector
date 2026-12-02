@@ -19,6 +19,13 @@ re-sign and publish fresh metadata, and #30 then changes what that metadata
 advertises. Closing either issue without a successful refresh leaves the
 archive on its way to expiry (`Valid-Until` is 30 days).
 
+CI gates (`.github/workflows/ci.yml`) now run on every build alongside the
+existing lint and unit tests: a backfill of the **real** release assets
+(exposes the `./name` manifest of #29) and
+`scripts/check-apt-repository.sh`, which builds a signed copy, runs the
+`verify-apt-repo.sh` gate and drives a real apt client against it
+(exposes the missing amd64 index of #30).
+
 ---
 
 ## Issue #29 — APT repository refresh failed
@@ -147,6 +154,13 @@ Implemented on branch `fix/apt-repository-issues`:
 - `tests/test_apt_repository.py` — regression tests for the `./` manifest,
   for every advertised architecture shipping an index, and an apt-level test
   asserting no `Skipping acquire` notice and a visible candidate.
+- `scripts/check-apt-repository.sh` — committed end-to-end check: build a
+  signed copy, run the `verify-apt-repo.sh` gate, then drive a real
+  `apt-get update` / `apt-cache policy` against it in an isolated apt root
+  (no root, no host apt state). It fails on either issue's root cause.
+- `.github/workflows/ci.yml` — every build now runs that check, plus a
+  backfill of the **real** GitHub release assets (which is what exposes the
+  `./name` manifest of v0.3.1), alongside the existing lint and unit tests.
 
 Remaining, in order:
 
