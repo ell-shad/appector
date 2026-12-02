@@ -70,7 +70,10 @@ jobs:
       - name: Generate release checksum and notes from changelog
         run: |
           cd dist
-          sha256sum ./*.deb > SHA256SUMS
+          # `*.deb`, not `./*.deb`: sha256sum records the path it is given,
+          # and a manifest of `./name` diverges from the basenames the APT
+          # backfill compares against (see scripts/fetch-release-debs.sh).
+          sha256sum *.deb > SHA256SUMS
           python3 "$GITHUB_WORKSPACE/scripts/release-notes.py" \
             "$GITHUB_REF_NAME" "$GITHUB_WORKSPACE/CHANGELOG.md" \
             release-notes.md prerelease > /dev/null
