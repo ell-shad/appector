@@ -40,6 +40,17 @@ therefore cannot see pre-releases.
 
 ### Fixed
 
+- A batch purge now makes the conffile backup the confirmation dialog has
+  always promised: the helper copies dpkg-registered configuration files as
+  root into the invoking user's `purge-backups` directory, refuses the purge
+  when a file cannot be backed up, and reports the backup path in the result.
+- The update check no longer runs `apt-get update` without root (it could
+  never write the package lists and warned on every check). It warns only when
+  the cached APT lists are measurably old, naming their age.
+- The install dialog no longer runs `flatpak remotes` on every keystroke: the
+  Flathub check is cached per scope and warmed in the background, and the
+  leftover-purge preview collects its size estimate and conffile counts in the
+  worker instead of on the GTK thread.
 - `apt-get autoremove` runs through the same helper command as every other
   APT transaction, so it inherits the non-interactive dpkg conffile options
   instead of prompting or failing with stdin closed.

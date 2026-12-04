@@ -467,11 +467,48 @@ def handle_remove_apt(request, stream):
     if not ok:
         return {"ok": False, "message": message}
 
+    backup_note = ""
+    if request.get("purge"):
+        # S-01: the confirmation dialog promises that configuration files
+        # are backed up as root before a purge, so make that true instead of
+        # running apt-get purge with no copy.
+        from . import residual as residual_module
+
+        user = _target_user()
+        if user is not None:
+            os.environ["HOME"] = user.pw_dir
+            os.environ.pop("XDG_STATE_HOME", None)
+        try:
+            backup_dir, backed_up_count = (
+                residual_module._backup_residual_conffiles(packages)
+            )
+        except OSError as error:
+            return {
+                "ok": False,
+                "message": f"Backup failed; purge not run:\n{error}",
+            }
+        if user is not None and backup_dir is not None:
+            _chown_tree(backup_dir, user.pw_uid, user.pw_gid)
+            backup_note = (
+                f"Pre-purge configuration backup written to {backup_dir} "
+                f"({backed_up_count} file(s))."
+            )
+            stream.emit("backup", path=str(backup_dir), files=backed_up_count)
+        try:
+            residual_module.prune_old_purge_backups()
+        except OSError:
+            pass
+
     command = _apt_command(apt_get, [action], packages)
     result = _run_streaming(stream, command, uses_apt=True)
+    message = result.output or (
+        "Removed." if result.success else "Removal failed."
+    )
+    if backup_note:
+        message = f"{message}\n\n{backup_note}"
     return {
         "ok": result.success,
-        "message": result.output or ("Removed." if result.success else "Removal failed."),
+        "message": message,
         "returncode": result.returncode,
     }
 
