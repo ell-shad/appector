@@ -1566,6 +1566,19 @@ class MainWindow(Adw.ApplicationWindow):
         # A plain Gtk.Dialog: present() takes no parent argument.
         dialog.present()
 
+        # G-01: warm the Flathub cache off the GTK thread, so the first
+        # keystroke in the dialog does not run `flatpak remotes` inline.
+        run_async(
+            self._warm_flathub_remote_cache,
+            on_error=lambda error: None,
+            name="flathub-remote-warmup",
+        )
+
+    @staticmethod
+    def _warm_flathub_remote_cache():
+        for user_install in (True, False):
+            flathub_remote_exists(user_install)
+
     def _add_file_drop_target(self, widget, callback, *user_data):
         if not hasattr(Gtk, "DropTarget") or not hasattr(Gdk, "FileList"):
             return
@@ -2878,6 +2891,8 @@ class MainWindow(Adw.ApplicationWindow):
         )
 
     def leftover_cleanup_preview_worker(self):
+        size_estimate = ""
+        conffile_details = {}
         try:
             leftovers = scan_leftover_configs()
         except subprocess.CalledProcessError as error:
@@ -2889,15 +2904,34 @@ class MainWindow(Adw.ApplicationWindow):
             success, leftovers, message = False, [], str(error)
         else:
             success, message = True, ""
+            # G-01: both of these run subprocesses. They used to run on the
+            # GTK thread when the scan finished; keep them in this worker.
+            package_ids = [
+                app.package_id for app in leftovers if app.package_id
+            ]
+            try:
+                conffile_details = get_residual_conffile_details(package_ids[:100])
+            except Exception:
+                conffile_details = {}
+            try:
+                size_estimate = get_removal_size_estimate(leftovers)
+            except Exception as error:
+                size_estimate = (
+                    f"Estimated space to be freed: unavailable ({error})"
+                )
 
         GLib.idle_add(
             self.on_leftover_cleanup_preview_finished,
             success,
             leftovers,
             message,
+            size_estimate,
+            conffile_details,
         )
 
-    def on_leftover_cleanup_preview_finished(self, success, leftovers, error):
+    def on_leftover_cleanup_preview_finished(
+        self, success, leftovers, error, size_estimate="", conffile_details=None
+    ):
         if self.progress_window:
             self.progress_window.close_window()
             self.progress_window = None
@@ -2919,11 +2953,7 @@ class MainWindow(Adw.ApplicationWindow):
             return False
 
         package_ids = [app.package_id for app in leftovers if app.package_id]
-        size_estimate = get_removal_size_estimate(leftovers)
-        try:
-            conffile_details = get_residual_conffile_details(package_ids[:100])
-        except Exception:
-            conffile_details = {}
+        conffile_details = conffile_details or {}
         total_conffiles = sum(
             len(conffile_details.get(app.package_id) or [])
             for app in leftovers

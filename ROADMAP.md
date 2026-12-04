@@ -3,8 +3,8 @@
 **Purpose:** Merge three independent reviews into one prioritized roadmap for further progression.
 **Repository state:** planning baseline `main` @ `6a949c3` (2026-12-04); the ticked
 items below are implemented on this branch.
-**Status:** Phase 1's surgical fixes are done except S-01, F-03 and G-01, the GUI
-half of META-1 is wired, and DOC-1 is closed. Every unticked box remains open.
+**Status:** Phase 1 is complete, the GUI half of META-1 is wired, and DOC-1 is
+closed. Every unticked box remains open.
 
 ## Source documents
 
@@ -140,7 +140,7 @@ Turn three reviews into one tracked backlog; no product code changes.
 ### Phase 1 — Truth-telling & safety defects *(S–M effort, surgical, test-backed)*
 *"Every day these wait, the project's safety claims overstate reality."* (R3 §8.4)
 
-- [ ] **S-01** — add conffile backup to `handle_remove_apt` when `purge` is true (mirroring
+- [x] **S-01** — add conffile backup to `handle_remove_apt` when `purge` is true (mirroring
       `handle_purge_residual`), **or** fix comments + confirmation dialog to say plainly that no
       backup is made. Decision + implementation + test either way.
 - [x] **S-05** — route `autoremove` through `_apt_command` so it inherits
@@ -149,13 +149,13 @@ Turn three reviews into one tracked backlog; no product code changes.
       mutation-style test like `test_gates.py`.
 - [x] **F-02** — key batch results by `(manager, package_id, installation)`; regression test with
       the same ref installed in both scopes.
-- [ ] **F-03** — route the update-check refresh through a new helper action (root-side
+- [x] **F-03** — route the update-check refresh through a new helper action (root-side
       `apt-get update`) **or** drop the call and warn only when staleness is detectable.
       (Note: this interacts with Phase 2's helper/policy surface — design the action name now.)
 - [x] **G-03** — uniform return contract for `show_leftover_purge_select` + caller fallback to
       `_confirm_leftover_purge(entries)`.
 - [x] **G-02** — `pixel_size` parameter on `set_image_from_icon` (grid keeps 40 px).
-- [ ] **G-01** — cache the Flathub remote check, refresh async; move size-estimate/conffile
+- [x] **G-01** — cache the Flathub remote check, refresh async; move size-estimate/conffile
       queries into the existing preview worker.
 - [x] **G-05** — implement or unregister `win.unmark-all-visible`.
 - [x] **F-09 (part)** — reword the APT removal preview to name the polkit path that actually runs.

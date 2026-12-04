@@ -13,6 +13,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -30,6 +31,16 @@ FLATPAK_PROMPT_RE = re.compile(
 
 FLATHUB_REMOTE_NAME = "flathub"
 FLATHUB_REMOTE_URL = "https://dl.flathub.org/repo/"
+
+# G-01: the install dialog asks whether Flathub exists on every keystroke,
+# and each answer used to spawn `flatpak remotes`. A short cache keeps typing
+# off the subprocess path; adding the remote invalidates it.
+_FLATHUB_REMOTE_CACHE_TTL = 30.0
+_flathub_remote_cache: dict[bool, tuple[float, bool]] = {}
+
+
+def invalidate_flathub_remote_cache() -> None:
+    _flathub_remote_cache.clear()
 
 
 def _maybe_delete_source_file(path, delete_source, message):
@@ -99,13 +110,23 @@ def get_flatpak_remotes(user_install: bool = True):
 def flathub_remote_exists(user_install: bool = True) -> bool:
     """
     Checks whether the Flathub remote exists in the selected scope.
+
+    The answer is cached briefly (G-01): the caller is a per-keystroke dialog
+    update, so it must not run a subprocess every time.
     """
 
+    key = bool(user_install)
+    now = time.monotonic()
+    cached = _flathub_remote_cache.get(key)
+    if cached is not None and now - cached[0] < _FLATHUB_REMOTE_CACHE_TTL:
+        return cached[1]
+
     try:
-        remotes = get_flatpak_remotes(user_install)
-        return FLATHUB_REMOTE_NAME in remotes
+        exists = FLATHUB_REMOTE_NAME in get_flatpak_remotes(key)
     except Exception:
-        return False
+        exists = False
+    _flathub_remote_cache[key] = (now, exists)
+    return exists
 
 
 def add_flathub_remote(user_install: bool = True):
@@ -154,6 +175,7 @@ def add_flathub_remote(user_install: bool = True):
 
     if success:
         _log_action(f"FLATHUB_ADD_SUCCESS scope={scope}")
+        invalidate_flathub_remote_cache()
     else:
         _log_action(f"FLATHUB_ADD_FAILED scope={scope} error={message}")
 

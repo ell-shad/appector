@@ -7,6 +7,7 @@ of these red.
 """
 
 import csv
+import os
 import re
 import tempfile
 import threading
@@ -16,7 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from appector import _proc, policy, scanners
+from appector import _proc, actions, policy, scanners
 
 
 class S7bNonUtf8OutputTests(unittest.TestCase):
@@ -589,6 +590,113 @@ class S12FlatpakHttpsOnlyTests(unittest.TestCase):
         )
         self.assertFalse(success)
         self.assertIn("https", message.lower())
+
+
+class AptListsStalenessTests(unittest.TestCase):
+    """F-03: no unprivileged apt-get update; warn only when lists are old."""
+
+    def test_age_uses_the_newest_list_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            old = root / "old"
+            old.write_text("x", encoding="utf-8")
+            os.utime(old, (time.time() - 30 * 86400,) * 2)
+            new = root / "new"
+            new.write_text("x", encoding="utf-8")
+            os.utime(new, (time.time() - 2 * 86400,) * 2)
+            age = actions.apt_lists_age_days(root)
+        self.assertAlmostEqual(age, 2.0, delta=0.1)
+
+    def test_unreadable_lists_directory_is_unknown(self):
+        self.assertIsNone(
+            actions.apt_lists_age_days(Path("/nonexistent/appector-lists"))
+        )
+
+    def test_update_check_does_not_run_apt_get_update(self):
+        commands = []
+
+        def fake_run(command, **kwargs):
+            commands.append(command)
+            return 0, ""
+
+        with (
+            patch(
+                "appector.actions.shutil.which",
+                side_effect=lambda name: "/usr/bin/apt" if name == "apt" else None,
+            ),
+            patch("appector.actions._run_command_raw", side_effect=fake_run),
+            patch("appector.actions.apt_lists_age_days", return_value=1.0),
+        ):
+            success, result = actions.check_available_updates()
+
+        self.assertTrue(success)
+        self.assertFalse(
+            any(
+                "update" in argument
+                for command in commands
+                for argument in command
+            ),
+            commands,
+        )
+        self.assertFalse(
+            any("could not be refreshed" in note for note in result["notes"])
+        )
+
+    def test_stale_lists_are_reported_with_their_age(self):
+        with (
+            patch(
+                "appector.actions.shutil.which",
+                side_effect=lambda name: "/usr/bin/apt" if name == "apt" else None,
+            ),
+            patch("appector.actions._run_command_raw", return_value=(0, "")),
+            patch("appector.actions.apt_lists_age_days", return_value=9.0),
+        ):
+            _success, result = actions.check_available_updates()
+
+        self.assertTrue(
+            any("9 days ago" in note for note in result["notes"]),
+            result["notes"],
+        )
+
+
+class FlathubRemoteCacheTests(unittest.TestCase):
+    """G-01: the per-keystroke Flathub check is cached per scope."""
+
+    def setUp(self):
+        from appector.managers import flatpak
+
+        self.flatpak = flatpak
+        flatpak.invalidate_flathub_remote_cache()
+
+    def tearDown(self):
+        self.flatpak.invalidate_flathub_remote_cache()
+
+    def test_repeated_checks_use_one_subprocess(self):
+        with patch(
+            "appector.managers.flatpak.get_flatpak_remotes",
+            return_value=["flathub"],
+        ) as remotes:
+            self.assertTrue(self.flatpak.flathub_remote_exists(True))
+            self.assertTrue(self.flatpak.flathub_remote_exists(True))
+        remotes.assert_called_once()
+
+    def test_scopes_are_cached_separately(self):
+        with patch(
+            "appector.managers.flatpak.get_flatpak_remotes",
+            side_effect=[["flathub"], []],
+        ) as remotes:
+            self.assertTrue(self.flatpak.flathub_remote_exists(True))
+            self.assertFalse(self.flatpak.flathub_remote_exists(False))
+        self.assertEqual(remotes.call_count, 2)
+
+    def test_invalidation_forces_a_fresh_check(self):
+        with patch(
+            "appector.managers.flatpak.get_flatpak_remotes",
+            side_effect=[[], ["flathub"]],
+        ):
+            self.assertFalse(self.flatpak.flathub_remote_exists(True))
+            self.flatpak.invalidate_flathub_remote_cache()
+            self.assertTrue(self.flatpak.flathub_remote_exists(True))
 
 
 class AptMetadataWiringTests(unittest.TestCase):

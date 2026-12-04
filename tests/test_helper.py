@@ -8,6 +8,7 @@ fakes; the real privileged run happens in the VM integration job.
 import hashlib
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -248,6 +249,77 @@ class AutoremoveNonInteractiveTests(unittest.TestCase):
         self.assertIn("--force-confdef", joined)
         self.assertIn("-y", command)
         self.assertTrue(result["ok"])
+
+
+class RemovePurgeBackupTests(unittest.TestCase):
+    """S-01: a purge makes the promised conffile backup first."""
+
+    def _run(self, purge, backup_result=None, backup_error=None, user=None):
+        stream = io.StringIO()
+        events = []
+        stream.emit = lambda kind, **fields: events.append((kind, fields))
+        commands = []
+
+        def fake_stream(_stream, command, uses_apt=True):
+            commands.append(command)
+            return SimpleNamespace(success=True, output="", returncode=0)
+
+        request = {"packages": ["demo-pkg"], "plan": _plan(), "purge": purge}
+        backup_kwargs = (
+            {"return_value": backup_result}
+            if backup_error is None
+            else {"side_effect": backup_error}
+        )
+        with (
+            patch("appector.helper.shutil.which", return_value="/usr/bin/apt-get"),
+            patch(
+                "appector.helper._simulate_apt",
+                return_value=(0, "Remv demo-pkg", ["demo-pkg"]),
+            ),
+            patch("appector.helper._critical_apt_gate", return_value=(True, "")),
+            patch(
+                "appector.residual._backup_residual_conffiles", **backup_kwargs
+            ) as backup,
+            patch("appector.residual.prune_old_purge_backups"),
+            patch("appector.helper._run_streaming", side_effect=fake_stream),
+            patch("appector.helper._target_user", return_value=user),
+            patch("appector.helper._chown_tree"),
+            patch.dict(os.environ),
+        ):
+            result = helper.handle_remove_apt(request, stream)
+        return result, commands, events, backup
+
+    def test_purge_backs_up_before_execution(self):
+        result, commands, _events, backup = self._run(
+            True, backup_result=(Path("/tmp/backup"), 3)
+        )
+        backup.assert_called_once_with(["demo-pkg"])
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(commands), 1)
+        self.assertIn("purge", commands[0])
+
+    def test_remove_does_not_back_up(self):
+        _result, commands, _events, backup = self._run(False)
+        backup.assert_not_called()
+        self.assertEqual(len(commands), 1)
+
+    def test_failed_backup_refuses_the_purge(self):
+        result, commands, _events, _backup = self._run(
+            True, backup_error=OSError("disk full")
+        )
+        self.assertFalse(result["ok"])
+        self.assertIn("Backup failed", result["message"])
+        self.assertEqual(commands, [])
+
+    def test_backup_event_is_emitted_for_the_invoking_user(self):
+        user = SimpleNamespace(
+            pw_dir="/tmp", pw_uid=os.getuid(), pw_gid=os.getgid()
+        )
+        _result, _commands, events, _backup = self._run(
+            True, backup_result=(Path("/tmp/backup"), 2), user=user
+        )
+        self.assertEqual(events[0][0], "backup")
+        self.assertEqual(events[0][1]["files"], 2)
 
 
 class InstallDebSwapTests(unittest.TestCase):

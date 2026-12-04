@@ -6,6 +6,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 from email.parser import Parser
 from pathlib import Path
 
@@ -597,6 +598,25 @@ def install_appimage_batch(paths, output_callback=None, delete_source=False):
     return not failures, summary, len(installed) + len(already_installed)
 
 
+APT_LISTS_DIR = Path("/var/lib/apt/lists")
+APT_LISTS_STALE_DAYS = 7
+
+
+def apt_lists_age_days(lists_dir=None) -> float | None:
+    """Age in days of the newest APT list file, or None when unknown."""
+    root = Path(lists_dir) if lists_dir is not None else APT_LISTS_DIR
+    try:
+        newest = max(
+            (entry.stat().st_mtime for entry in root.iterdir() if entry.is_file()),
+            default=None,
+        )
+    except OSError:
+        return None
+    if newest is None:
+        return None
+    return max(0.0, (time.time() - newest) / 86400.0)
+
+
 def check_available_updates():
     """Return structured update listings from APT, Flatpak, and Snap."""
     updates = []
@@ -606,47 +626,36 @@ def check_available_updates():
     successful_checks = 0
 
     apt_command = shutil.which("apt")
-    apt_get_command = shutil.which("apt-get")
     if apt_command:
-        # F12: refresh the package lists first, so the result is not the
-        # stale cache (the old flow told the user to run apt update).
-        if apt_get_command:
-            refresh_rc, refresh_output = _run_command_raw(
-                [apt_get_command, "update"],
-                timeout=300,
-                env_overrides={"LC_ALL": "C"},
-                uses_apt=True,
+        # F-03: an unprivileged `apt-get update` cannot write the package
+        # lists, so it always failed and appended a warning to every check.
+        # Do not attempt it; warn only when the cached lists are measurably
+        # old, and leave the root-side refresh to the helper phases.
+        age = apt_lists_age_days()
+        if age is not None and age >= APT_LISTS_STALE_DAYS:
+            notes.append(
+                "The APT package lists were last refreshed "
+                f"{age:.0f} days ago; run `sudo apt update` for a current "
+                "upgrade list."
             )
-            if refresh_rc != 0:
-                # The listing below then reflects the previous cache state;
-                # say so instead of silently showing stale data as fresh.
-                _log_action(
-                    "UPDATE_LIST_REFRESH_FAILED rc="
-                    f"{refresh_rc} output={refresh_output[:400]}"
+        # Needrestart (if installed) reports which services need a
+        # restart after the coming upgrades; surfaced as a note.
+        try:
+            needrestart = shutil.which("needrestart")
+            if needrestart:
+                _rc, nr_output = _run_command_raw(
+                    [needrestart, "-b"],
+                    timeout=90,
+                    env_overrides={"LC_ALL": "C", "NEEDRESTART_MODE": "l"},
                 )
-                notes.append(
-                    "The package lists could not be refreshed (no root "
-                    "rights or a repository is unreachable); the APT "
-                    "listing may be from the previous refresh."
-                )
-            # Needrestart (if installed) reports which services need a
-            # restart after the coming upgrades; surfaced as a note.
-            try:
-                needrestart = shutil.which("needrestart")
-                if needrestart:
-                    _rc, nr_output = _run_command_raw(
-                        [needrestart, "-b"],
-                        timeout=90,
-                        env_overrides={"LC_ALL": "C", "NEEDRESTART_MODE": "l"},
-                    )
-                    for line in nr_output.splitlines():
-                        if line.startswith("NEEDRESTART-SVC") or line.startswith(
-                            "NEEDRESTART-KSTA"
-                        ):
-                            notes.append(f"needrestart: {line.strip()}")
-                            break
-            except Exception:
-                pass
+                for line in nr_output.splitlines():
+                    if line.startswith("NEEDRESTART-SVC") or line.startswith(
+                        "NEEDRESTART-KSTA"
+                    ):
+                        notes.append(f"needrestart: {line.strip()}")
+                        break
+        except Exception:
+            pass
         returncode, output = _run_command_raw(
             [apt_command, "list", "--upgradable"],
             timeout=90,
@@ -771,11 +780,10 @@ def check_available_updates():
     else:
         notes.append("Snap is not available on this system.")
 
-    notes.extend((
-        "APT results use the package lists currently cached on this system.",
+    notes.append(
         "AppImages and manual installations are not checked; they do not share a "
-        "standard update source or command.",
-    ))
+        "standard update source or command."
+    )
     # F12: a pending reboot requirement belongs in the update report.
     if Path("/var/run/reboot-required").exists():
         reboot_note = "A system restart is required to complete recent updates."
