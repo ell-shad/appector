@@ -591,5 +591,85 @@ class S12FlatpakHttpsOnlyTests(unittest.TestCase):
         self.assertIn("https", message.lower())
 
 
+class AptMetadataWiringTests(unittest.TestCase):
+    """Section 4 follow-up: dpkg metadata reaches the risk policy (U9)."""
+
+    @staticmethod
+    def _app(manager, package_id):
+        from appector.models import AppEntry
+
+        return AppEntry(
+            name=package_id,
+            manager=manager,
+            source=manager,
+            package_id=package_id,
+        )
+
+    def test_apt_apps_get_dpkg_metadata(self):
+        from appector import apt_metadata
+
+        apt_app = self._app("APT", "libfoo:amd64")
+        snap_app = self._app("Snap", "unrelated-snap")
+        fake = SimpleNamespace(
+            returncode=0,
+            stdout="libfoo:amd64\tno\toptional\tlibs\n",
+            stderr="",
+        )
+        with patch(
+            "appector.apt_metadata.subprocess.run", return_value=fake
+        ) as run:
+            enriched = apt_metadata.enrich_apps_with_apt_metadata(
+                [apt_app, snap_app]
+            )
+
+        self.assertEqual(enriched, 1)
+        self.assertEqual(
+            apt_app.apt_metadata,
+            {"essential": "no", "priority": "optional", "section": "libs"},
+        )
+        self.assertEqual(snap_app.apt_metadata, {})
+        command = run.call_args.args[0]
+        self.assertIn("libfoo:amd64", command)
+        self.assertNotIn("unrelated-snap", command)
+
+    def test_no_query_without_apt_apps(self):
+        from appector import apt_metadata
+
+        with patch("appector.apt_metadata.subprocess.run") as run:
+            enriched = apt_metadata.enrich_apps_with_apt_metadata(
+                [self._app("Flatpak", "org.example.App")]
+            )
+        self.assertEqual(enriched, 0)
+        run.assert_not_called()
+
+    def test_missing_package_leaves_empty_metadata(self):
+        from appector import apt_metadata
+
+        apt_app = self._app("APT", "gone:amd64")
+        fake = SimpleNamespace(returncode=0, stdout="", stderr="")
+        with patch("appector.apt_metadata.subprocess.run", return_value=fake):
+            enriched = apt_metadata.enrich_apps_with_apt_metadata([apt_app])
+        self.assertEqual(enriched, 0)
+        self.assertEqual(apt_app.apt_metadata, {})
+
+    def test_metadata_unlocks_dpkg_risk_decision(self):
+        from appector import apt_metadata
+
+        apt_app = self._app("APT", "libfoo:amd64")
+        fake = SimpleNamespace(
+            returncode=0,
+            stdout="libfoo:amd64\tyes\trequired\tlibs\n",
+            stderr="",
+        )
+        with patch("appector.apt_metadata.subprocess.run", return_value=fake):
+            apt_metadata.enrich_apps_with_apt_metadata([apt_app])
+
+        risk, reason = policy.get_removal_risk(
+            apt_app, metadata=apt_app.apt_metadata
+        )
+        self.assertEqual(risk, "blocked")
+        self.assertIn("dpkg marks", reason)
+
+
 if __name__ == "__main__":
     unittest.main()

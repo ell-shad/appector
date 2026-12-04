@@ -23,6 +23,10 @@ class AppEntry:
     # F11: explicit Flatpak installation name ("user", "system", or a
     # custom one); avoids inferring the scope from a substring of details.
     installation: str = ""
+    # U9/S11: dpkg Essential/Priority/Section for APT packages, filled by
+    # `apt_metadata.enrich_apps_with_apt_metadata` during the scan and fed
+    # to `policy.get_removal_risk` so risk uses real metadata, not names.
+    apt_metadata: dict = field(default_factory=dict)
 
 
 def _identity(value: str) -> str:

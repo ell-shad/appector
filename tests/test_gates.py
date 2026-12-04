@@ -189,6 +189,78 @@ class BatchAptPlanTests(unittest.TestCase):
         remove.assert_not_called()
 
 
+class UserFlatpakSafetyGateTests(unittest.TestCase):
+    """F-01: the user-scope Flatpak batch branch enforces is_blocked."""
+
+    def test_blocked_user_flatpak_is_not_removed(self):
+        app = _app(
+            manager="Flatpak",
+            package_id="org.example.Blocked",
+            installation="user",
+            details="",
+        )
+        with (
+            patch("appector.actions.is_blocked", return_value=True),
+            patch("appector.actions._run_command_raw") as run,
+            patch("appector.actions._log_action"),
+        ):
+            results, _summary = actions.execute_batch_removal([app])
+
+        run.assert_not_called()
+        _app_obj, success, message = results[0]
+        self.assertFalse(success)
+        self.assertIn("Blocked", message)
+
+
+class MixedInstallationResultTests(unittest.TestCase):
+    """F-02: the same ref in two installs keeps a result per install."""
+
+    def test_user_and_system_installs_keep_their_own_results(self):
+        from appector.helper_client import HelperResult
+
+        user_app = _app(
+            manager="Flatpak",
+            package_id="org.same.App",
+            installation="user",
+            details="",
+        )
+        system_app = _app(
+            manager="Flatpak",
+            package_id="org.same.App",
+            installation="system",
+            details="",
+        )
+        with (
+            patch(
+                "appector.actions.helper_client.remove_flatpak_system",
+                return_value=HelperResult(ok=True, message="Removed."),
+            ) as helper_call,
+            patch(
+                "appector.actions._run_command_raw",
+                return_value=(1, "user removal failed"),
+            ),
+            patch("appector.actions._log_action"),
+            patch(
+                "appector.actions.shutil.which",
+                side_effect=lambda name: (
+                    "/usr/bin/flatpak" if name == "flatpak" else None
+                ),
+            ),
+        ):
+            results, _summary = actions.execute_batch_removal(
+                [user_app, system_app]
+            )
+
+        by_installation = {
+            app.installation: (success, message)
+            for app, success, message in results
+        }
+        self.assertFalse(by_installation["user"][0])
+        self.assertIn("user removal failed", by_installation["user"][1])
+        self.assertTrue(by_installation["system"][0])
+        helper_call.assert_called_once()
+
+
 class FlatpakrefReviewBindingTests(unittest.TestCase):
     """S3: a changed .flatpakref after review must refuse to install."""
 
