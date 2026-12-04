@@ -669,8 +669,11 @@ def handle_apt_autoremove(request, stream):
     if not ok:
         return {"ok": False, "message": message}
 
+    # S-05: route autoremove through the same helper as every other APT
+    # transaction, so it inherits the non-interactive dpkg conffile options
+    # instead of prompting (or failing) with stdin closed.
     result = _run_streaming(
-        stream, [apt_get, "autoremove", "-y"], uses_apt=True
+        stream, _apt_command(apt_get, ["autoremove"], []), uses_apt=True
     )
     return {"ok": result.success, "message": result.output or "Autoremove finished.",
             "returncode": result.returncode}

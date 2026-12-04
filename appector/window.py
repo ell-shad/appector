@@ -48,6 +48,7 @@ from .actions import (
 
 )
 from ._proc import _log_action, state_dir
+from .apt_metadata import enrich_apps_with_apt_metadata
 from .policy import can_remove, get_removal_risk, is_blocked, is_critical_apt_package_name
 from .residual import (
     get_purge_backup_summaries,
@@ -2976,14 +2977,20 @@ class MainWindow(Adw.ApplicationWindow):
                 leftovers, conffile_details
             )
 
-            def on_selection(apps, dialog=dialog):
+            def on_selection(apps):
                 if not apps:
                     self.show_toast("Purge cancelled")
                     return
                 self._confirm_leftover_purge(apps, conffile_details)
 
             holder["callback"] = on_selection
-            dialog.present()
+            # G-03: the selector always returns (dialog, holder); a None
+            # dialog means there was nothing to choose and the callback
+            # should run directly instead of unpacking a list by mistake.
+            if dialog is not None:
+                dialog.present()
+            else:
+                on_selection(holder["apps"])
             return False
 
         self._confirm_leftover_purge(leftovers, conffile_details)
@@ -3136,7 +3143,9 @@ class MainWindow(Adw.ApplicationWindow):
             app for app in leftovers if getattr(app, "package_id", "")
         ]
         if len(entries) <= 1:
-            return entries
+            # G-03: keep the (dialog, holder) contract for every path so a
+            # caller can never unpack the entry list as a dialog.
+            return None, {"apps": entries, "callback": None}
 
         conffile_details = conffile_details or {}
 
@@ -3929,7 +3938,9 @@ class MainWindow(Adw.ApplicationWindow):
                 bits.append("Duplicate")
             extra.set_label(" · ".join(bits))
             extra.set_visible(bool(bits))
-        self.set_image_from_icon(icon, item.icon)
+        # G-02: the grid card asks for 40 px; the shared helper must not
+        # override it back to the list-view 16 px.
+        self.set_image_from_icon(icon, item.icon, pixel_size=40)
 
     # ------------------------------------------------------------
     # Column helpers
@@ -4267,10 +4278,10 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.set_image_from_icon(image, getattr(item, "icon", ""))
 
-    def set_image_from_icon(self, image, icon):
+    def set_image_from_icon(self, image, icon, pixel_size=16):
         fallback = "application-x-executable-symbolic"
 
-        image.set_pixel_size(16)
+        image.set_pixel_size(pixel_size)
 
         if not icon:
             image.set_from_icon_name(fallback)
@@ -4283,8 +4294,8 @@ class MainWindow(Adw.ApplicationWindow):
                 try:
                     pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(
                         str(icon_path),
-                        16,
-                        16,
+                        pixel_size,
+                        pixel_size,
                         True,
                     )
 
@@ -4627,6 +4638,9 @@ class MainWindow(Adw.ApplicationWindow):
 
     def scan_worker(self):
         result = scan_all()
+        # U9/S11: attach the dpkg metadata the risk policy uses. The batched
+        # query runs here, in the worker, not on the GTK thread.
+        enrich_apps_with_apt_metadata(result.apps)
         GLib.idle_add(self.populate_apps, result.apps, result.source_status)
 
     def populate_apps(self, apps, source_status=None):
@@ -5012,6 +5026,11 @@ class MainWindow(Adw.ApplicationWindow):
     def on_action_mark_all_visible(self, action, param):
         self.mark_all_visible()
 
+    def on_action_unmark_all_visible(self, action, param):
+        # G-05: the action was registered but had no handler, so activating
+        # it only produced "not implemented yet".
+        self.unmark_all_visible()
+
     def on_action_clear_all_marks(self, action, param):
         self.clear_all_marks()
 
@@ -5043,6 +5062,26 @@ class MainWindow(Adw.ApplicationWindow):
             )
         else:
             self.show_toast("No unmarked removable apps are visible")
+
+    def unmark_all_visible(self):
+        """Clear the mark on every visible entry (G-05)."""
+        if self._focus_is_editable():
+            return
+
+        visible_keys = {
+            app_key(item) for item in self.get_visible_items()
+        }
+        removed = visible_keys & self.marked_keys
+
+        if not removed:
+            self.show_toast("No marked apps are visible")
+            return
+
+        self.marked_keys.difference_update(removed)
+        self.save_marked_keys()
+        self.rebuild_list()
+        noun = "app" if len(removed) == 1 else "apps"
+        self.show_toast(f"Unmarked {len(removed)} visible {noun}")
 
     def clear_all_marks(self):
         if not self.marked_keys:
@@ -5340,7 +5379,9 @@ class MainWindow(Adw.ApplicationWindow):
         risk_rows = []
         for app in removable:
             try:
-                risk, _reason = get_removal_risk(app)
+                risk, _reason = get_removal_risk(
+                    app, metadata=getattr(app, "apt_metadata", None)
+                )
             except Exception:
                 risk = "normal"
             risk_rows.append((getattr(app, "name", "?"), risk))

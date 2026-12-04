@@ -27,6 +27,10 @@ therefore cannot see pre-releases.
   the real release assets, builds a signed copy, runs the pre-publish
   verify gate, and drives `apt-get update` against the result in an
   isolated apt root, so a repository apt cannot use fails at PR time.
+- APT risk decisions now use real dpkg metadata: a scan attaches one batched
+  `dpkg-query` result (Essential/Priority/Section) to every APT entry, so the
+  details and batch-confirmation risk badges block essential and base-system
+  packages by their actual metadata instead of by name lists alone.
 
 ### Changed
 
@@ -36,6 +40,24 @@ therefore cannot see pre-releases.
 
 ### Fixed
 
+- `apt-get autoremove` runs through the same helper command as every other
+  APT transaction, so it inherits the non-interactive dpkg conffile options
+  instead of prompting or failing with stdin closed.
+- Batch removal now enforces the safety policy for user-installed Flatpak
+  apps as well as system ones, and results are tracked per installation, so
+  the same ref installed for both a user and a system no longer causes one
+  removal to be skipped or misreported.
+- The grid view keeps its 40 px icons instead of the shared icon helper
+  shrinking them to the 16 px list size, **Unmark all visible** now clears the
+  visible marks instead of reporting "not implemented", and the residual
+  selection dialog keeps one return contract on every path.
+- The APT removal preview names the polkit helper that actually runs the
+  transaction instead of showing a `sudo` command the user never types.
+- Committed test scratch files were removed and `.gitignore` now covers
+  them, so probe artifacts cannot land in the tree again.
+- Flatpak update listings are parsed from the tab-separated
+  `flatpak --columns` output instead of on whitespace, so a version or remote
+  name containing a space no longer shifts the listed fields.
 - The APT repository no longer expires between releases. Its metadata now
   carries a 30-day `Valid-Until` and a scheduled workflow re-signs and
   republishes it weekly, so `apt update` stops failing with "Release file …

@@ -11,6 +11,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from appector import helper, helper_client
@@ -220,6 +221,33 @@ class ProcessRequestTests(unittest.TestCase):
         run.assert_not_called()
         self.assertFalse(result["ok"])
         self.assertIn("surprise-pkg", result["message"])
+
+
+class AutoremoveNonInteractiveTests(unittest.TestCase):
+    """S-05: autoremove inherits the non-interactive dpkg options."""
+
+    def test_autoremove_runs_through_apt_command(self):
+        request = {"packages": [], "plan": _plan(action="autoremove")}
+        stream = io.StringIO()
+        with (
+            patch("appector.helper.shutil.which", return_value="/usr/bin/apt-get"),
+            patch("appector.helper._simulate_apt") as simulate,
+            patch("appector.helper._critical_apt_gate", return_value=(True, "")),
+            patch("appector.helper._run_streaming") as run,
+        ):
+            simulate.return_value = (0, "Remv demo-pkg", ["demo-pkg"])
+            run.return_value = SimpleNamespace(
+                success=True, output="", returncode=0
+            )
+            result = helper.handle_apt_autoremove(request, stream)
+
+        command = run.call_args.args[1]
+        joined = " ".join(command)
+        self.assertIn("autoremove", command)
+        self.assertIn("--force-confold", joined)
+        self.assertIn("--force-confdef", joined)
+        self.assertIn("-y", command)
+        self.assertTrue(result["ok"])
 
 
 class InstallDebSwapTests(unittest.TestCase):

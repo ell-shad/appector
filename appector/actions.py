@@ -93,7 +93,12 @@ def get_removal_preview(app) -> str:
         return f"snap remove {package_id}"
 
     if manager == "APT":
-        return f"sudo apt-get remove {package_id}"
+        # F-09: the preview names the path that actually runs (the helper
+        # after a polkit prompt), not a `sudo` command the user never types.
+        return (
+            f"apt-get remove {package_id} "
+            "(administrator prompt via Appector's polkit helper)"
+        )
 
     if manager == "AppImage":
         if getattr(app, "removal_paths", None):
@@ -707,7 +712,10 @@ def check_available_updates():
                 successful_checks += 1
                 before_count = len(updates)
                 for line in result.stdout.splitlines():
-                    columns = line.split()
+                    # `flatpak --columns=` output is tab-separated; splitting
+                    # on whitespace shifted fields when a version or remote
+                    # name contained a space (F12 follow-up).
+                    columns = [part.strip() for part in line.split("\t")]
                     if not columns or columns[0].lower() in {
                         "application", "name", "id",
                     }:
@@ -2600,6 +2608,11 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
 
     results_by_key = {}
 
+    def result_key(app):
+        """F-02: one result per installation, not only per package ID."""
+        installation = str(getattr(app, "installation", "") or "").strip()
+        return (app_key(app), installation)
+
     manual_apps = []
     appimages = []
     snaps = []
@@ -2656,7 +2669,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
         name = getattr(app, "name", "Manual app")
         report(f"Removing {name}…")
         success, message = execute_removal(app)
-        results_by_key[app_key(app)] = (success, message)
+        results_by_key[result_key(app)] = (success, message)
 
     # ------------------------------------------------------------
     # AppImage removals
@@ -2666,7 +2679,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
         report(f"Removing {name}…")
 
         success, message = execute_removal(app)
-        results_by_key[app_key(app)] = (success, message)
+        results_by_key[result_key(app)] = (success, message)
 
     # ------------------------------------------------------------
     # User Flatpak removals (no privilege, one command per app)
@@ -2676,8 +2689,16 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
 
         for app in user_flatpaks:
             package_id = getattr(app, "package_id", "") or ""
+            # F-01: mirror the system branch's safety gate. The user-scope
+            # branch previously trusted the preview entirely.
+            if is_blocked(app):
+                results_by_key[result_key(app)] = (
+                    False,
+                    "Blocked by safety policy.",
+                )
+                continue
             if not _is_safe_package_id(package_id):
-                results_by_key[app_key(app)] = (
+                results_by_key[result_key(app)] = (
                     False,
                     "Unsafe or invalid Flatpak package ID.",
                 )
@@ -2696,7 +2717,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
             ]
             returncode, output = _run_command_raw(cmd, timeout=300)
             success = returncode == 0
-            results_by_key[app_key(app)] = (
+            results_by_key[result_key(app)] = (
                 success,
                 output if success else (
                     output or "Flatpak removal failed."
@@ -2716,14 +2737,14 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
             package_id = getattr(app, "package_id", "") or ""
 
             if is_blocked(app):
-                results_by_key[app_key(app)] = (
+                results_by_key[result_key(app)] = (
                     False,
                     "Blocked by safety policy.",
                 )
                 continue
 
             if not _is_safe_package_id(package_id):
-                results_by_key[app_key(app)] = (
+                results_by_key[result_key(app)] = (
                     False,
                     "Unsafe or invalid APT package ID.",
                 )
@@ -2737,7 +2758,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
 
             if not sim_success:
                 for app in apt_valid_apps:
-                    results_by_key[app_key(app)] = (
+                    results_by_key[result_key(app)] = (
                         False,
                         sim_output if sim_output else "APT simulation failed.",
                     )
@@ -2753,7 +2774,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
 
                 if not plan_ok:
                     for app in apt_valid_apps:
-                        results_by_key[app_key(app)] = (False, plan_message)
+                        results_by_key[result_key(app)] = (False, plan_message)
 
                     apt_valid_apps = []
                     apt_ids = []
@@ -2773,7 +2794,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
 
     if snaps and not snap_exe:
         for app in snaps:
-            results_by_key[app_key(app)] = (
+            results_by_key[result_key(app)] = (
                 False,
                 "snap command not found.",
             )
@@ -2783,14 +2804,14 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
             package_id = getattr(app, "package_id", "") or ""
 
             if not _is_safe_package_id(package_id):
-                results_by_key[app_key(app)] = (
+                results_by_key[result_key(app)] = (
                     False,
                     "Unsafe or invalid Snap package ID.",
                 )
                 continue
 
             if is_blocked(app):
-                results_by_key[app_key(app)] = (
+                results_by_key[result_key(app)] = (
                     False,
                     "Blocked by safety policy.",
                 )
@@ -2802,7 +2823,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
 
     if system_flatpaks and not flatpak_exe:
         for app in system_flatpaks:
-            results_by_key[app_key(app)] = (
+            results_by_key[result_key(app)] = (
                 False,
                 "flatpak command not found.",
             )
@@ -2812,14 +2833,14 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
             package_id = getattr(app, "package_id", "") or ""
 
             if not _is_safe_package_id(package_id):
-                results_by_key[app_key(app)] = (
+                results_by_key[result_key(app)] = (
                     False,
                     "Unsafe or invalid Flatpak package ID.",
                 )
                 continue
 
             if is_blocked(app):
-                results_by_key[app_key(app)] = (
+                results_by_key[result_key(app)] = (
                     False,
                     "Blocked by safety policy.",
                 )
@@ -2831,7 +2852,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
 
     if apt_valid_apps and not apt_get_exe:
         for app in apt_valid_apps:
-            results_by_key[app_key(app)] = (
+            results_by_key[result_key(app)] = (
                 False,
                 "apt-get command not found.",
             )
@@ -2858,7 +2879,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
         # gone. Failures are isolated per group.
         def fail_group(apps, message):
             for app in apps:
-                results_by_key[app_key(app)] = (False, message)
+                results_by_key[result_key(app)] = (False, message)
 
         if snap_ids:
             try:
@@ -2869,11 +2890,11 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
                     "Removed." if result.ok else "Snap removal failed."
                 )
                 for app in snaps:
-                    if app_key(app) not in results_by_key:
-                        results_by_key[app_key(app)] = (result.ok, snap_message)
+                    if result_key(app) not in results_by_key:
+                        results_by_key[result_key(app)] = (result.ok, snap_message)
             except (HelperUnavailable, OSError) as error:
                 fail_group(
-                    [app for app in snaps if app_key(app) not in results_by_key],
+                    [app for app in snaps if result_key(app) not in results_by_key],
                     str(error),
                 )
 
@@ -2883,7 +2904,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
             # default one would uninstall from the wrong place (or fail).
             flatpak_groups = {}
             for app in system_flatpaks:
-                if app_key(app) in results_by_key:
+                if result_key(app) in results_by_key:
                     continue  # already blocked or failed individually
                 installation = str(
                     getattr(app, "installation", "") or ""
@@ -2903,7 +2924,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
                         "Removed." if result.ok else "Flatpak removal failed."
                     )
                     for app in group_apps:
-                        results_by_key[app_key(app)] = (
+                        results_by_key[result_key(app)] = (
                             result.ok,
                             flatpak_message,
                         )
@@ -2935,12 +2956,12 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
                 if events_note:
                     apt_message = f"{apt_message}\n\n{events_note}"
                 for app in apt_valid_apps:
-                    if app_key(app) not in results_by_key:
-                        results_by_key[app_key(app)] = (result.ok, apt_message)
+                    if result_key(app) not in results_by_key:
+                        results_by_key[result_key(app)] = (result.ok, apt_message)
             except (HelperUnavailable, OSError) as error:
                 fail_group(
                     [app for app in apt_valid_apps
-                     if app_key(app) not in results_by_key],
+                     if result_key(app) not in results_by_key],
                     str(error),
                 )
 
@@ -2950,7 +2971,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
     results = []
 
     for app in apps:
-        key = app_key(app)
+        key = result_key(app)
 
         success, message = results_by_key.get(
             key,
