@@ -16,9 +16,16 @@ installed-application lists.
 
 ## Supported versions
 
-No public release has been published yet. Once releases begin, security fixes
-will target the latest supported release. The maintainer must publish the
-supported-version policy before declaring the first stable release.
+Appector publishes full releases only; the newest published release is
+**v0.3.1**. Security fixes target that latest release, and older releases are
+not maintained. Upgrade through the APT repository (or install the newest
+`.deb`) and re-check the problem there before reporting an issue that may
+already be fixed.
+
+A release marked as a pre-release is not a supported version: GitHub excludes
+it from the in-app update check and it is never published to the stable APT
+repository. The APT repository is the stable channel; files attached to GitHub
+Releases are downloads, not a configured package source.
 
 ## Release integrity
 
