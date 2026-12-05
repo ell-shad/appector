@@ -62,6 +62,10 @@ therefore cannot see pre-releases.
 - The helper client now stops a helper that runs past `HELPER_TIMEOUT`
   (an hour) and says so, killing its process group so a stuck `apt`/`dpkg`
   goes with it, instead of waiting on it indefinitely.
+- APT operations check for a running package manager (apt, apt-get, aptitude,
+  dpkg, PackageKit, unattended-upgrades) before asking for authorization, so
+  a busy system no longer prompts for a password only to fail on the lock. A
+  lock failure after authentication says nothing was changed and to retry.
 - Failed installs and leftover purges now report their error on the progress
   dialog instead of raising `AttributeError`: those paths called a
   `finish_batch_results` method the dialog did not define.

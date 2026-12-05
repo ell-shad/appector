@@ -135,6 +135,97 @@ class S7LockTests(unittest.TestCase):
         self.assertTrue(_proc._command_uses_apt(["apt-get", "remove", "vim"]))
 
 
+class UX1AptLockAdvisoryTests(unittest.TestCase):
+    """UX-1: a busy package manager is caught before polkit asks."""
+
+    def test_probe_recognises_a_running_package_manager(self):
+        with (
+            patch("appector.actions.os.listdir", return_value=["4242"]),
+            patch("appector.actions.os.getpid", return_value=1),
+            patch("appector.actions._proc_comm", return_value="dpkg"),
+        ):
+            self.assertEqual(actions.running_package_manager(), "dpkg")
+
+    def test_probe_ignores_its_own_process(self):
+        with (
+            patch("appector.actions.os.listdir", return_value=["4242"]),
+            patch("appector.actions.os.getpid", return_value=4242),
+            patch("appector.actions._proc_comm", return_value="dpkg"),
+        ):
+            self.assertIsNone(actions.running_package_manager())
+
+    def test_probe_ignores_unrelated_processes(self):
+        with (
+            patch("appector.actions.os.listdir", return_value=["4242"]),
+            patch("appector.actions.os.getpid", return_value=1),
+            patch("appector.actions._proc_comm", return_value="firefox"),
+        ):
+            self.assertIsNone(actions.running_package_manager())
+
+    def test_list_refresh_does_not_authenticate_when_busy(self):
+        with (
+            patch("appector.actions.running_package_manager",
+                  return_value="unattended-upgrades"),
+            patch("appector.actions.helper_client.apt_update") as update,
+        ):
+            refreshed, note = actions._refresh_apt_lists()
+        self.assertFalse(refreshed)
+        self.assertIn("Another package manager", note)
+        self.assertIn("unattended-upgrades", note)
+        update.assert_not_called()
+
+    def _apt_app(self):
+        return SimpleNamespace(
+            manager="APT", package_id="demo-pkg", name="Demo",
+            details="", installation="", marked=False,
+        )
+
+    def test_removal_does_not_authenticate_when_busy(self):
+        with (
+            patch("appector.actions.can_remove_single", return_value=True),
+            patch("appector.actions.simulate_apt_remove_multiple",
+                  return_value=(True, "", ["demo-pkg"])),
+            patch("appector.actions.check_apt_removal_plan",
+                  return_value=(True, "")),
+            patch("appector.actions.running_package_manager", return_value="dpkg"),
+            patch("appector.actions.helper_client.remove_apt") as remove,
+            patch("appector.actions._log_action"),
+        ):
+            success, message = actions.execute_apt_removal(
+                self._apt_app(), plan=object()
+            )
+        self.assertFalse(success)
+        self.assertIn("Another package manager", message)
+        self.assertIn("retry", message)
+        remove.assert_not_called()
+
+    def test_post_auth_lock_failure_uses_the_same_wording(self):
+        from appector.helper_client import HelperResult
+
+        failed = HelperResult(
+            ok=False,
+            message="E: Could not get lock /var/lib/dpkg/lock-frontend. "
+                    "It is held by process 1234 (apt-get)",
+        )
+        with (
+            patch("appector.actions.can_remove_single", return_value=True),
+            patch("appector.actions.simulate_apt_remove_multiple",
+                  return_value=(True, "", ["demo-pkg"])),
+            patch("appector.actions.check_apt_removal_plan",
+                  return_value=(True, "")),
+            patch("appector.actions.running_package_manager", return_value=None),
+            patch("appector.actions.helper_client.remove_apt",
+                  return_value=failed),
+            patch("appector.actions._log_action"),
+        ):
+            success, message = actions.execute_apt_removal(
+                self._apt_app(), plan=object()
+            )
+        self.assertFalse(success)
+        self.assertIn("Another package manager", message)
+        self.assertIn("retry", message)
+
+
 class F2DuplicateDetectionTests(unittest.TestCase):
     """F2: unrelated Flatpaks/Snaps were flagged as duplicates."""
 

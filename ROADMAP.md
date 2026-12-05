@@ -241,8 +241,11 @@ Turn three reviews into one tracked backlog; no product code changes.
       (`ResidualBackupSymlinkTests`).
 - [x] **S-07** — document the simulate-to-execute window / dpkg-lock fail-loud rationale in the
       helper docstring or ADR-0003.
-- [ ] **UX-1** — pre-auth apt-lock advisory probe; specific "another package manager is
-      running" message with retry on post-auth lock failure.
+- [x] **UX-1** — pre-auth apt-lock advisory probe; specific "another package manager is
+      running" message with retry on post-auth lock failure. `running_package_manager()` scans
+      `/proc/<pid>/comm` (apt, apt-get, aptitude, dpkg, packagekitd, unattended-upgr) without
+      privileges; a busy probe skips the helper entirely for list refresh, single removal and the
+      batch APT group, and post-auth lock errors use the same wording and tell the user to retry.
 - **Exit:** every helper action has verified binary + verified nonce + defined consent story;
   staged Flatpak installs consume only reviewed bytes.
 
