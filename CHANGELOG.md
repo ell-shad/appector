@@ -65,11 +65,12 @@ therefore cannot see pre-releases.
 - Conffile lines are parsed up to their trailing 32-hex digest, so
   configuration paths containing spaces are recognised in the leftover
   preview and the size estimate instead of being treated as unparsable.
-- The helper re-queries dpkg metadata immediately before removing, purging,
-  autoremoving or upgrading packages and refuses `Essential: yes` or
-  `Priority: required/important` packages; a query that cannot be run at all
+- The helper re-queries dpkg metadata immediately before removing, purging
+  or autoremoving packages and refuses `Essential: yes` or
+  `Priority: required/important` ones; a query that cannot be run at all
   fails closed, while a package dpkg does not describe still falls back to
-  the static policy lists.
+  the static policy lists. Upgrades are exempt from this gate, because
+  upgrading core packages is routine security work.
 - `ui.json` is now written atomically with mode 0600 (temporary file
   beside the target, `os.replace`), so a crash cannot truncate the saved
   view state and a failed save is recorded in the activity log.

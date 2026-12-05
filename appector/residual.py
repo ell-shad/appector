@@ -40,7 +40,7 @@ from uuid import uuid4
 from . import helper_client
 from .helper_client import HelperUnavailable
 from ._proc import _log_action, _run_command_raw
-from .paths import is_acceptable_private_dir, state_dir
+from .paths import is_acceptable_private_dir, state_dir, write_private_json
 from .plans import Plan
 from .policy import (
     _base_package_name,
@@ -242,29 +242,7 @@ def _same_package_instance(requested, simulated):
     return not requested_arch or not simulated_arch
 
 
-def _write_json_private(path, data):
-    encoded = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    descriptor = os.open(path, flags, 0o600)
-    try:
-        with os.fdopen(descriptor, "wb") as output:
-            output.write(encoded)
-            output.write(b"\n")
-    except Exception:
-        try:
-            os.close(descriptor)
-        except OSError:
-            pass
-        raise
 
-
-def _write_json_private_update(path, data):
-    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
-    _write_json_private(temporary, data)
-    os.replace(temporary, path)
-    os.chmod(path, 0o600)
 
 
 def _ensure_backup_parents(directory: Path, files_dir: Path):
@@ -361,7 +339,7 @@ def _backup_residual_conffiles(package_ids, skip_unreadable=False):
         ),
     }
     manifest_path = backup_dir / "manifest.json"
-    _write_json_private(manifest_path, manifest)
+    write_private_json(manifest_path, manifest)
     records_by_path = {}
     total_backed_up_bytes = 0
     backed_up_files = 0
@@ -518,14 +496,14 @@ def _backup_residual_conffiles(package_ids, skip_unreadable=False):
                     if record.get("type") == "file":
                         total_backed_up_bytes += int(record.get("size", 0) or 0)
                 manifest["files"].append(record)
-                _write_json_private_update(manifest_path, manifest)
+                write_private_json(manifest_path, manifest)
 
         manifest["status"] = "complete"
-        _write_json_private_update(manifest_path, manifest)
+        write_private_json(manifest_path, manifest)
     except Exception as error:
         manifest["error"] = str(error)
         try:
-            _write_json_private_update(manifest_path, manifest)
+            write_private_json(manifest_path, manifest)
         except OSError:
             pass
         raise OSError(

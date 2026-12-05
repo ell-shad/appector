@@ -65,7 +65,8 @@ Protocol:
   (streamed process output), action-specific events (e.g. `backup`), and a
   final mandatory `result`. Every event echoes the nonce, so spoofed
   `output` lines from maintainer scripts cannot inject a fake result —
-  the client drops any event whose nonce mismatches.
+  a missing or mismatched nonce, or a non-consecutive sequence number, ends
+  the session instead of being ignored.
 - Fail fast: if the helper or pkexec is unavailable, the operation is
   refused with an explicit message *before* any backup or partial work; the
   old "run unprivileged and fail late" fallback is gone.

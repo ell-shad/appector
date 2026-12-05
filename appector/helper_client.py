@@ -2,8 +2,9 @@
 
 Spawns `pkexec /usr/lib/appector/appector-helper <action>`, writes one JSON
 request to its stdin and reads JSON-lines events from its stdout. Events
-whose nonce does not match the request's are dropped, so spoofed output
-from package maintainer scripts cannot forge a result.
+whose nonce does not match the request's, or whose sequence number is not
+consecutive, end the session, so spoofed output from package maintainer
+scripts cannot forge a result.
 
 Fails fast with a clear error when pkexec or the helper is unavailable —
 the old code paths silently ran unprivileged and failed late, after
@@ -110,6 +111,12 @@ def _kill_process_group(process) -> None:
         process.kill()
     except (OSError, AttributeError):
         pass
+
+
+def _fail_session(process, message) -> None:
+    """Stop a protocol-violating helper session and report why."""
+    _kill_process_group(process)
+    raise HelperProtocolError(message)
 
 
 def _verify_helper_installation(path: Path) -> None:
@@ -279,24 +286,24 @@ def run_helper(
             # S-04: a missing or foreign nonce is a protocol violation, not
             # noise to ignore; the session stops instead of guessing.
             if event.get("nonce") != nonce:
-                _kill_process_group(process)
-                raise HelperProtocolError(
+                _fail_session(
+                    process,
                     "The Appector helper sent an event with a missing or foreign "
-                    "nonce. The session was stopped; nothing further was run."
+                    "nonce. The session was stopped; nothing further was run.",
                 )
             seq = event.get("seq")
             if not isinstance(seq, int) or isinstance(seq, bool):
-                _kill_process_group(process)
-                raise HelperProtocolError(
+                _fail_session(
+                    process,
                     "The installed Appector package is older than this version "
                     "of the app: its helper sends no event sequence numbers. "
-                    "Upgrade the Appector package and retry."
+                    "Upgrade the Appector package and retry.",
                 )
             if seq != expected_seq:
-                _kill_process_group(process)
-                raise HelperProtocolError(
+                _fail_session(
+                    process,
                     f"The Appector helper's event sequence broke at {seq} "
-                    f"(expected {expected_seq}); refusing the session."
+                    f"(expected {expected_seq}); refusing the session.",
                 )
             expected_seq += 1
             if event.get("type") == "output" and output_callback is not None:

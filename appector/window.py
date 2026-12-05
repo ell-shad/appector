@@ -3,7 +3,6 @@ import os
 import shutil
 import stat
 import subprocess
-import tempfile
 from pathlib import Path
 
 import gi
@@ -4881,40 +4880,14 @@ class MainWindow(Adw.ApplicationWindow):
 
     def save_marked_keys(self):
         """Persist staged removal marks with user-only permissions."""
-        path = self._state_dir() / "marked.json"
-        descriptor = None
-        temporary_path = None
         try:
-            self._state_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
-            descriptor, temporary_path = tempfile.mkstemp(
-                prefix=".appector-marked-",
-                dir=str(self._state_dir()),
+            write_private_json(
+                self._state_dir() / "marked.json",
+                {"marked": sorted(self.marked_keys)},
             )
-            with os.fdopen(
-                descriptor, "w", encoding="utf-8"
-            ) as output:
-                descriptor = None
-                json.dump(
-                    {"marked": sorted(self.marked_keys)},
-                    output,
-                    indent=2,
-                )
-                output.write("\n")
-            # mkstemp already creates the file 0600, and os.replace keeps that
-            # mode, so no explicit chmod is needed.
-            os.replace(temporary_path, path)
-            temporary_path = None
         except (OSError, TypeError, ValueError):
             # Mark persistence is a convenience; never let it break the UI.
             pass
-        finally:
-            if descriptor is not None:
-                os.close(descriptor)
-            if temporary_path:
-                try:
-                    os.unlink(temporary_path)
-                except OSError:
-                    pass
 
     # ------------------------------------------------------------
     # Marking

@@ -57,32 +57,27 @@ def _query(valid_ids):
     return metadata, None
 
 
-def get_apt_metadata_map(package_ids: list[str]) -> dict[str, dict]:
+def get_apt_metadata_map(
+    package_ids: list[str], *, strict: bool = False
+) -> dict[str, dict]:
     """Return ``{name:arch: {"essential": ..., "priority": ..., "section": ...}}``.
 
     Packages that cannot be queried are simply absent; callers treat a
     missing entry as "no metadata" and fall back to the policy lists.
-    """
-    valid = [pid for pid in (package_ids or []) if _is_safe_package_id(pid)]
-    if not valid:
-        return {}
-    metadata, _error = _query(valid)
-    return metadata or {}
 
-
-def get_apt_metadata_map_strict(package_ids: list[str]) -> dict[str, dict]:
-    """Like :func:`get_apt_metadata_map`, but raise when dpkg cannot be run.
-
-    META-1 uses this root-side, where an unanswerable query must not silently
-    downgrade a safety decision. A query that ran and reported no packages
-    still returns ``{}``: callers fall back to the static policy lists.
+    With ``strict=True`` (META-1, root side) a query that cannot be run at
+    all raises :class:`MetadataUnavailable` instead of degrading to "no
+    metadata". A query that ran but reported no packages still returns
+    ``{}``, because the static policy lists remain its complement.
     """
     valid = [pid for pid in (package_ids or []) if _is_safe_package_id(pid)]
     if not valid:
         return {}
     metadata, error = _query(valid)
     if metadata is None:
-        raise MetadataUnavailable(error or "dpkg-query could not be run")
+        if strict:
+            raise MetadataUnavailable(error or "dpkg-query could not be run")
+        return {}
     return metadata
 
 

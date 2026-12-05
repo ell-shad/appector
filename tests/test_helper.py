@@ -444,6 +444,15 @@ class AptUpdateHelperTests(unittest.TestCase):
         self.assertEqual(events[-1]["seq"], 1)
         self.assertEqual(events[-1]["nonce"], _nonce())
 
+    def test_rejection_without_a_parseable_nonce_omits_it(self):
+        stream = io.StringIO()
+        helper.process_request(
+            {"version": 1, "action": "nope", "nonce": "bad"}, stream=stream
+        )
+        event = json.loads(stream.getvalue().splitlines()[-1])
+        self.assertEqual(event["seq"], 1)
+        self.assertNotIn("nonce", event)
+
     def test_apt_update_without_apt_get_fails_cleanly(self):
         with patch("appector.helper.shutil.which", return_value=None):
             result = helper.process_request(
@@ -519,7 +528,7 @@ class MetadataGateTests(unittest.TestCase):
 
     def test_essential_package_is_refused(self):
         with patch(
-            "appector.apt_metadata.get_apt_metadata_map_strict",
+            "appector.apt_metadata.get_apt_metadata_map",
             return_value={
                 "demo-pkg": {
                     "essential": "yes", "priority": "optional", "section": "admin"
@@ -532,7 +541,7 @@ class MetadataGateTests(unittest.TestCase):
 
     def test_required_priority_is_refused(self):
         with patch(
-            "appector.apt_metadata.get_apt_metadata_map_strict",
+            "appector.apt_metadata.get_apt_metadata_map",
             return_value={
                 "demo-pkg": {
                     "essential": "no", "priority": "required", "section": "admin"
@@ -547,7 +556,7 @@ class MetadataGateTests(unittest.TestCase):
         from appector.apt_metadata import MetadataUnavailable
 
         with patch(
-            "appector.apt_metadata.get_apt_metadata_map_strict",
+            "appector.apt_metadata.get_apt_metadata_map",
             side_effect=MetadataUnavailable("dpkg-query is missing"),
         ):
             ok, message = helper._metadata_gate(["demo-pkg"])
@@ -556,11 +565,40 @@ class MetadataGateTests(unittest.TestCase):
 
     def test_package_dpkg_does_not_describe_falls_back_to_static_lists(self):
         with patch(
-            "appector.apt_metadata.get_apt_metadata_map_strict", return_value={}
+            "appector.apt_metadata.get_apt_metadata_map", return_value={}
         ):
             ok, message = helper._metadata_gate(["demo-pkg"])
         self.assertTrue(ok)
         self.assertEqual(message, "")
+
+    def test_strict_query_raises_when_dpkg_cannot_run(self):
+        from appector import apt_metadata
+
+        with patch("appector.apt_metadata.subprocess.run",
+                   side_effect=OSError("no dpkg")):
+            with self.assertRaises(apt_metadata.MetadataUnavailable):
+                apt_metadata.get_apt_metadata_map(["demo-pkg"], strict=True)
+            self.assertEqual(apt_metadata.get_apt_metadata_map(["demo-pkg"]), {})
+
+    def test_upgrade_of_an_important_package_is_not_gated(self):
+        with (
+            patch("appector.helper.shutil.which", return_value="/usr/bin/apt-get"),
+            patch("appector.helper._simulate_apt", return_value=(0, "", [])),
+            patch("appector.helper._metadata_gate") as gate,
+            patch("appector.helper._run_streaming") as run,
+        ):
+            run.return_value = SimpleNamespace(
+                success=True, output="", returncode=0
+            )
+            result = helper.handle_apt_upgrade(
+                {
+                    "packages": ["demo-pkg"],
+                    "plan": _plan(action="apt-upgrade", removed=()),
+                },
+                None,
+            )
+        self.assertTrue(result["ok"])
+        gate.assert_not_called()
 
     def test_remove_apt_refuses_before_running_anything(self):
         plan = _plan()
@@ -574,7 +612,7 @@ class MetadataGateTests(unittest.TestCase):
             patch("appector.helper._simulate_apt",
                   return_value=(0, "", ["demo-pkg"])),
             patch(
-                "appector.apt_metadata.get_apt_metadata_map_strict",
+                "appector.apt_metadata.get_apt_metadata_map",
                 return_value={
                     "demo-pkg": {
                         "essential": "yes", "priority": "optional",
