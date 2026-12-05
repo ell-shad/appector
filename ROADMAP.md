@@ -243,7 +243,7 @@ Turn three reviews into one tracked backlog; no product code changes.
       helper docstring or ADR-0003.
 - [x] **UX-1** — pre-auth apt-lock advisory probe; specific "another package manager is
       running" message with retry on post-auth lock failure. `running_package_manager()` scans
-      `/proc/<pid>/comm` (apt, apt-get, aptitude, dpkg, packagekitd, unattended-upgr) without
+      `/proc/<pid>/comm` (apt, apt-get, aptitude, dpkg, unattended-upgr) without
       privileges; a busy probe skips the helper entirely for list refresh, single removal and the
       batch APT group, and post-auth lock errors use the same wording and tell the user to retry.
 - **Exit:** every helper action has verified binary + verified nonce + defined consent story;
@@ -292,8 +292,10 @@ follows them. Pair every extraction with tests first — one seam per change, AD
 - [ ] **A-03** — finish ADR-0002: callers import `appector.managers.flatpak` directly; move
       .deb review/install → `managers/deb.py`, AppImage → `managers/appimage.py`.
 - [ ] **A-04** — thin GObject `AppItem` wrapping `AppEntry`; diff-by-key store rebuild.
-- [ ] **A-07** — amend ADR-0002 (window as composition root) **or** enforce with
-      import-linter once extraction lands.
+- [x] **A-07** — amend ADR-0002 (window as composition root) **or** enforce with
+      import-linter once extraction lands. Amended: MainWindow is the composition root and may
+      import policy/_proc/residual/actions; the enforced direction is that nothing below the
+      window imports it or UI, and import-linter is deferred until A-03/A-01 reshape the edges.
 - [ ] **A-06** — narrow broad catches for non-best-effort paths, log at WARNING; single Debian
       version comparator with graceful fallback when dpkg is absent.
 - [ ] **A-02 (ratchet)** — move extracted logic into coverage-eligible modules, remove them from
