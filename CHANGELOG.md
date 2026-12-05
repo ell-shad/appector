@@ -62,6 +62,12 @@ therefore cannot see pre-releases.
 - The helper client now stops a helper that runs past `HELPER_TIMEOUT`
   (an hour) and says so, killing its process group so a stuck `apt`/`dpkg`
   goes with it, instead of waiting on it indefinitely.
+- Failed installs and leftover purges now report their error on the progress
+  dialog instead of raising `AttributeError`: those paths called a
+  `finish_batch_results` method the dialog did not define.
+- Internal cleanup: the dead `progress.py` windows are gone, the `details.py`
+  shim is folded into `appector/ui/details_window.py`, and progress-dialog
+  attributes are named `*_progress_dialog`.
 - Removed the unused gettext scaffolding (`appector/i18n.py` and its startup
   call): the UI is English-only, so it no longer implies translated strings
   that no catalog provides. The shipped German `.desktop`, metainfo and
