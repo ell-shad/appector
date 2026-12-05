@@ -636,6 +636,56 @@ APT_LOCK_MARKERS = (
 )
 
 
+# UX-1: process names that mean another package manager is working.
+# /proc/<pid>/comm truncates names to 15 characters.
+APT_LOCK_PROCESS_NAMES = {
+    "apt": "APT",
+    "apt-get": "APT",
+    "aptitude": "APT",
+    "dpkg": "dpkg",
+    "packagekitd": "PackageKit",
+    "unattended-upgr": "unattended-upgrades",
+}
+
+
+def _proc_comm(pid):
+    """Read one process's short name (world-readable, needs no root)."""
+    try:
+        with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace") as handle:
+            return handle.read().strip()
+    except OSError:
+        return ""
+
+
+def running_package_manager():
+    """UX-1: best-effort pre-auth probe for a busy APT/dpkg front end.
+
+    Scanning ``/proc/<pid>/comm`` needs no root and no lock-file access, so
+    it can run before polkit appears. Advisory only: a manager that starts
+    after the probe is still caught by the post-auth lock check.
+    """
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return None
+    own = os.getpid()
+    for name in entries:
+        if not name.isdigit() or int(name) == own:
+            continue
+        label = APT_LOCK_PROCESS_NAMES.get(_proc_comm(name))
+        if label:
+            return label
+    return None
+
+
+def apt_lock_busy_message(label):
+    """The one wording used before and after authentication (UX-1)."""
+    return (
+        f"Another package manager is running right now ({label}). "
+        "Nothing was changed. Wait for it to finish, then retry."
+    )
+
+
 def _apt_lock_is_held(message):
     lowered = (message or "").lower()
     return any(marker in lowered for marker in APT_LOCK_MARKERS)
@@ -649,6 +699,11 @@ def _refresh_apt_lists():
     run. A helper that ran but failed is reported, because the check would
     otherwise leave the user guessing why the lists are still old.
     """
+    busy = running_package_manager()
+    if busy:
+        # Never ask polkit to authenticate an operation that is already
+        # known to fail on the lock (UX-1).
+        return False, apt_lock_busy_message(busy)
     try:
         result = helper_client.apt_update()
     except HelperUnavailable:
@@ -672,11 +727,7 @@ def _refresh_apt_lists():
             "update data."
         )
     if _apt_lock_is_held(result.message):
-        return False, (
-            "Another package manager is refreshing the APT package lists "
-            "right now (the APT lists lock is held); wait for it to finish, "
-            "then check again."
-        )
+        return False, apt_lock_busy_message("the APT lists lock is held")
     return False, f"Refreshing the APT package lists reported a failure: {first_line}"
 
 
@@ -2411,6 +2462,13 @@ def execute_apt_removal(app, purge=False, plan=None):
         _log_action(f"APT_REMOVE_BLOCKED {key} reason=plan-mismatch")
         return False, plan_message
 
+    # UX-1: do not authenticate a removal that is already known to fail on
+    # the lock; the probe is advisory and the helper still re-checks.
+    busy = running_package_manager()
+    if busy:
+        _log_action(f"APT_REMOVE_BLOCKED {key} reason=package-manager-busy")
+        return False, apt_lock_busy_message(busy)
+
     # S6: the removal runs through the privileged helper, which
     # re-validates the plan and the policy as root. A purge's conffile
     # backup is made there too, as root (S9).
@@ -2442,6 +2500,8 @@ def execute_apt_removal(app, purge=False, plan=None):
         if backup_note:
             message = f"{message}\n\n{backup_note}"
     else:
+        if _apt_lock_is_held(message):
+            message = apt_lock_busy_message("the dpkg lock was held")
         _log_action(f"APT_REMOVE_FAILED {key} error={message}")
         if backup_note:
             message = f"{message}\n\n{backup_note}"
@@ -3023,7 +3083,10 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
                 except (HelperUnavailable, OSError) as error:
                     fail_group(group_apps, str(error))
 
-        if apt_ids and apt_plan is None:
+        busy = running_package_manager() if apt_ids else None
+        if apt_ids and busy:
+            fail_group(apt_valid_apps, apt_lock_busy_message(busy))
+        elif apt_ids and apt_plan is None:
             # Never fabricate a plan from the live simulation: consent must
             # bind to the preview the user actually confirmed (S4). The
             # gate above usually catches this earlier.
@@ -3039,6 +3102,8 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
                 apt_message = result.message or (
                     "Removed." if result.ok else "APT removal failed."
                 )
+                if not result.ok and _apt_lock_is_held(apt_message):
+                    apt_message = apt_lock_busy_message("the dpkg lock was held")
                 events_note = ""
                 for event in result.events:
                     if event.get("type") == "backup":
