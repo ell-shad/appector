@@ -748,6 +748,24 @@ class AptListsStalenessTests(unittest.TestCase):
             result["notes"],
         )
 
+    def test_non_interactive_check_never_prompts_for_root(self):
+        with (
+            patch(
+                "appector.actions.shutil.which",
+                side_effect=lambda name: "/usr/bin/apt" if name == "apt" else None,
+            ),
+            patch("appector.actions._run_command_raw", return_value=(0, "")),
+            patch("appector.actions.apt_lists_age_days", return_value=9.0),
+            patch("appector.helper_client.apt_update") as refresh,
+        ):
+            _success, result = actions.check_available_updates(interactive=False)
+
+        refresh.assert_not_called()
+        self.assertTrue(
+            any("9 days ago" in note for note in result["notes"]),
+            result["notes"],
+        )
+
     def test_apt_lock_holder_is_named(self):
         lock_output = (
             "E: Could not get lock /var/lib/apt/lists/lock. It is held by "

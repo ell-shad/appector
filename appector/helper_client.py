@@ -13,7 +13,9 @@ backups had already been made.
 import json
 import os
 import shutil
+import signal
 import subprocess
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from collections.abc import Callable
@@ -185,6 +187,24 @@ def run_helper(
     except OSError as error:
         raise HelperUnavailable(f"Could not start the Appector helper: {error}") from error
 
+    timed_out = threading.Event()
+
+    def _on_deadline():
+        timed_out.set()
+        # start_new_session made the helper its own group leader, so this
+        # also stops anything it spawned (apt-get, dpkg).
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        except OSError:
+            try:
+                process.kill()
+            except OSError:
+                pass
+
+    watchdog = threading.Timer(HELPER_TIMEOUT, _on_deadline)
+    watchdog.daemon = True
+    watchdog.start()
+
     try:
         if process.stdin is None or process.stdout is None:
             raise HelperProtocolError(
@@ -232,6 +252,13 @@ def run_helper(
             process.kill()
             returncode = process.wait()
 
+        if result_event is None and timed_out.is_set():
+            raise HelperProtocolError(
+                f"The Appector helper did not finish within {HELPER_TIMEOUT:g} "
+                "seconds and was stopped. The operation may be incomplete; "
+                "check for a stuck apt or dpkg process before retrying."
+            )
+
         if result_event is None:
             detail = (stderr or "").strip()
             if _prompt_was_dismissed(detail):
@@ -264,6 +291,7 @@ def run_helper(
             returncode=result_event.get("returncode", returncode),
         )
     finally:
+        watchdog.cancel()
         for stream in (process.stdin, process.stdout, process.stderr):
             if stream is not None:
                 try:

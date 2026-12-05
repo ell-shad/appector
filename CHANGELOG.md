@@ -59,6 +59,12 @@ therefore cannot see pre-releases.
   `apt-get` output.
 - The helper now reads at most 1 MiB of request from stdin and rejects
   anything larger before parsing, instead of reading it all into memory.
+- The helper client now stops a helper that runs past `HELPER_TIMEOUT`
+  (an hour) and says so, killing its process group so a stuck `apt`/`dpkg`
+  goes with it, instead of waiting on it indefinitely.
+- The update check only asks for root when the user started it:
+  `check_available_updates(interactive=False)` skips the refresh for future
+  background checks and keeps the stale-lists warning.
 - The install dialog no longer runs `flatpak remotes` on every keystroke: the
   Flathub check is cached per scope and warmed in the background, and the
   leftover-purge preview collects its size estimate and conffile counts in the

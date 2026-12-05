@@ -10,6 +10,7 @@ import io
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -454,6 +455,29 @@ class HelperStdinLimitTests(unittest.TestCase):
         self.assertEqual(events[0]["type"], "start")
         self.assertNotIn("1 MiB", events[-1]["message"])
         self.assertEqual(returncode, 1)
+
+
+class HelperDeadlineTests(unittest.TestCase):
+    """HELPER_TIMEOUT: a stalled helper is killed and reported."""
+
+    def test_stalled_helper_is_stopped_at_the_deadline(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            script = Path(temporary) / "stall-helper"
+            script.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
+            script.chmod(0o755)
+            with (
+                patch.object(helper_client, "helper_path", return_value=script),
+                patch.object(helper_client, "HELPER_TIMEOUT", 0.2),
+                patch.object(helper_client.os, "geteuid", return_value=0),
+            ):
+                started = time.monotonic()
+                with self.assertRaises(
+                    helper_client.HelperProtocolError
+                ) as caught:
+                    helper_client.run_helper("apt-update")
+                elapsed = time.monotonic() - started
+        self.assertIn("did not finish", str(caught.exception))
+        self.assertLess(elapsed, 10)
 
 
 class HelperClientTests(unittest.TestCase):
