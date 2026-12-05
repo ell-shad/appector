@@ -45,8 +45,10 @@ therefore cannot see pre-releases.
   root into the invoking user's `purge-backups` directory, refuses the purge
   when a file cannot be backed up, and reports the backup path in the result.
 - The update check no longer runs `apt-get update` without root (it could
-  never write the package lists and warned on every check). It warns only when
-  the cached APT lists are measurably old, naming their age.
+  never write the package lists). When the cached APT lists are measurably
+  old it now refreshes them through the privileged helper's new `apt-update`
+  action (one polkit prompt), and still falls back to naming their age when
+  no refresh happens.
 - The install dialog no longer runs `flatpak remotes` on every keystroke: the
   Flathub check is cached per scope and warmed in the background, and the
   leftover-purge preview collects its size estimate and conffile counts in the

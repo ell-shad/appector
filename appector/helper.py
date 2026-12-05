@@ -46,6 +46,7 @@ ALLOWED_ACTIONS = {
     "remove-snap",
     "remove-flatpak-system",
     "apt-autoremove",
+    "apt-update",
     "apt-upgrade",
     "flatpak-update-system",
 }
@@ -716,6 +717,28 @@ def handle_apt_autoremove(request, stream):
             "returncode": result.returncode}
 
 
+def handle_apt_update(request, stream):
+    """F-03: refresh the APT package lists as root.
+
+    `apt-get update` writes /var/lib/apt/lists, which only root can do; the
+    unprivileged attempt always failed. The update check asks for this
+    refresh when the cached lists are old, so it can actually refresh
+    instead of only warning about stale data.
+    """
+    apt_get = shutil.which("apt-get")
+    if not apt_get:
+        return {"ok": False, "message": "apt-get is not available."}
+    result = _run_streaming(
+        stream, _apt_command(apt_get, ["update"], []), uses_apt=True
+    )
+    return {
+        "ok": result.success,
+        "message": result.output
+        or ("Package lists refreshed." if result.success else "apt-get update failed."),
+        "returncode": result.returncode,
+    }
+
+
 def handle_apt_upgrade(request, stream):
     apt_get = shutil.which("apt-get")
     if not apt_get:
@@ -764,6 +787,7 @@ HANDLERS = {
     "remove-snap": handle_remove_snap,
     "remove-flatpak-system": handle_remove_flatpak_system,
     "apt-autoremove": handle_apt_autoremove,
+    "apt-update": handle_apt_update,
     "apt-upgrade": handle_apt_upgrade,
     "flatpak-update-system": handle_flatpak_update_system,
 }

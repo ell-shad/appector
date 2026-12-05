@@ -617,6 +617,29 @@ def apt_lists_age_days(lists_dir=None) -> float | None:
     return max(0.0, (time.time() - newest) / 86400.0)
 
 
+def _refresh_apt_lists():
+    """Ask the privileged helper to refresh the APT package lists.
+
+    Returns ``(refreshed, note)``. Without a usable helper the note is
+    empty: the age warning below is the fallback and already says what to
+    run. A helper that ran but failed is reported, because the check would
+    otherwise leave the user guessing why the lists are still old.
+    """
+    try:
+        result = helper_client.apt_update()
+    except HelperUnavailable:
+        return False, ""
+    except helper_client.HelperProtocolError as error:
+        return False, f"Could not refresh the APT package lists as root: {error}"
+    if result.ok:
+        return True, ""
+    first_line = next(
+        (line.strip() for line in result.message.splitlines() if line.strip()),
+        "apt-get update failed.",
+    )
+    return False, f"Could not refresh the APT package lists as root: {first_line}"
+
+
 def check_available_updates():
     """Return structured update listings from APT, Flatpak, and Snap."""
     updates = []
@@ -627,11 +650,18 @@ def check_available_updates():
 
     apt_command = shutil.which("apt")
     if apt_command:
-        # F-03: an unprivileged `apt-get update` cannot write the package
-        # lists, so it always failed and appended a warning to every check.
-        # Do not attempt it; warn only when the cached lists are measurably
-        # old, and leave the root-side refresh to the helper phases.
+        # F-03: `apt-get update` writes /var/lib/apt/lists, which only root
+        # can do, so an unprivileged attempt always failed and appended a
+        # warning to every check. Refresh through the privileged helper
+        # only when the cached lists are measurably old, and keep the age
+        # warning as the fallback when no refresh happened.
         age = apt_lists_age_days()
+        if age is None or age >= APT_LISTS_STALE_DAYS:
+            refreshed, refresh_note = _refresh_apt_lists()
+            if refresh_note:
+                notes.append(refresh_note)
+            if refreshed:
+                age = apt_lists_age_days()
         if age is not None and age >= APT_LISTS_STALE_DAYS:
             notes.append(
                 "The APT package lists were last refreshed "

@@ -50,6 +50,7 @@ so prompts are specific and reviewable:
 | `com.appector.appector.remove-snap` | snap remove |
 | `com.appector.appector.remove-flatpak-system` | flatpak uninstall (system scope) |
 | `com.appector.appector.apt-autoremove` | apt-get autoremove |
+| `com.appector.appector.apt-update` | apt-get update (refresh the package lists) |
 | `com.appector.appector.apt-upgrade` | apt-get install --only-upgrade |
 | `com.appector.appector.flatpak-update-system` | flatpak update (system scope) |
 

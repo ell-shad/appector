@@ -270,6 +270,11 @@ def apt_autoremove(plan, output_callback=None) -> HelperResult:
     return run_helper("apt-autoremove", plan=plan, output_callback=output_callback)
 
 
+def apt_update(output_callback=None) -> HelperResult:
+    """Refresh the APT package lists as root (the update check)."""
+    return run_helper("apt-update", output_callback=output_callback)
+
+
 def apt_upgrade(packages, plan, output_callback=None) -> HelperResult:
     return run_helper(
         "apt-upgrade", packages=packages, plan=plan, output_callback=output_callback
