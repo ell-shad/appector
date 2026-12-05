@@ -8,6 +8,11 @@ events to stdout. Never uses a shell; never installs a user-writable path.
 This module is importable so the validation and handlers can be unit-tested
 without root (tests inject subprocess fakes); the `main()` entry point is
 what the installed program runs.
+
+Execution deliberately fails loudly rather than pretending to be atomic:
+the helper's own re-simulation and the real apt call cannot share the dpkg
+lock, so a changed package database surfaces as apt's failure and the user
+re-previews. See "The simulate-to-execute window" in ADR-0003 (S-07).
 """
 
 import hashlib

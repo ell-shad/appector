@@ -128,8 +128,11 @@ running continuously. Phases 1–3 have natural internal parallelism (see §5).
 ### Phase 0 — Reconciliation & baseline *(XS, do first)*
 Turn three reviews into one tracked backlog; no product code changes.
 
-- [ ] Resolve **D5/BACKUP-1**: read the residual-backup writers and decide whether `O_NOFOLLOW`
+- [x] Resolve **D5/BACKUP-1**: read the residual-backup writers and decide whether `O_NOFOLLOW`
       discipline is present; record the verdict (fix belongs in Phase 2 if needed).
+      **Verdict (2026-12-05):** present — sources and destinations are opened with
+      `O_NOFOLLOW` (destination also `O_EXCL`) and inode/device are re-checked around the copy;
+      no writer change needed.
 - [ ] Re-verify each High finding at `6a949c3` (R3 was reviewed on a 3 Dec working tree; R1 on
       the same commit) and note any drift; strike R1 §3.7 per D1.
 - [ ] Adopt this register as the single tracking list; assign each item an issue/milestone.
@@ -220,9 +223,10 @@ Turn three reviews into one tracked backlog; no product code changes.
 - [x] **S-08** — hard read cap (~1 MiB) on helper stdin before `json.loads`.
 - [x] **S-09** — restrict `install-deb` sources to invoking-user ownership/home/tmp roots; drop
       `allow_gui=true` from all eight polkit actions (console helper needs no DISPLAY).
-- [ ] **BACKUP-1 (if confirmed by Phase 0)** — reuse staging open helpers (`O_NOFOLLOW|O_EXCL`,
-      pre-write owner check) for the residual-backup writer + planted-symlink regression test.
-- [ ] **S-07** — document the simulate-to-execute window / dpkg-lock fail-loud rationale in the
+- [x] **BACKUP-1 (resolved by Phase 0)** — the writer already uses `O_NOFOLLOW`/`O_EXCL` on
+      sources and destinations; added the planted-symlink regression test
+      (`ResidualBackupSymlinkTests`).
+- [x] **S-07** — document the simulate-to-execute window / dpkg-lock fail-loud rationale in the
       helper docstring or ADR-0003.
 - [ ] **UX-1** — pre-auth apt-lock advisory probe; specific "another package manager is
       running" message with retry on post-auth lock failure.

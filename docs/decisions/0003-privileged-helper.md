@@ -103,6 +103,31 @@ checked is attacker-controllable up to the moment root acts:
 The helper runs only as root (`os.geteuid() != 0` → refuse), reads the
 request once from stdin, and exits after one action.
 
+## The simulate-to-execute window (S-07)
+
+The helper never trusts the client's simulation. It re-runs
+`apt-get --simulate` itself, recomputes the plan hash and refuses when the
+result no longer matches the confirmed preview. That still leaves a window:
+between the helper's simulation and its real `apt-get` call, another package
+manager can change the package database, and apt offers no way to hold the
+dpkg lock across "verify, then execute".
+
+Appector therefore fails loudly instead of pretending to be atomic:
+
+- if the world changed, apt/dpkg's own dependency resolver refuses or
+  resolves differently and exits non-zero; the helper returns that exit code
+  and output as a failure, and nothing is retried automatically;
+- the plan binding protects against the helper executing *more* than the user
+  approved, not against apt legitimately resolving the approved operation
+  against newer data; the user sees the failure and must re-preview;
+- the metadata gate re-reads `Essential`/`Priority` from dpkg immediately
+  before a removal and fails closed, so the most consequential part of the
+  decision is made as late as possible;
+- the APT/dpkg lock is not probed in advance and never waited on. If another
+  manager holds it, the command fails immediately with apt's own lock
+  message; the update-check refresh recognises that message and names the
+  lock holder instead of echoing raw output.
+
 ## Consequences
 
 - Polkit prompts now name the exact operation ("Install reviewed Debian
