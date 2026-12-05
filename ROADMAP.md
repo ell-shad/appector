@@ -204,7 +204,7 @@ Turn three reviews into one tracked backlog; no product code changes.
 
 ### Phase 3 — Privilege-boundary & install-integrity hardening *(S–M)*
 
-- [ ] **S-04** — treat missing/mismatched nonce as protocol violation (helper attaches nonce to
+- [x] **S-04** — treat missing/mismatched nonce as protocol violation (helper attaches nonce to
       rejection results when parseable); mandatory nonce + monotonic sequence on every event;
       terminate session, toast, reset state.
 - [x] **HELPER-1** — startup verification of the packaged helper (uid 0, mode ≤ 0755, no
@@ -218,7 +218,7 @@ Turn three reviews into one tracked backlog; no product code changes.
       to state the polkit prompt is the boundary for those operations.
 - [x] **S-06** — one journal line per executed handler (action, package list, invoking UID).
 - [x] **S-08** — hard read cap (~1 MiB) on helper stdin before `json.loads`.
-- [ ] **S-09** — restrict `install-deb` sources to invoking-user ownership/home/tmp roots; drop
+- [x] **S-09** — restrict `install-deb` sources to invoking-user ownership/home/tmp roots; drop
       `allow_gui=true` from all eight polkit actions (console helper needs no DISPLAY).
 - [ ] **BACKUP-1 (if confirmed by Phase 0)** — reuse staging open helpers (`O_NOFOLLOW|O_EXCL`,
       pre-write owner check) for the residual-backup writer + planted-symlink regression test.
