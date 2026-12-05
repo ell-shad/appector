@@ -217,6 +217,8 @@ class MainWindow(Adw.ApplicationWindow):
             tooltip_text="Grid view",
         )
         self.grid_view_button.set_group(self.table_view_button)
+        _set_accessible_label(self.table_view_button, "Table view")
+        _set_accessible_label(self.grid_view_button, "Grid view")
         self.table_view_button.set_active(self.view_mode == "table")
         self.grid_view_button.set_active(self.view_mode == "grid")
         self.table_view_button.connect(
@@ -2774,7 +2776,6 @@ class MainWindow(Adw.ApplicationWindow):
         for scope in ("all", "apps", "system"):
             button = Gtk.ToggleButton(label=scope.capitalize())
             button.set_hexpand(True)
-            button.set_focusable(False)
             button.connect("toggled", self.on_scope_toggled, scope)
             if scope_group is None:
                 scope_group = button
@@ -2812,7 +2813,6 @@ class MainWindow(Adw.ApplicationWindow):
         self.active_manager_filters = set()
         for manager in ("APT", "Snap", "Flatpak", "AppImage", "Manual", "Leftover"):
             chip = Gtk.ToggleButton(label=f"{manager} (0)")
-            chip.set_focusable(False)
             chip.set_tooltip_text(f"Show only {manager} items")
             chip.connect("toggled", self.on_manager_filter_toggled, manager)
             self.manager_filter_buttons[manager] = chip
@@ -4127,7 +4127,7 @@ class MainWindow(Adw.ApplicationWindow):
         factory.connect("setup", self.on_setup_check_cell)
         factory.connect("bind", self.on_bind_check_cell)
 
-        column = Gtk.ColumnViewColumn.new("✓", factory)
+        column = Gtk.ColumnViewColumn.new("Marked", factory)
 
         expression = Gtk.PropertyExpression.new(AppItem, None, "marked_label")
         sorter = Gtk.StringSorter.new(expression)
@@ -4148,11 +4148,10 @@ class MainWindow(Adw.ApplicationWindow):
 
         check.set_halign(Gtk.Align.CENTER)
         check.set_valign(Gtk.Align.CENTER)
-
-        try:
-            check.set_focusable(False)
-        except AttributeError:
-            pass
+        # G-08: the check is the keyboard path for marking a row, so it
+        # stays focusable (it used to be explicitly removed from the tab
+        # chain).
+        _set_accessible_label(check, "Mark for removal")
 
         list_item.set_child(check)
 
