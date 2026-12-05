@@ -49,6 +49,13 @@ therefore cannot see pre-releases.
   old it now refreshes them through the privileged helper's new `apt-update`
   action (one polkit prompt), and still falls back to naming their age when
   no refresh happens.
+- When the installed Appector package is older than the app, the helper
+  client now says its helper and polkit policy do not support the requested
+  action and that the package needs upgrading, instead of reporting a bare
+  protocol error.
+- A refresh blocked by another package manager's lock is reported as such,
+  naming the APT lists lock and asking to retry, rather than echoing raw
+  `apt-get` output.
 - The install dialog no longer runs `flatpak remotes` on every keystroke: the
   Flathub check is cached per scope and warmed in the background, and the
   leftover-purge preview collects its size estimate and conffile counts in the

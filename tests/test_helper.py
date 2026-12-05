@@ -470,6 +470,37 @@ class HelperClientTests(unittest.TestCase):
 
         return FakeProcess()
 
+    def test_denied_newer_action_points_at_a_package_upgrade(self):
+        class FakeProcess:
+            def __init__(self):
+                import io as _io
+
+                self.stdin = _io.StringIO()
+                self.stdout = _io.StringIO("")
+                self.stderr = _io.StringIO(
+                    "Error executing command as another user: Not authorized\n"
+                )
+                self.returncode = 126
+
+            def wait(self, timeout=None):
+                return 126
+
+            def kill(self):
+                pass
+
+        with patch.object(helper_client, "require_helper", return_value=Path("/x")):
+            with patch("appector.helper_client.subprocess.Popen",
+                       return_value=FakeProcess()):
+                with patch("appector.helper_client.shutil.which",
+                           return_value="/usr/bin/pkexec"):
+                    with self.assertRaises(
+                        helper_client.HelperProtocolError
+                    ) as caught:
+                        helper_client.run_helper("apt-update")
+        message = str(caught.exception)
+        self.assertIn("apt-update", message)
+        self.assertIn("Upgrade the Appector package", message)
+
     def test_apt_update_sends_the_apt_update_action(self):
         with patch.object(helper_client, "run_helper", return_value="sent") as send:
             helper_client.apt_update()
