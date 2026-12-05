@@ -48,6 +48,7 @@ from .actions import (
 
 )
 from ._proc import _log_action, state_dir
+from .paths import write_private_json
 from .apt_metadata import enrich_apps_with_apt_metadata
 from .policy import can_remove, get_removal_risk, is_blocked, is_critical_apt_package_name
 from .residual import (
@@ -571,14 +572,11 @@ class MainWindow(Adw.ApplicationWindow):
                 getattr(self, "show_installed_column", False)
             )
 
-            self._state_dir().mkdir(parents=True, exist_ok=True)
-
-            self._ui_state_path().write_text(
-                json.dumps(state, indent=2),
-                encoding="utf-8",
-            )
-        except Exception:
-            pass
+            write_private_json(self._ui_state_path(), state)
+        except Exception as error:
+            # Saving view state is a convenience, but a failure should not
+            # vanish silently: leave an audit line instead of a traceback.
+            _log_action(f"UI_STATE_SAVE_FAILED error={error}")
 
     def restore_ui_state(self):
         state = self.load_ui_state()

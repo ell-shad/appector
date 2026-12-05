@@ -62,6 +62,9 @@ therefore cannot see pre-releases.
 - The helper client now stops a helper that runs past `HELPER_TIMEOUT`
   (an hour) and says so, killing its process group so a stuck `apt`/`dpkg`
   goes with it, instead of waiting on it indefinitely.
+- `ui.json` is now written atomically with mode 0600 (temporary file
+  beside the target, `os.replace`), so a crash cannot truncate the saved
+  view state and a failed save is recorded in the activity log.
 - Every helper event now carries a mandatory nonce and a strictly increasing
   sequence number; the client stops the session on a foreign nonce, a
   sequence gap, or a helper too old to send sequence numbers, instead of
