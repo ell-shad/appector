@@ -154,6 +154,16 @@ class UX1AptLockAdvisoryTests(unittest.TestCase):
         ):
             self.assertIsNone(actions.running_package_manager())
 
+    def test_probe_does_not_treat_idle_packagekitd_as_busy(self):
+        # packagekitd runs as a daemon and is usually idle; treating it as a
+        # busy manager would block ordinary removals.
+        with (
+            patch("appector.actions.os.listdir", return_value=["4242"]),
+            patch("appector.actions.os.getpid", return_value=1),
+            patch("appector.actions._proc_comm", return_value="packagekitd"),
+        ):
+            self.assertIsNone(actions.running_package_manager())
+
     def test_probe_ignores_unrelated_processes(self):
         with (
             patch("appector.actions.os.listdir", return_value=["4242"]),
