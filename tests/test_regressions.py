@@ -80,6 +80,39 @@ class S7cLocaleTests(unittest.TestCase):
         self.assertTrue(result.cancelled)
         self.assertIn("cancelled", result.output.lower())
 
+    def test_cancelling_a_command_kills_its_process_tree(self):
+        cancel = threading.Event()
+
+        with tempfile.TemporaryDirectory() as temporary:
+            pid_file = Path(temporary) / "child.pid"
+            marker = Path(temporary) / "survived"
+            script = (
+                f"echo ready; echo $$ > {pid_file}; echo armed; "
+                f"sleep 2; touch {marker}"
+            )
+
+            def stream_line(line):
+                if line.strip() == "armed":
+                    cancel.set()
+
+            result = _proc.run(
+                ["sh", "-c", script],
+                timeout=30,
+                stream_cb=stream_line,
+                cancel=cancel,
+            )
+
+            self.assertTrue(result.cancelled)
+            pid = int(pid_file.read_text().strip())
+
+            # Nothing in the process group may finish its work after the
+            # cancellation (the grandchild would touch the marker).
+            time.sleep(2.5)
+            self.assertFalse(marker.exists())
+
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
     def test_run_command_timeout_kills_process_group(self):
         start = time.monotonic()
         result = _proc.run(
