@@ -671,8 +671,13 @@ def _refresh_apt_lists():
     return False, f"Could not refresh the APT package lists as root: {first_line}"
 
 
-def check_available_updates():
-    """Return structured update listings from APT, Flatpak, and Snap."""
+def check_available_updates(interactive=True):
+    """Return structured update listings from APT, Flatpak, and Snap.
+
+    ``interactive=False`` is for checks the user did not ask for: it never
+    asks polkit for root, so a background check can never pop an
+    authentication prompt. It keeps the stale-lists warning instead.
+    """
     updates = []
     errors = []
     notes = []
@@ -687,7 +692,7 @@ def check_available_updates():
         # only when the cached lists are measurably old, and keep the age
         # warning as the fallback when no refresh happened.
         age = apt_lists_age_days()
-        if age is None or age >= APT_LISTS_STALE_DAYS:
+        if interactive and (age is None or age >= APT_LISTS_STALE_DAYS):
             refreshed, refresh_note = _refresh_apt_lists()
             if refresh_note:
                 notes.append(refresh_note)
