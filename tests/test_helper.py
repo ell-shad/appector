@@ -392,6 +392,36 @@ class InstallDebSwapTests(unittest.TestCase):
             )
 
 
+class AptUpdateHelperTests(unittest.TestCase):
+    """F-03: the update check refreshes the APT lists through the helper."""
+
+    def test_apt_update_runs_apt_get_update_as_root(self):
+        with (
+            patch("appector.helper.shutil.which", return_value="/usr/bin/apt-get"),
+            patch("appector.helper._run_streaming") as run,
+        ):
+            run.return_value = type("R", (), {
+                "success": True, "output": "", "returncode": 0,
+            })()
+            result = helper.process_request(
+                {"version": 1, "action": "apt-update", "nonce": _nonce()},
+                stream=io.StringIO(),
+            )
+        self.assertTrue(result["ok"])
+        command = run.call_args.args[1]
+        self.assertEqual(command[0], "/usr/bin/apt-get")
+        self.assertEqual(command[1], "update")
+
+    def test_apt_update_without_apt_get_fails_cleanly(self):
+        with patch("appector.helper.shutil.which", return_value=None):
+            result = helper.process_request(
+                {"version": 1, "action": "apt-update", "nonce": _nonce()},
+                stream=io.StringIO(),
+            )
+        self.assertFalse(result["ok"])
+        self.assertIn("apt-get", result["message"])
+
+
 class HelperClientTests(unittest.TestCase):
     def test_helper_unavailable_raises_with_instructions(self):
         with patch.object(
@@ -439,6 +469,11 @@ class HelperClientTests(unittest.TestCase):
                 pass
 
         return FakeProcess()
+
+    def test_apt_update_sends_the_apt_update_action(self):
+        with patch.object(helper_client, "run_helper", return_value="sent") as send:
+            helper_client.apt_update()
+        send.assert_called_once_with("apt-update", output_callback=None)
 
     def test_pkexec_argv_carries_env_for_older_runner(self):
         """S5 acceptance: the client passes the helper path through pkexec."""

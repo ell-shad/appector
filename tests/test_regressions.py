@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from appector import _proc, actions, policy, scanners
+from appector.helper_client import HelperUnavailable
 
 
 class S7bNonUtf8OutputTests(unittest.TestCase):
@@ -653,6 +654,95 @@ class AptListsStalenessTests(unittest.TestCase):
         ):
             _success, result = actions.check_available_updates()
 
+        self.assertTrue(
+            any("9 days ago" in note for note in result["notes"]),
+            result["notes"],
+        )
+
+    def test_stale_lists_are_refreshed_through_the_helper(self):
+        refreshed = []
+
+        def fake_refresh():
+            refreshed.append(True)
+            return SimpleNamespace(ok=True, message="")
+
+        with (
+            patch(
+                "appector.actions.shutil.which",
+                side_effect=lambda name: "/usr/bin/apt" if name == "apt" else None,
+            ),
+            patch("appector.actions._run_command_raw", return_value=(0, "")),
+            patch(
+                "appector.actions.apt_lists_age_days", side_effect=[9.0, 0.1]
+            ),
+            patch("appector.helper_client.apt_update", side_effect=fake_refresh),
+        ):
+            _success, result = actions.check_available_updates()
+
+        self.assertEqual(len(refreshed), 1)
+        self.assertFalse(
+            any("days ago" in note for note in result["notes"]),
+            result["notes"],
+        )
+
+    def test_fresh_lists_do_not_ask_for_root(self):
+        with (
+            patch(
+                "appector.actions.shutil.which",
+                side_effect=lambda name: "/usr/bin/apt" if name == "apt" else None,
+            ),
+            patch("appector.actions._run_command_raw", return_value=(0, "")),
+            patch("appector.actions.apt_lists_age_days", return_value=1.0),
+            patch("appector.helper_client.apt_update") as refresh,
+        ):
+            actions.check_available_updates()
+
+        refresh.assert_not_called()
+
+    def test_unavailable_helper_is_the_age_warning_fallback(self):
+        with (
+            patch(
+                "appector.actions.shutil.which",
+                side_effect=lambda name: "/usr/bin/apt" if name == "apt" else None,
+            ),
+            patch("appector.actions._run_command_raw", return_value=(0, "")),
+            patch("appector.actions.apt_lists_age_days", return_value=9.0),
+            patch(
+                "appector.helper_client.apt_update",
+                side_effect=HelperUnavailable("no helper"),
+            ),
+        ):
+            _success, result = actions.check_available_updates()
+
+        self.assertTrue(
+            any("9 days ago" in note for note in result["notes"]),
+            result["notes"],
+        )
+        self.assertFalse(
+            any("Could not refresh" in note for note in result["notes"]),
+            result["notes"],
+        )
+
+    def test_failed_refresh_is_reported_beside_the_warning(self):
+        with (
+            patch(
+                "appector.actions.shutil.which",
+                side_effect=lambda name: "/usr/bin/apt" if name == "apt" else None,
+            ),
+            patch("appector.actions._run_command_raw", return_value=(0, "")),
+            patch("appector.actions.apt_lists_age_days", return_value=9.0),
+            patch(
+                "appector.helper_client.apt_update",
+                return_value=SimpleNamespace(ok=False, message="E: boom"),
+            ),
+        ):
+            _success, result = actions.check_available_updates()
+
+        self.assertTrue(
+            any("Could not refresh" in note and "E: boom" in note
+                for note in result["notes"]),
+            result["notes"],
+        )
         self.assertTrue(
             any("9 days ago" in note for note in result["notes"]),
             result["notes"],
