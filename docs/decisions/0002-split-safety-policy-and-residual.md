@@ -62,6 +62,30 @@ duplicated or moved into a grab-bag module.
 - `_proc.py` is a private module by the leading underscore: its helpers are
   shared internally but are not a supported external API.
 
+## The window as composition root (A-07)
+
+The dependency sentence above understates `window.py`: `MainWindow` imports
+`policy`, `_proc`, `residual` and `actions` directly and drives them, rather
+than reaching them only through `actions`. That is deliberate, not drift.
+
+The window is the composition root. It owns user intent, selection and the
+sequencing of a flow, and it needs the policy predicates and the activity
+log without an extra forwarding layer. The rule that matters is the other
+direction:
+
+- policy, process, residual, package-manager and `ui` modules never import
+  `appector.window`;
+- decisions stay out of widget code: a GTK module may present a policy
+  answer, but does not compute one;
+- new subprocess, parsing or policy code goes into the module that owns the
+  concern, and the window calls it; the window does not grow it.
+
+Enforcing this with import-linter was considered and rejected for now: it
+adds a dependency for one direction check that the package layout makes
+easy to review, and the remaining extraction work (A-03, A-01) would
+reshape the edges it pinned. Revisit if the window ever imports a module
+that itself imports UI.
+
 ## Verification
 
 The split was validated with the existing suite plus a mutation check that
