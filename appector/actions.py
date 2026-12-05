@@ -712,8 +712,8 @@ def check_available_updates(interactive=True):
         if age is not None and age >= APT_LISTS_STALE_DAYS:
             notes.append(
                 "The APT package lists were last refreshed "
-                f"{age:.0f} days ago; run `sudo apt update` for a current "
-                "upgrade list."
+                f"{age:.0f} days ago; authorize a package-list refresh "
+                "for a current upgrade list."
             )
         # Needrestart (if installed) reports which services need a
         # restart after the coming upgrades; surfaced as a note.
@@ -725,12 +725,15 @@ def check_available_updates(interactive=True):
                     timeout=90,
                     env_overrides={"LC_ALL": "C", "NEEDRESTART_MODE": "l"},
                 )
-                for line in nr_output.splitlines():
-                    if line.startswith("NEEDRESTART-SVC") or line.startswith(
-                        "NEEDRESTART-KSTA"
-                    ):
-                        notes.append(f"needrestart: {line.strip()}")
-                        break
+                hints = [
+                    line.strip()
+                    for line in nr_output.splitlines()
+                    if line.startswith(("NEEDRESTART-SVC", "NEEDRESTART-KSTA"))
+                ]
+                # Surface every distinct hint: stopping at the first one hid
+                # affected services behind it (F-09).
+                for hint in dict.fromkeys(hints):
+                    notes.append(f"needrestart: {hint}")
         except Exception:
             pass
         returncode, output = _run_command_raw(
@@ -802,7 +805,11 @@ def check_available_updates(interactive=True):
                     # on whitespace shifted fields when a version or remote
                     # name contained a space (F12 follow-up).
                     columns = [part.strip() for part in line.split("\t")]
-                    if not columns or columns[0].lower() in {
+                    # `--columns=application,version,branch,origin` always
+                    # emits four tab-separated fields; anything shorter is a
+                    # header or a status line such as "No updates." and must
+                    # not become an update entry (F-09).
+                    if len(columns) < 4 or columns[0].lower() in {
                         "application", "name", "id",
                     }:
                         continue
