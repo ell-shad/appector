@@ -116,6 +116,13 @@ def _kill_process_group(process) -> None:
 def _fail_session(process, message) -> None:
     """Stop a protocol-violating helper session and report why."""
     _kill_process_group(process)
+    # Reap it: a killed-but-unwaited child would linger as a zombie until
+    # the garbage collector ran, and the next session should not inherit it.
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
     raise HelperProtocolError(message)
 
 

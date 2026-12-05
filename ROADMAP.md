@@ -301,8 +301,10 @@ follows them. Pair every extraction with tests first — one seam per change, AD
 
 ### Phase 6 — Assurance: tests & integration *(M, overlaps Phases 1–5)*
 
-- [ ] Fake-helper integration script exercising the full nonce/progress/result protocol,
-      including malformed-frame rejection (after S-04 lands).
+- [x] Fake-helper integration script exercising the full nonce/progress/result protocol,
+      including malformed-frame rejection (after S-04 lands). `tests/fake_helper.py` runs as a
+      real child through `APECTOR_HELPER`; `tests/test_helper_protocol.py` covers the happy
+      path, a sequence gap, a foreign nonce, a missing nonce and an exit without result.
 - [ ] Xvfb MainWindow lifecycle tests: startup, refresh, scan errors, search/filter, selection,
       view switching.
 - [ ] Workflow-level tests: refresh → mark → preview → confirm → execute → refresh; install;
