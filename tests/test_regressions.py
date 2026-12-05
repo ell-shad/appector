@@ -748,6 +748,56 @@ class AptListsStalenessTests(unittest.TestCase):
             result["notes"],
         )
 
+    def test_apt_lock_holder_is_named(self):
+        lock_output = (
+            "E: Could not get lock /var/lib/apt/lists/lock. It is held by "
+            "process 4242 (unattended-upgr)"
+        )
+        with (
+            patch(
+                "appector.actions.shutil.which",
+                side_effect=lambda name: "/usr/bin/apt" if name == "apt" else None,
+            ),
+            patch("appector.actions._run_command_raw", return_value=(0, "")),
+            patch("appector.actions.apt_lists_age_days", return_value=9.0),
+            patch(
+                "appector.helper_client.apt_update",
+                return_value=SimpleNamespace(ok=False, message=lock_output),
+            ),
+        ):
+            _success, result = actions.check_available_updates()
+
+        self.assertTrue(
+            any("Another package manager" in note for note in result["notes"]),
+            result["notes"],
+        )
+        self.assertFalse(
+            any("Could not refresh" in note for note in result["notes"]),
+            result["notes"],
+        )
+
+    def test_old_helper_rejection_asks_for_a_package_upgrade(self):
+        with (
+            patch(
+                "appector.actions.shutil.which",
+                side_effect=lambda name: "/usr/bin/apt" if name == "apt" else None,
+            ),
+            patch("appector.actions._run_command_raw", return_value=(0, "")),
+            patch("appector.actions.apt_lists_age_days", return_value=9.0),
+            patch(
+                "appector.helper_client.apt_update",
+                return_value=SimpleNamespace(
+                    ok=False, message="Rejected: Unknown action: 'apt-update'."
+                ),
+            ),
+        ):
+            _success, result = actions.check_available_updates()
+
+        self.assertTrue(
+            any("upgrade the Appector package" in note for note in result["notes"]),
+            result["notes"],
+        )
+
 
 class FlathubRemoteCacheTests(unittest.TestCase):
     """G-01: the per-keystroke Flathub check is cached per scope."""

@@ -617,6 +617,21 @@ def apt_lists_age_days(lists_dir=None) -> float | None:
     return max(0.0, (time.time() - newest) / 86400.0)
 
 
+# APT prints one of these when another manager (unattended-upgrades, a
+# package manager, a manual apt run) holds the lists or dpkg lock.
+APT_LOCK_MARKERS = (
+    "could not get lock",
+    "could not open lock file",
+    "unable to acquire the dpkg",
+    "is another process using it",
+)
+
+
+def _apt_lock_is_held(message):
+    lowered = (message or "").lower()
+    return any(marker in lowered for marker in APT_LOCK_MARKERS)
+
+
 def _refresh_apt_lists():
     """Ask the privileged helper to refresh the APT package lists.
 
@@ -630,13 +645,29 @@ def _refresh_apt_lists():
     except HelperUnavailable:
         return False, ""
     except helper_client.HelperProtocolError as error:
-        return False, f"Could not refresh the APT package lists as root: {error}"
+        first_line = next(
+            (line.strip() for line in str(error).splitlines() if line.strip()),
+            str(error),
+        )
+        return False, f"Could not refresh the APT package lists as root: {first_line}"
     if result.ok:
         return True, ""
     first_line = next(
         (line.strip() for line in result.message.splitlines() if line.strip()),
         "apt-get update failed.",
     )
+    if "unknown action" in result.message.lower():
+        return False, (
+            "The installed Appector helper does not support refreshing the "
+            "APT package lists; upgrade the Appector package to use fresh "
+            "update data."
+        )
+    if _apt_lock_is_held(result.message):
+        return False, (
+            "Another package manager is refreshing the APT package lists "
+            "right now (the APT lists lock is held); wait for it to finish, "
+            "then check again."
+        )
     return False, f"Could not refresh the APT package lists as root: {first_line}"
 
 

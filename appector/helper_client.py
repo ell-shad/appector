@@ -25,6 +25,26 @@ HELPER_ENV_OVERRIDE = "APECTOR_HELPER"
 
 HELPER_TIMEOUT = 3600
 
+# pkexec exits 126 when it refuses to run the helper: no matching policy
+# action, or the authentication prompt was dismissed. Older installs whose
+# policy lacks a newer action show up exactly this way.
+_AUTHORIZATION_DENIED_EXIT_CODES = (126, 127)
+
+_AUTHORIZATION_DENIAL_MARKERS = (
+    "not authorized",
+    "not allowed",
+    "request dismissed",
+    "authentication agent",
+    "authorization",
+)
+
+
+def _looks_like_authorization_denial(detail: str, returncode: int | None) -> bool:
+    lowered = (detail or "").lower()
+    if any(marker in lowered for marker in _AUTHORIZATION_DENIAL_MARKERS):
+        return True
+    return returncode in _AUTHORIZATION_DENIED_EXIT_CODES
+
 
 class HelperUnavailable(RuntimeError):
     """pkexec or the helper is not installed; nothing was executed."""
@@ -198,6 +218,19 @@ def run_helper(
 
         if result_event is None:
             detail = (stderr or "").strip()
+            # A newer app against an older package: the installed helper and
+            # its polkit policy predate this action, so pkexec refuses to run
+            # it. Say that instead of reporting a bare protocol error.
+            if _looks_like_authorization_denial(detail, returncode):
+                raise HelperProtocolError(
+                    f"The installed Appector helper did not run {action!r}. "
+                    "If you cancelled the authentication prompt, try again. "
+                    "Otherwise the installed Appector package is older than "
+                    "this version of the app: its helper and polkit policy do "
+                    f"not support {action!r}. Upgrade the Appector package "
+                    "and retry."
+                    + (f"\n{detail}" if detail else "")
+                )
             raise HelperProtocolError(
                 "The Appector helper did not return a result."
                 + (f"\n{detail}" if detail else "")
