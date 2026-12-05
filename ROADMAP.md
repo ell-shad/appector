@@ -225,8 +225,11 @@ Turn three reviews into one tracked backlog; no product code changes.
       system-scope staging inside the helper; explicit accepted-scheme allowlist for
       `Url`/`RuntimeRepo` (reject non-HTTP(S), embedded credentials, malformed endpoints);
       show repo URL / remote name / GPG key in confirmation; test with post-review file swap.
-- [ ] **S-03** — require equivalent consent proof for snap/flatpak actions **or** amend ADR-0003
+- [x] **S-03** — require equivalent consent proof for snap/flatpak actions **or** amend ADR-0003
       to state the polkit prompt is the boundary for those operations.
+      **Resolution (2026-12-05):** ADR-0003 amended — for the exact-ref snap/Flatpak actions the
+      polkit prompt is the consent boundary; any future cascading action must adopt APT-style
+      plan binding first.
 - [x] **S-06** — one journal line per executed handler (action, package list, invoking UID).
 - [x] **S-08** — hard read cap (~1 MiB) on helper stdin before `json.loads`.
 - [x] **S-09** — restrict `install-deb` sources to invoking-user ownership/home/tmp roots; drop

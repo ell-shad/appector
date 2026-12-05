@@ -128,6 +128,29 @@ Appector therefore fails loudly instead of pretending to be atomic:
   message; the update-check refresh recognises that message and names the
   lock holder instead of echoing raw output.
 
+## Consent boundaries for snap and Flatpak (S-03)
+
+The plan binding above applies to APT, where one confirmed action can remove a
+cascade of dependencies: the hash proves the helper executes exactly the
+previewed transaction. Snap and Flatpak actions have no such cascade — they
+name exact refs — so the **polkit prompt is recorded as the consent boundary**
+for `remove-snap`, `remove-flatpak-system` and `flatpak-update-system`:
+
+- the ids come from the scanned inventory, and the helper validates every one
+  against its own grammar (`SNAP_NAME_RE`, `FLATPAK_REF_RE`) before acting, so
+  a request cannot smuggle a ref the prompt did not name;
+- each of those operations has its own polkit action id with an `argv1`
+  binding, and its message names the operation being authorized;
+- the helper journals action, outcome, invoking UID and package ids (S-06), so
+  the authorized set is recorded after the fact;
+- what the user approves is exactly “these refs, in this scope”. A server-side
+  plan hash would add no information the prompt does not already carry, because
+  for these managers the preview *is* the selected ref list.
+
+This resolution covers exact-ref operations only. A future snap or Flatpak
+action with cascading effects (for example removing a runtime other apps still
+use) must adopt the APT-style plan binding before it ships.
+
 ## Consequences
 
 - Polkit prompts now name the exact operation ("Install reviewed Debian
