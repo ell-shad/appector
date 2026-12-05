@@ -415,7 +415,10 @@ Release gate Phase 8 DOC-1 + acceptance checklist (below)
 
 **Documentation & release**
 - [x] `SECURITY.md` reflects the published releases + supported-version policy.
-- [ ] Claims match behaviour everywhere (purge backup, preview command wording, i18n decision).
+- [x] Claims match behaviour everywhere (purge backup, preview command wording, i18n decision).
+      Audited 2026-12-05: the purge dialogs name the real backup path/retention, the stale-list note
+      no longer claims `sudo`, `i18n.py` is gone so nothing implies translations, and the remaining
+      `sudo apt` mentions in `README.md` are the repository-install commands users really type.
 
 ---
 
