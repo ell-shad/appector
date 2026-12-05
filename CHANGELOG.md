@@ -62,6 +62,13 @@ therefore cannot see pre-releases.
 - The helper client now stops a helper that runs past `HELPER_TIMEOUT`
   (an hour) and says so, killing its process group so a stuck `apt`/`dpkg`
   goes with it, instead of waiting on it indefinitely.
+- Every helper event now carries a mandatory nonce and a strictly increasing
+  sequence number; the client stops the session on a foreign nonce, a
+  sequence gap, or a helper too old to send sequence numbers, instead of
+  silently ignoring the line.
+- `install-deb` only accepts files owned by the invoking user and located
+  under their home, `/tmp` or `/var/tmp`; the polkit actions no longer set
+  `allow_gui`, since the helper never needs a display.
 - The helper writes one syslog line per executed handler
   (`action=… ok=… uid=… packages=…`), so privileged actions are
   auditable with `journalctl`; a rejected request writes none.

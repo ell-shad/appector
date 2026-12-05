@@ -97,6 +97,21 @@ def helper_path() -> Path | None:
     return None
 
 
+def _kill_process_group(process) -> None:
+    """Stop the helper and anything it spawned (apt-get, dpkg)."""
+    pid = getattr(process, "pid", None)
+    if pid is not None:
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+            return
+        except OSError:
+            pass
+    try:
+        process.kill()
+    except (OSError, AttributeError):
+        pass
+
+
 def _verify_helper_installation(path: Path) -> None:
     """HELPER-1: refuse a helper that root did not install, or others can edit.
 
@@ -228,15 +243,8 @@ def run_helper(
 
     def _on_deadline():
         timed_out.set()
-        # start_new_session made the helper its own group leader, so this
-        # also stops anything it spawned (apt-get, dpkg).
-        try:
-            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-        except OSError:
-            try:
-                process.kill()
-            except OSError:
-                pass
+        # start_new_session made the helper its own group leader.
+        _kill_process_group(process)
 
     watchdog = threading.Timer(HELPER_TIMEOUT, _on_deadline)
     watchdog.daemon = True
@@ -257,6 +265,7 @@ def run_helper(
 
         events: list[dict] = []
         result_event = None
+        expected_seq = 1
         for line in process.stdout:
             line = line.strip()
             if not line:
@@ -267,8 +276,29 @@ def run_helper(
                 continue  # non-JSON noise cannot be a protocol event
             if not isinstance(event, dict):
                 continue
-            if event.get("nonce") not in (None, nonce):
-                continue  # spoofed or foreign event (S6): drop it
+            # S-04: a missing or foreign nonce is a protocol violation, not
+            # noise to ignore; the session stops instead of guessing.
+            if event.get("nonce") != nonce:
+                _kill_process_group(process)
+                raise HelperProtocolError(
+                    "The Appector helper sent an event with a missing or foreign "
+                    "nonce. The session was stopped; nothing further was run."
+                )
+            seq = event.get("seq")
+            if not isinstance(seq, int) or isinstance(seq, bool):
+                _kill_process_group(process)
+                raise HelperProtocolError(
+                    "The installed Appector package is older than this version "
+                    "of the app: its helper sends no event sequence numbers. "
+                    "Upgrade the Appector package and retry."
+                )
+            if seq != expected_seq:
+                _kill_process_group(process)
+                raise HelperProtocolError(
+                    f"The Appector helper's event sequence broke at {seq} "
+                    f"(expected {expected_seq}); refusing the session."
+                )
+            expected_seq += 1
             if event.get("type") == "output" and output_callback is not None:
                 try:
                     output_callback(str(event.get("line", "")))

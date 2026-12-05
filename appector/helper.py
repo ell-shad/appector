@@ -303,17 +303,22 @@ def _simulate_apt(apt_get, arguments, packages):
 class EventStream:
     """Writes JSON-lines events as they happen, with a hard cap."""
 
-    def __init__(self, stream, nonce, cap=MAX_OUTPUT_EVENTS):
+    def __init__(self, stream, nonce, cap=MAX_OUTPUT_EVENTS, start=0):
         self._stream = stream
         self._nonce = nonce
         self._cap = cap
-        self.emitted = 0
+        self._start = start
+        self.emitted = start
 
     def emit(self, event_type, **fields):
         if self.emitted >= self._cap:
             return
         self.emitted += 1
-        payload = {"type": event_type, "nonce": self._nonce}
+        payload = {
+            "type": event_type,
+            "nonce": self._nonce,
+            "seq": self.emitted,
+        }
         payload.update(fields)
         try:
             self._stream.write(json.dumps(payload, ensure_ascii=False) + "\n")
@@ -354,6 +359,39 @@ def _critical_apt_gate(packages, plan, actual_removed, residual=False):
 # ---------------------------------------------------------------------------
 
 
+# S-09: directories a reviewed .deb may come from. S108 is about creating
+# files here, not about naming them as accepted source roots.
+_TEMP_SOURCE_ROOTS = (Path("/tmp"), Path("/var/tmp"))  # noqa: S108
+
+
+def _reviewed_source_problem(path):
+    """S-09: install only .deb files the invoking user owns and can own.
+
+    Returns a problem description, or None when the source is acceptable.
+    With no invoking user (direct root invocation, unit tests) there is
+    nothing to compare against, so the check is skipped.
+    """
+    user = _target_user()
+    if user is None:
+        return None
+    try:
+        info = path.lstat()
+    except OSError as error:
+        return f"cannot be inspected ({error})"
+    if info.st_uid != user.pw_uid:
+        return "is not owned by the invoking user"
+    try:
+        parent = path.parent.resolve(strict=True)
+    except OSError:
+        return "does not exist"
+    allowed = set(_TEMP_SOURCE_ROOTS)
+    if user.pw_dir:
+        allowed.add(Path(user.pw_dir))
+    if not any(parent == root or root in parent.parents for root in allowed):
+        return "is outside the invoking user's home, /tmp and /var/tmp"
+    return None
+
+
 def _stage_deb_sources(files, staging_dir):
     """S1: copy each source into root-owned staging while hashing.
 
@@ -365,6 +403,12 @@ def _stage_deb_sources(files, staging_dir):
     staged = []
     for entry in files:
         source_path = Path(entry["path"])
+        problem = _reviewed_source_problem(source_path)
+        if problem:
+            raise RequestError(
+                f"Reviewed package {source_path} {problem}; copy it into your "
+                "home or /tmp and review it again."
+            )
         expected = entry["sha256"]
         flags = os.O_RDONLY
         if hasattr(os, "O_NOFOLLOW"):
@@ -824,19 +868,17 @@ def process_request(request, stream=None, authorized_action=None):
             )
         normalized = validate_request(request)
     except RequestError as error:
-        result_event = {
-            "type": "result",
-            "ok": False,
-            "message": f"Rejected: {error}",
-        }
+        result_event = _rejection_event(request, str(error))
         _write_event(stream, result_event)
         return result_event
 
     nonce = normalized["nonce"]
+    # S-04: the start event takes sequence 1; the stream continues from 2.
     _write_event(
-        stream, {"type": "start", "nonce": nonce, "action": normalized["action"]}
+        stream,
+        {"type": "start", "nonce": nonce, "seq": 1, "action": normalized["action"]},
     )
-    event_stream = EventStream(stream, nonce)
+    event_stream = EventStream(stream, nonce, start=1)
 
     handler = HANDLERS[normalized["action"]]
     try:
@@ -845,9 +887,10 @@ def process_request(request, stream=None, authorized_action=None):
         result = {"ok": False, "message": f"Helper error: {error}"}
 
     result_event = {
-        "type": "result",
-        "nonce": nonce,
-        "ok": bool(result.get("ok")),
+                    "type": "result",
+            "nonce": nonce,
+            "seq": event_stream.emitted + 1,
+            "ok": bool(result.get("ok")),
         "message": str(result.get("message", ""))[:65536],
     }
     if "returncode" in result:
@@ -882,6 +925,24 @@ def _journal(action, request, ok):
         )
     except Exception:
         pass
+
+
+def _rejection_event(request, message):
+    """The result for a request rejected before any handler ran.
+
+    S-04: echo the request's nonce when it parsed, so a genuine rejection is
+    distinguishable from unrelated output on the helper's stdout.
+    """
+    event = {
+        "type": "result",
+        "seq": 1,
+        "ok": False,
+        "message": f"Rejected: {message}",
+    }
+    nonce = request.get("nonce") if isinstance(request, dict) else None
+    if isinstance(nonce, str) and NONCE_RE.match(nonce):
+        event["nonce"] = nonce
+    return event
 
 
 def _write_event(stream, event):

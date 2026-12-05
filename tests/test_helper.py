@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import tempfile
 import time
 import unittest
@@ -339,6 +340,7 @@ class InstallDebSwapTests(unittest.TestCase):
                 patch("appector.helper.shutil.which", return_value="/usr/bin/apt-get"),
                 patch("appector.helper.HELPER_STAGING_ROOT",
                       Path(temporary) / "staging"),
+                patch.dict(os.environ, {"PKEXEC_UID": "", "SUDO_UID": ""}),
             ):
                 stream = io.StringIO()
                 result = helper.process_request(
@@ -366,6 +368,7 @@ class InstallDebSwapTests(unittest.TestCase):
                 patch("appector.helper.HELPER_STAGING_ROOT",
                       Path(temporary) / "staging"),
                 patch("appector.helper._run_streaming") as run,
+                patch.dict(os.environ, {"PKEXEC_UID": "", "SUDO_UID": ""}),
             ):
                 run_result = type("R", (), {
                     "success": True, "output": "installed", "returncode": 0,
@@ -412,6 +415,34 @@ class AptUpdateHelperTests(unittest.TestCase):
         command = run.call_args.args[1]
         self.assertEqual(command[0], "/usr/bin/apt-get")
         self.assertEqual(command[1], "update")
+
+    def test_events_carry_nonce_and_increasing_sequence(self):
+        with (
+            patch("appector.helper.shutil.which", return_value="/usr/bin/apt-get"),
+            patch("appector.helper._run_streaming") as run,
+            patch("appector.helper.syslog.syslog"),
+            patch("appector.helper.syslog.openlog"),
+        ):
+            run.return_value = type("R", (), {
+                "success": True, "output": "", "returncode": 0,
+            })()
+            stream = io.StringIO()
+            helper.process_request(
+                {"version": 1, "action": "apt-update", "nonce": _nonce()},
+                stream=stream,
+            )
+        events = [json.loads(line) for line in stream.getvalue().splitlines()]
+        self.assertEqual([event["seq"] for event in events], [1, 2])
+        self.assertTrue(all(event["nonce"] == _nonce() for event in events))
+
+    def test_rejection_echoes_the_nonce_and_sequence(self):
+        stream = io.StringIO()
+        helper.process_request(
+            {"version": 1, "action": "nope", "nonce": _nonce()}, stream=stream
+        )
+        events = [json.loads(line) for line in stream.getvalue().splitlines()]
+        self.assertEqual(events[-1]["seq"], 1)
+        self.assertEqual(events[-1]["nonce"], _nonce())
 
     def test_apt_update_without_apt_get_fails_cleanly(self):
         with patch("appector.helper.shutil.which", return_value=None):
@@ -483,6 +514,69 @@ class HelperDeadlineTests(unittest.TestCase):
         self.assertLess(elapsed, 10)
 
 
+class InstallSourceRestrictionTests(unittest.TestCase):
+    """S-09: install-deb only accepts the invoking user's own files."""
+
+    def _install(self, source):
+        result = helper.process_request(
+            {
+                "version": 1,
+                "action": "install-deb",
+                "nonce": _nonce(),
+                "files": [{
+                    "path": str(source),
+                    "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                }],
+            },
+            stream=io.StringIO(),
+        )
+        return result
+
+    def test_source_owned_by_another_user_is_refused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "demo.deb"
+            source.write_bytes(b"reviewed")
+            with (
+                patch("appector.helper.shutil.which", return_value="/usr/bin/apt-get"),
+                patch("appector.helper.HELPER_STAGING_ROOT",
+                      Path(temporary) / "staging"),
+                patch(
+                    "appector.helper._target_user",
+                    return_value=SimpleNamespace(
+                        pw_uid=os.getuid() + 1, pw_dir="/home/someone-else"
+                    ),
+                ),
+                patch("appector.helper._run_streaming"),
+            ):
+                result = self._install(source)
+        self.assertFalse(result["ok"])
+        self.assertIn("not owned by the invoking user", result["message"])
+
+    def test_source_outside_allowed_roots_is_refused(self):
+        root = Path(tempfile.mkdtemp(prefix="appector-src-", dir=Path(__file__).parent))
+        staging = Path(tempfile.mkdtemp(prefix="appector-staging-"))
+        try:
+            source = root / "demo.deb"
+            source.write_bytes(b"reviewed")
+            with (
+                patch("appector.helper.shutil.which", return_value="/usr/bin/apt-get"),
+                patch("appector.helper.HELPER_STAGING_ROOT", staging),
+                patch(
+                    "appector.helper._target_user",
+                    return_value=SimpleNamespace(
+                        pw_uid=os.getuid(), pw_dir="/home/current-user"
+                    ),
+                ),
+                patch("appector.helper._run_streaming"),
+            ):
+                result = self._install(source)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+            shutil.rmtree(staging, ignore_errors=True)
+        self.assertFalse(result["ok"])
+        self.assertIn("outside the invoking user's home", result["message"])
+
+
 class HelperVerificationTests(unittest.TestCase):
     """HELPER-1: a helper others can edit is never executed."""
 
@@ -545,25 +639,58 @@ class HelperClientTests(unittest.TestCase):
                 helper_client.require_helper()
         self.assertIn("appector-helper", str(caught.exception))
 
-    def test_nonce_mismatching_events_are_dropped(self):
-        """S6: spoofed events cannot forge a result."""
+    def test_foreign_nonce_ends_the_session(self):
+        """S-04: a spoofed event is a protocol violation, not noise."""
         fake = self._fake_helper_process(
             output_lines=[
-                json.dumps({"type": "output", "nonce": "f" * 32, "line": "noise"}),
-                json.dumps({"type": "result", "nonce": "f" * 32, "ok": True,
-                            "message": "spoofed"}),
-                json.dumps({"type": "result", "nonce": None, "ok": False,
-                            "message": "real"}),
+                json.dumps({"type": "output", "nonce": "f" * 32, "seq": 1,
+                            "line": "noise"}),
             ]
         )
         with patch.object(helper_client, "require_helper", return_value=Path("/x")):
             with patch("appector.helper_client.subprocess.Popen", return_value=fake):
                 with patch("appector.helper_client.shutil.which",
                            return_value="/usr/bin/pkexec"):
-                    result = helper_client.run_helper("remove-snap",
-                                                      packages=["firefox"])
-        self.assertFalse(result.ok)
-        self.assertEqual(result.message, "real")
+                    with self.assertRaises(helper_client.HelperProtocolError) as caught:
+                        helper_client.run_helper("remove-snap",
+                                                 packages=["firefox"])
+        self.assertIn("nonce", str(caught.exception))
+
+    def test_sequence_gap_ends_the_session(self):
+        fake = self._fake_helper_process(
+            output_lines=[
+                json.dumps({"type": "start", "nonce": "a" * 32, "seq": 1,
+                            "action": "remove-snap"}),
+                json.dumps({"type": "output", "nonce": "a" * 32, "seq": 3,
+                            "line": "skipped one"}),
+            ]
+        )
+        with (
+            patch("secrets.token_hex", return_value="a" * 32),
+            patch.object(helper_client, "require_helper", return_value=Path("/x")),
+            patch("appector.helper_client.subprocess.Popen", return_value=fake),
+            patch("appector.helper_client.shutil.which", return_value="/usr/bin/pkexec"),
+        ):
+            with self.assertRaises(helper_client.HelperProtocolError) as caught:
+                helper_client.run_helper("remove-snap", packages=["firefox"])
+        self.assertIn("sequence broke", str(caught.exception))
+
+    def test_unsequenced_events_point_at_an_old_package(self):
+        fake = self._fake_helper_process(
+            output_lines=[
+                json.dumps({"type": "start", "nonce": "a" * 32,
+                            "action": "remove-snap"}),
+            ]
+        )
+        with (
+            patch("secrets.token_hex", return_value="a" * 32),
+            patch.object(helper_client, "require_helper", return_value=Path("/x")),
+            patch("appector.helper_client.subprocess.Popen", return_value=fake),
+            patch("appector.helper_client.shutil.which", return_value="/usr/bin/pkexec"),
+        ):
+            with self.assertRaises(helper_client.HelperProtocolError) as caught:
+                helper_client.run_helper("remove-snap", packages=["firefox"])
+        self.assertIn("older than this version", str(caught.exception))
 
     @staticmethod
     def _fake_helper_process(output_lines):
@@ -662,8 +789,9 @@ class HelperClientTests(unittest.TestCase):
 
                 self.stdin = _io.StringIO()
                 self.stdout = _io.StringIO(
-                    json.dumps({"type": "result", "nonce": None, "ok": True,
-                                "message": "done"}) + "\n"
+                    json.dumps({"type": "result", "nonce": "a" * 32,
+                                "seq": 1, "ok": True, "message": "done"})
+                    + "\n"
                 )
                 self.stderr = _io.StringIO("")
                 self.returncode = 0
@@ -678,7 +806,11 @@ class HelperClientTests(unittest.TestCase):
             captured["command"] = command
             return FakeProcess()
 
-        with patch.object(helper_client, "require_helper", return_value=Path("/usr/lib/appector/appector-helper")):
+        with (
+            patch("secrets.token_hex", return_value="a" * 32),
+            patch.object(helper_client, "require_helper",
+                         return_value=Path("/usr/lib/appector/appector-helper")),
+        ):
             with patch("appector.helper_client.subprocess.Popen",
                        side_effect=fake_popen):
                 with patch("appector.helper_client.shutil.which",
