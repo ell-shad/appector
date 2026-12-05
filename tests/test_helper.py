@@ -505,6 +505,13 @@ class HelperDeadlineTests(unittest.TestCase):
             script = Path(temporary) / "stall-helper"
             script.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
             script.chmod(0o755)
+            spawned = []
+            real_popen = helper_client.subprocess.Popen
+
+            def capture_popen(*args, **kwargs):
+                process = real_popen(*args, **kwargs)
+                spawned.append(process)
+                return process
             with (
                 patch.object(helper_client, "helper_path", return_value=script),
                 # The override is the documented developer path and skips
@@ -512,6 +519,9 @@ class HelperDeadlineTests(unittest.TestCase):
                 patch.dict(os.environ, {"APECTOR_HELPER": str(script)}),
                 patch.object(helper_client, "HELPER_TIMEOUT", 0.2),
                 patch.object(helper_client.os, "geteuid", return_value=0),
+                patch.object(
+                    helper_client.subprocess, "Popen", side_effect=capture_popen
+                ),
             ):
                 started = time.monotonic()
                 with self.assertRaises(
@@ -521,6 +531,12 @@ class HelperDeadlineTests(unittest.TestCase):
                 elapsed = time.monotonic() - started
         self.assertIn("did not finish", str(caught.exception))
         self.assertLess(elapsed, 10)
+        # The deadline must actually stop the stalled helper, not merely
+        # report it: its process is reaped and gone once the session returns.
+        self.assertEqual(len(spawned), 1)
+        self.assertIsNotNone(spawned[0].returncode)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(spawned[0].pid, 0)
 
 
 class MetadataGateTests(unittest.TestCase):

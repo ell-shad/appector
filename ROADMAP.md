@@ -194,8 +194,10 @@ Turn three reviews into one tracked backlog; no product code changes.
 - [ ] Batch summaries list completed / failed / not-started separately (partial ≠ cancelled).
 - [ ] Close vs Cancel semantics distinct: closing a dialog cannot silently leave a task running.
 - [ ] Post-cancel recovery hint (e.g. `dpkg --configure -a` via helper) instead of silent idle.
-- [ ] Tests: fake long-running command asserting the child actually dies; deadline test for a
-      stalled helper.
+- [x] Tests: fake long-running command asserting the child actually dies; deadline test for a
+      stalled helper. `S7cLocaleTests.test_cancelling_a_command_kills_its_process_tree` proves the
+      whole group dies (the grandchild's marker file never appears), and `HelperDeadlineTests`
+      now asserts the stalled helper process is reaped and gone, not merely reported.
 - **Exit:** UI never reports a state the worker hasn't confirmed; token reaches process level.
 
 **2b. Root-side metadata enforcement — META-1** (R2 4.2)
