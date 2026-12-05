@@ -18,6 +18,32 @@ except Exception:  # pragma: no cover - exercised on headless runners
     GTK_AVAILABLE = False
 
 
+class ResidualBackupSymlinkTests(unittest.TestCase):
+    """BACKUP-1: a planted symlink cannot redirect the pre-purge backup."""
+
+    def test_symlinked_purge_backups_directory_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            state = home / ".local" / "state" / "appector"
+            state.mkdir(parents=True)
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            (state / "purge-backups").symlink_to(outside)
+            with (
+                patch.object(Path, "home", return_value=home),
+                patch.dict(os.environ, {"XDG_STATE_HOME": ""}),
+                patch(
+                    "appector.residual._dpkg_conffile_entries",
+                    return_value=[],
+                ),
+            ):
+                with self.assertRaises(OSError) as caught:
+                    residual._backup_residual_conffiles(["demo-pkg"])
+            self.assertIn("not private", str(caught.exception))
+            self.assertEqual(list(outside.iterdir()), [])
+
+
 class ResidualValidationTests(unittest.TestCase):
     def test_purge_simulation_passes_packages_after_terminator(self):
         """The purge simulation must terminate options before package names."""
