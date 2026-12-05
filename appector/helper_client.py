@@ -386,6 +386,15 @@ def run_helper(
 # ---------------------------------------------------------------------------
 
 
+def install_flatpak_ref(path, sha256, output_callback=None) -> HelperResult:
+    """FLATPAK-1: install one reviewed .flatpakref as root from a copy."""
+    return run_helper(
+        "install-flatpak-ref",
+        files=[{"path": str(path), "sha256": str(sha256)}],
+        output_callback=output_callback,
+    )
+
+
 def install_deb(files, output_callback=None) -> HelperResult:
     """files: list of {"path": absolute path, "sha256": reviewed digest}."""
     return run_helper(

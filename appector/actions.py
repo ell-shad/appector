@@ -890,6 +890,7 @@ def install_flatpak_ref_batch(
     output_callback=None,
     delete_source: bool = False,
     reviewed_fields_by_path=None,
+    staged_by_path=None,
 ):
     """
     Installs multiple .flatpakref files sequentially.
@@ -922,7 +923,12 @@ def install_flatpak_ref_batch(
             user_install,
             output_callback,
             delete_source,
-            reviewed_fields=(reviewed_fields_by_path or {}).get(str(Path(p).expanduser().absolute())),
+            reviewed_fields=(reviewed_fields_by_path or {}).get(
+                str(Path(p).expanduser().absolute())
+            ),
+            staged=(staged_by_path or {}).get(
+                str(Path(p).expanduser().absolute())
+            ),
         )
 
         if success:

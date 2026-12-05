@@ -45,6 +45,7 @@ so prompts are specific and reviewable:
 | Action id | Operation |
 |---|---|
 | `com.appector.appector.install-deb` | install reviewed local .deb files |
+| `com.appector.appector.install-flatpak-ref` | install one reviewed system `.flatpakref` from a root-owned copy |
 | `com.appector.appector.remove-apt` | apt-get remove/purge |
 | `com.appector.appector.purge-residual` | purge residual configurations (incl. the root-side conffile backup) |
 | `com.appector.appector.remove-snap` | snap remove |
@@ -150,6 +151,13 @@ for `remove-snap`, `remove-flatpak-system` and `flatpak-update-system`:
 This resolution covers exact-ref operations only. A future snap or Flatpak
 action with cascading effects (for example removing a runtime other apps still
 use) must adopt the APT-style plan binding before it ships.
+
+`install-flatpak-ref` is the one file-carrying system action: the user
+reviews a `.flatpakref`, the client sends the staged copy's SHA-256, and the
+helper copies the source into root-owned staging while hashing it, refuses a
+digest mismatch, and runs `flatpak install --system` against the root-owned
+copy only. Its consent boundary is therefore both the polkit prompt and the
+digest, which binds the prompt to the exact reviewed bytes.
 
 ## Consequences
 

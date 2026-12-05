@@ -47,6 +47,7 @@ MAX_PACKAGES = {
 
 ALLOWED_ACTIONS = {
     "install-deb",
+    "install-flatpak-ref",
     "remove-apt",
     "purge-residual",
     "remove-snap",
@@ -62,6 +63,7 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 SNAP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 FLATPAK_REF_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9._-]+)*$")
 DEB_PATH_RE = re.compile(r"^/[^\n]+\.[Dd][Ee][Bb]$")
+FLATPAKREF_PATH_RE = re.compile(r"^/[^\n]+\.[Ff][Ll][Aa][Tt][Pp][Aa][Kk][Rr][Ee][Ff]$")
 
 MAX_STRING_LENGTH = 4096
 MAX_OUTPUT_EVENTS = 100000
@@ -231,6 +233,27 @@ def validate_request(request):
             f"Unsafe installation name: {installation!r}",
         )
         normalized["installation"] = installation
+
+    if action == "install-flatpak-ref":
+        files = request.get("files")
+        _require(
+            isinstance(files, list) and len(files) == 1,
+            "Exactly one .flatpakref file is required.",
+        )
+        item = files[0]
+        _require(isinstance(item, dict), "Each file entry must be an object.")
+        _require(
+            set(item) == {"path", "sha256"},
+            "Each file entry must have exactly 'path' and 'sha256'.",
+        )
+        path = _string(item["path"], "files.path")
+        _require(
+            FLATPAKREF_PATH_RE.match(path) and os.path.isabs(path),
+            f"Not an absolute .flatpakref path: {path!r}",
+        )
+        sha256 = _string(item["sha256"], "files.sha256")
+        _require(SHA256_RE.match(sha256), "sha256 must be 64 hex characters.")
+        normalized["files"] = [{"path": path, "sha256": sha256}]
 
     if action == "install-deb":
         files = request.get("files")
@@ -538,6 +561,51 @@ def _metadata_gate(package_ids):
                 f"{entry.get('priority')}."
             )
     return True, ""
+
+
+def handle_install_flatpak_ref(request, stream):
+    flatpak = shutil.which("flatpak")
+    if not flatpak:
+        return {"ok": False, "message": "flatpak is not available."}
+
+    try:
+        HELPER_STAGING_ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(HELPER_STAGING_ROOT, 0o700)
+    except OSError as error:
+        return {"ok": False, "message": f"Could not create staging area: {error}"}
+    with tempfile.TemporaryDirectory(
+        prefix="flatpakref-", dir=str(HELPER_STAGING_ROOT)
+    ) as tmp:
+        staging_dir = Path(tmp)
+        os.chmod(staging_dir, 0o700)
+        try:
+            staged = _stage_deb_sources(request["files"], staging_dir)
+        except RequestError as error:
+            return {"ok": False, "message": str(error)}
+
+        # FLATPAK-1: root installs only the root-owned copy, after verifying
+        # the digest of the bytes it copied, so a source file swapped after
+        # review cannot change the installed payload.
+        command = [
+            flatpak,
+            "install",
+            "-y",
+            "--system",
+            "--noninteractive",
+            "--",
+            str(staged[0]),
+        ]
+        result = _run_streaming(stream, command, uses_apt=False)
+        if not result.success:
+            return {
+                "ok": False,
+                "message": result.output or "flatpak install failed.",
+                "returncode": result.returncode,
+            }
+        return {
+            "ok": True,
+            "message": "Installed the reviewed Flatpak reference.",
+        }
 
 
 def handle_remove_apt(request, stream):
@@ -881,6 +949,7 @@ def handle_flatpak_update_system(request, stream):
 
 HANDLERS = {
     "install-deb": handle_install_deb,
+    "install-flatpak-ref": handle_install_flatpak_ref,
     "remove-apt": handle_remove_apt,
     "purge-residual": handle_purge_residual,
     "remove-snap": handle_remove_snap,

@@ -223,10 +223,13 @@ Turn three reviews into one tracked backlog; no product code changes.
 - [x] **HELPER-1** — startup verification of the packaged helper (uid 0, mode ≤ 0755, no
       group/world write, optional build digest); restrict `APECTOR_HELPER` to debug builds /
       owned-by-invoking-user with a persistent warning; never honor it under session autostart.
-- [ ] **FLATPAK-1** — stage reviewed `.flatpakref` bytes (copy + digest), install the staged copy;
+- [x] **FLATPAK-1** — stage reviewed `.flatpakref` bytes (copy + digest), install the staged copy;
       system-scope staging inside the helper; explicit accepted-scheme allowlist for
       `Url`/`RuntimeRepo` (reject non-HTTP(S), embedded credentials, malformed endpoints);
       show repo URL / remote name / GPG key in confirmation; test with post-review file swap.
+      `FlatpakRefReview` stages and hashes at review time; user scope installs the private copy,
+      system scope sends that copy's digest to the new `install-flatpak-ref` helper action, which
+      stages it again as root, verifies the digest and installs only the root-owned copy.
 - [x] **S-03** — require equivalent consent proof for snap/flatpak actions **or** amend ADR-0003
       to state the polkit prompt is the boundary for those operations.
       **Resolution (2026-12-05):** ADR-0003 amended — for the exact-ref snap/Flatpak actions the
@@ -408,9 +411,9 @@ Release gate Phase 8 DOC-1 + acceptance checklist (below)
 - [x] Tests cover Essential/required/important where names aren't in static denylists.
 
 **Flatpak reference integrity**
-- [ ] Reviewed file copied to private staging; digest verified; Flatpak installs the staged bytes.
-- [ ] Explicit URL-scheme/endpoint allowlist for `Url`/`RuntimeRepo`.
-- [ ] Test proves post-review source replacement cannot change the installed payload.
+- [x] Reviewed file copied to private staging; digest verified; Flatpak installs the staged bytes.
+- [x] Explicit URL-scheme/endpoint allowlist for `Url`/`RuntimeRepo`.
+- [x] Test proves post-review source replacement cannot change the installed payload.
 
 **Concurrency & GUI**
 - [ ] One flow at a time; one progress dialog; no orphaned modals; buttons driven by coordinator

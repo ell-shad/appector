@@ -34,6 +34,13 @@ therefore cannot see pre-releases.
 
 ### Changed
 
+- `.flatpakref` installs now use the bytes that were reviewed: the file is
+  copied to private staging while being hashed at review time, user installs
+  use that copy, and system installs go through a new `install-flatpak-ref`
+  helper action that copies it again as root, verifies the digest and
+  installs only the root-owned file. The confirmation shows the GPG key, and
+  `Url`/`RuntimeRepo`/`GPGKey` endpoints must be plain HTTPS without
+  embedded credentials.
 - Internal: the `.deb` review/install and AppImage install code moved out of
   `actions.py` into `appector/managers/deb.py` and
   `appector/managers/appimage.py`, with the shared install-source Trash helper

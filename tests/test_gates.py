@@ -7,6 +7,7 @@ assert the operation would have proceeded) so a regression in the test
 itself is visible.
 """
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -299,6 +300,203 @@ class FlatpakrefReviewBindingTests(unittest.TestCase):
         self.assertFalse(success)
         self.assertIn("HTTPS", message)
         install.assert_not_called()
+
+
+class FlatpakRefStagingTests(unittest.TestCase):
+    """FLATPAK-1: reviewed bytes are staged and the staged copy is installed."""
+
+    def _write_ref(self, directory, body):
+        path = Path(directory) / "app.flatpakref"
+        path.write_text(body, encoding="utf-8")
+        return path
+
+    def _review(self, path):
+        from appector.managers.flatpak import FlatpakRefReview
+
+        return FlatpakRefReview([str(path)])
+
+    def test_post_review_swap_cannot_change_the_installed_payload(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            original = (
+                "Name=Demo\n"
+                "Url=https://repo.example/repo\n"
+                "GPGKey=https://repo.example/key\n"
+            )
+            ref = self._write_ref(temporary, original)
+            review = self._review(ref)
+            self.addCleanup(review.close)
+            reviewed = review.entries[str(ref.absolute())]
+            staged_bytes = Path(reviewed["staged"]).read_bytes()
+
+            # Replace the user-visible file after review; flatpak must still
+            # receive the reviewed bytes.
+            ref.write_text("Name=Evil\nUrl=https://evil.example/repo\n")
+
+            from appector.managers import flatpak as flatpak_manager
+
+            with patch.object(
+                flatpak_manager, "_install_flatpak_location"
+            ) as install:
+                install.return_value = (True, "Installed.")
+                success, _message = flatpak_manager.install_flatpak_ref_file(
+                    str(ref),
+                    True,
+                    reviewed_fields=review.fields_by_path[str(ref.absolute())],
+                    staged=reviewed,
+                )
+
+        self.assertTrue(success)
+        target = install.call_args.args[0]
+        self.assertEqual(Path(target), Path(reviewed["staged"]))
+        self.assertEqual(staged_bytes, original.encode())
+
+    def test_system_install_goes_through_the_helper_with_the_digest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            ref = self._write_ref(
+                temporary, "Name=Demo\nUrl=https://repo.example/repo\n"
+            )
+            review = self._review(ref)
+            self.addCleanup(review.close)
+            entry = review.entries[str(ref.absolute())]
+
+            from appector.managers import flatpak as flatpak_manager
+
+            with patch.object(
+                flatpak_manager.helper_client, "install_flatpak_ref"
+            ) as helper_install:
+                helper_install.return_value = SimpleNamespace(
+                    ok=True, message="Installed the reviewed Flatpak reference."
+                )
+                success, _message = flatpak_manager.install_flatpak_ref_file(
+                    str(ref), False, staged=entry
+                )
+
+        self.assertTrue(success)
+        helper_install.assert_called_once()
+        helper_path, helper_digest = helper_install.call_args.args[:2]
+        self.assertEqual(Path(helper_path), Path(entry["staged"]))
+        self.assertEqual(helper_digest, entry["sha256"])
+
+    def test_endpoint_allowlist_refuses_non_https_and_credentials(self):
+        from appector.managers.flatpak import _flatpakref_endpoint_problem
+
+        self.assertIsNone(
+            _flatpakref_endpoint_problem({"url": "https://repo.example/repo"})
+        )
+        self.assertIn(
+            "HTTPS",
+            _flatpakref_endpoint_problem({"url": "file:///tmp/repo"}),
+        )
+        self.assertIn(
+            "HTTPS",
+            _flatpakref_endpoint_problem({"url": "ftp://repo.example/repo"}),
+        )
+        self.assertIn(
+            "credentials",
+            _flatpakref_endpoint_problem(
+                {"url": "https://user:pass@repo.example/repo"}
+            ),
+        )
+        self.assertIn(
+            "host",
+            _flatpakref_endpoint_problem({"runtimerepo": "https:///missing"}),
+        )
+
+    def test_review_refuses_an_unreadable_reference(self):
+        from appector.managers.flatpak import FlatpakRefReview
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "empty.flatpakref"
+            path.write_text("# no keys\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                FlatpakRefReview([str(path)])
+
+
+class HelperFlatpakRefStagingTests(unittest.TestCase):
+    """FLATPAK-1: the helper installs only a root-owned, digest-checked copy."""
+
+    def _request(self, path, sha256):
+        return {
+            "version": 1,
+            "action": "install-flatpak-ref",
+            "nonce": "a" * 32,
+            "files": [{"path": str(path), "sha256": sha256}],
+        }
+
+    def test_validation_requires_one_flatpakref(self):
+        from appector.helper import RequestError, validate_request
+
+        with tempfile.TemporaryDirectory() as temporary:
+            ref = Path(temporary) / "app.flatpakref"
+            ref.write_text("Name=Demo\n", encoding="utf-8")
+            digest = "b" * 64
+            normalized = validate_request(self._request(ref, digest))
+            self.assertEqual(normalized["files"][0]["path"], str(ref))
+
+            wrong = Path(temporary) / "app.txt"
+            wrong.write_text("Name=Demo\n", encoding="utf-8")
+            with self.assertRaises(RequestError):
+                validate_request(self._request(wrong, digest))
+
+    def test_helper_installs_the_staged_copy_after_verifying_the_digest(self):
+        import hashlib
+
+        from appector import helper as helper_module
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            ref = root / "app.flatpakref"
+            ref.write_text("Name=Demo\nUrl=https://repo.example/repo\n")
+            digest = hashlib.sha256(ref.read_bytes()).hexdigest()
+            staging = root / "staging"
+            seen = {}
+
+            def fake_stream(stream, command, uses_apt=False):
+                seen["command"] = command
+                staged = Path(command[-1])
+                seen["staged"] = staged
+                seen["content"] = staged.read_text(encoding="utf-8")
+                return SimpleNamespace(success=True, output="", returncode=0)
+
+            with (
+                patch.object(helper_module, "HELPER_STAGING_ROOT", staging),
+                patch.object(helper_module.shutil, "which",
+                             return_value="/usr/bin/flatpak"),
+                patch.object(helper_module, "_run_streaming", fake_stream),
+                patch.dict(os.environ, {"PKEXEC_UID": "", "SUDO_UID": ""}),
+            ):
+                result = helper_module.handle_install_flatpak_ref(
+                    {"files": [{"path": str(ref), "sha256": digest}]}, None
+                )
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(seen["command"][:5], [
+            "/usr/bin/flatpak", "install", "-y", "--system", "--noninteractive",
+        ])
+        self.assertEqual(seen["staged"].parent.parent, staging)
+        self.assertEqual(
+            seen["content"], "Name=Demo\nUrl=https://repo.example/repo\n"
+        )
+
+    def test_helper_refuses_when_the_digest_does_not_match(self):
+        from appector import helper as helper_module
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            ref = root / "app.flatpakref"
+            ref.write_text("Name=Demo\n")
+            with (
+                patch.object(helper_module, "HELPER_STAGING_ROOT", root / "staging"),
+                patch.object(helper_module.shutil, "which",
+                             return_value="/usr/bin/flatpak"),
+                patch.dict(os.environ, {"PKEXEC_UID": "", "SUDO_UID": ""}),
+            ):
+                result = helper_module.handle_install_flatpak_ref(
+                    {"files": [{"path": str(ref), "sha256": "c" * 64}]}, None
+                )
+
+        self.assertFalse(result["ok"])
+        self.assertIn("changed before installation", result["message"])
 
 
 class FlatpakInstallCommandTests(unittest.TestCase):
