@@ -62,6 +62,10 @@ therefore cannot see pre-releases.
 - The helper client now stops a helper that runs past `HELPER_TIMEOUT`
   (an hour) and says so, killing its process group so a stuck `apt`/`dpkg`
   goes with it, instead of waiting on it indefinitely.
+- Removed the unused gettext scaffolding (`appector/i18n.py` and its startup
+  call): the UI is English-only, so it no longer implies translated strings
+  that no catalog provides. The shipped German `.desktop`, metainfo and
+  polkit descriptions are static files and remain.
 - Update checks: Flatpak `remote-ls` lines without all four columns (headers,
   "No updates.") are no longer listed as updates, every needrestart hint is
   shown instead of only the first, the stale-list note points at a helper

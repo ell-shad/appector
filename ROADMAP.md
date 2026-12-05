@@ -326,10 +326,12 @@ follows them. Pair every extraction with tests first — one seam per change, AD
 
 ### Phase 8 — Product polish & release hygiene *(XS–S; DOC-1 blocks the next stable release)*
 
-- [ ] **G-04 / i18n** — decide: invest one release marking ~150 strings + ship a template
+- [x] **G-04 / i18n** — decide: invest one release marking ~150 strings + ship a template
       catalog (+ msgfmt step in CI, one real translation to validate the pipeline) **or**
       remove `i18n.py` to stop implying translatability. *Decision required — the two reviews
-      disagree on severity.*
+      disagree on severity.* **Decision (2026-12-05):** remove — `i18n.py` and its startup
+      wiring are deleted, the UI is English-only; the shipped German `.desktop`/metainfo/
+      polkit strings stay as static files and are not affected.
 - [x] **DOC-1** — correct `SECURITY.md` (v0.3.1 exists); publish supported-version policy,
       security-fix window, prerelease vs stable vs APT-repo distinction; keep remediation
       reports/changelog aligned (completed / deferred / active).
