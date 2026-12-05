@@ -63,7 +63,8 @@ RESIDUAL_MAX_BACKUP_BYTES = 100 * 1024 * 1024
 RESIDUAL_PURGE_BACKUP_KEEP = 10
 
 # dpkg conffile lines look like "<absolute path> <md5>" with an optional
-# trailing marker such as "obsolete".
+# trailing marker such as "obsolete". The path is read up to the trailing
+# 32-hex digest token, so paths containing spaces parse correctly (F-07).
 #
 # This pattern is used two ways: per-line with `re.match` inside
 # `_dpkg_conffile_entries`, and over the whole multi-line dpkg-query output
@@ -71,9 +72,10 @@ RESIDUAL_PURGE_BACKUP_KEEP = 10
 #   * `re.MULTILINE` so `^` matches at the start of every conffile line rather
 #     than only the first line of the output.
 #   * `[ \t]` instead of `\s` in the separators so the optional trailing group
-#     can never swallow the newline plus following records.
+#     can never swallow the newline plus following records; `.` does not match
+#     a newline, so the path and marker stay on their own line.
 CONFFILE_LINE_RE = re.compile(
-    r"^[ \t]*(/\S+)[ \t]+([0-9a-f]{32})(?:[ \t]+.*)?$",
+    r"^[ \t]*(/.+?)[ \t]+([0-9a-f]{32})(?:[ \t]+.*)?$",
     re.MULTILINE,
 )
 

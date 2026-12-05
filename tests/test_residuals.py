@@ -66,6 +66,13 @@ class ResidualValidationTests(unittest.TestCase):
             ["/etc/a.conf", "/etc/b.conf", "/etc/c.conf"],
         )
 
+    def test_conffile_line_regex_accepts_spaces_in_the_path(self):
+        match = residual.CONFFILE_LINE_RE.match(
+            "/etc/my app/conf file.conf 0123456789abcdef0123456789abcdef"
+        )
+        self.assertIsNotNone(match)
+        self.assertEqual(match.group(1), "/etc/my app/conf file.conf")
+
     def test_conffile_line_regex_ignores_indented_noise(self):
         output = "  not-a-conffile-line\n/etc/ok.conf 0123456789abcdef0123456789abcdef\n"
         self.assertEqual(
