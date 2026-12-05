@@ -7,8 +7,10 @@ of these red.
 """
 
 import csv
+import json
 import os
 import re
+import stat
 import tempfile
 import threading
 import time
@@ -843,6 +845,27 @@ class AptListsStalenessTests(unittest.TestCase):
             any("upgrade the Appector package" in note for note in result["notes"]),
             result["notes"],
         )
+
+
+class PrivateJsonWriteTests(unittest.TestCase):
+    """A-05: ui.json is replaced atomically and only the user can read it."""
+
+    def test_write_is_private_and_replaces_content(self):
+        from appector.paths import write_private_json
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "ui.json"
+            write_private_json(path, {"view_mode": "grid"})
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")),
+                             {"view_mode": "grid"})
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+            write_private_json(path, {"view_mode": "list"})
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")),
+                             {"view_mode": "list"})
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            leftovers = [entry.name for entry in Path(temporary).iterdir()]
+            self.assertEqual(leftovers, ["ui.json"])
 
 
 class FlathubRemoteCacheTests(unittest.TestCase):
