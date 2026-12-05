@@ -50,9 +50,10 @@ therefore cannot see pre-releases.
   action (one polkit prompt), and still falls back to naming their age when
   no refresh happens.
 - When the installed Appector package is older than the app, the helper
-  client now says its helper and polkit policy do not support the requested
+  client now says its polkit policy has no authorization for the requested
   action and that the package needs upgrading, instead of reporting a bare
-  protocol error.
+  protocol error. A cancelled authentication prompt is reported as a
+  cancellation, with no upgrade advice.
 - A refresh blocked by another package manager's lock is reported as such,
   naming the APT lists lock and asking to retry, rather than echoing raw
   `apt-get` output.

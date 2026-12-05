@@ -30,19 +30,35 @@ HELPER_TIMEOUT = 3600
 # policy lacks a newer action show up exactly this way.
 _AUTHORIZATION_DENIED_EXIT_CODES = (126, 127)
 
-_AUTHORIZATION_DENIAL_MARKERS = (
+# polkit reports a dismissed prompt differently from a refusal: a cancel is
+# "dismissed", while a policy that has no action for argv1 is "Not
+# authorized". They need different advice, so keep the markers apart.
+_PROMPT_DISMISSED_MARKERS = (
+    "request dismissed",
+    "dismissed",
+    "authentication cancelled",
+    "authentication canceled",
+)
+
+_MISSING_POLICY_MARKERS = (
     "not authorized",
     "not allowed",
-    "request dismissed",
-    "authentication agent",
-    "authorization",
+    "not permitted",
+    "no authority",
 )
 
 
-def _looks_like_authorization_denial(detail: str, returncode: int | None) -> bool:
+def _prompt_was_dismissed(detail: str) -> bool:
     lowered = (detail or "").lower()
-    if any(marker in lowered for marker in _AUTHORIZATION_DENIAL_MARKERS):
+    return any(marker in lowered for marker in _PROMPT_DISMISSED_MARKERS)
+
+
+def _looks_like_missing_policy_action(detail: str, returncode: int | None) -> bool:
+    lowered = (detail or "").lower()
+    if any(marker in lowered for marker in _MISSING_POLICY_MARKERS):
         return True
+    if _prompt_was_dismissed(detail):
+        return False
     return returncode in _AUTHORIZATION_DENIED_EXIT_CODES
 
 
@@ -218,17 +234,22 @@ def run_helper(
 
         if result_event is None:
             detail = (stderr or "").strip()
+            if _prompt_was_dismissed(detail):
+                raise HelperProtocolError(
+                    f"Authentication for {action!r} was cancelled, so nothing "
+                    "ran. Run it again and approve the prompt."
+                    + (f"\n{detail}" if detail else "")
+                )
             # A newer app against an older package: the installed helper and
             # its polkit policy predate this action, so pkexec refuses to run
             # it. Say that instead of reporting a bare protocol error.
-            if _looks_like_authorization_denial(detail, returncode):
+            if _looks_like_missing_policy_action(detail, returncode):
                 raise HelperProtocolError(
-                    f"The installed Appector helper did not run {action!r}. "
-                    "If you cancelled the authentication prompt, try again. "
-                    "Otherwise the installed Appector package is older than "
-                    "this version of the app: its helper and polkit policy do "
-                    f"not support {action!r}. Upgrade the Appector package "
-                    "and retry."
+                    f"The installed Appector helper did not run {action!r}: "
+                    "its polkit policy has no authorization for that action. "
+                    "The installed Appector package is older than this "
+                    "version of the app; upgrade the Appector package and "
+                    "retry."
                     + (f"\n{detail}" if detail else "")
                 )
             raise HelperProtocolError(
