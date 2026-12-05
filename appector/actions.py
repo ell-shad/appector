@@ -649,7 +649,7 @@ def _refresh_apt_lists():
             (line.strip() for line in str(error).splitlines() if line.strip()),
             str(error),
         )
-        return False, f"Could not refresh the APT package lists as root: {first_line}"
+        return False, f"Refreshing the APT package lists reported a failure: {first_line}"
     if result.ok:
         return True, ""
     first_line = next(
@@ -668,7 +668,7 @@ def _refresh_apt_lists():
             "right now (the APT lists lock is held); wait for it to finish, "
             "then check again."
         )
-    return False, f"Could not refresh the APT package lists as root: {first_line}"
+    return False, f"Refreshing the APT package lists reported a failure: {first_line}"
 
 
 def check_available_updates(interactive=True):
@@ -693,11 +693,13 @@ def check_available_updates(interactive=True):
         # warning as the fallback when no refresh happened.
         age = apt_lists_age_days()
         if interactive and (age is None or age >= APT_LISTS_STALE_DAYS):
-            refreshed, refresh_note = _refresh_apt_lists()
+            _refreshed, refresh_note = _refresh_apt_lists()
             if refresh_note:
                 notes.append(refresh_note)
-            if refreshed:
-                age = apt_lists_age_days()
+            # Measure again even after a reported failure: apt-get can
+            # refresh some sources and still exit non-zero, and the warning
+            # below would then be wrong.
+            age = apt_lists_age_days()
         if age is not None and age >= APT_LISTS_STALE_DAYS:
             notes.append(
                 "The APT package lists were last refreshed "

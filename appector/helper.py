@@ -19,6 +19,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import syslog
 import tempfile
 from pathlib import Path
 
@@ -851,8 +852,36 @@ def process_request(request, stream=None, authorized_action=None):
     }
     if "returncode" in result:
         result_event["returncode"] = result["returncode"]
+    _journal(normalized["action"], normalized, result_event["ok"])
     _write_event(stream, result_event)
     return result_event
+
+
+def _journal(action, request, ok):
+    """S-06: one syslog line per executed handler, at the root side.
+
+    Never raises: losing an audit line must not turn a successful action
+    into a failure.
+    """
+    try:
+        package_ids = list(request.get("packages") or [])
+        uid = (
+            os.environ.get("PKEXEC_UID")
+            or os.environ.get("SUDO_UID")
+            or str(os.geteuid())
+        )
+        ids = ""
+        if package_ids:
+            shown = ",".join(package_ids[:20])
+            more = f"+{len(package_ids) - 20}" if len(package_ids) > 20 else ""
+            ids = f" packages={len(package_ids)} ids={shown}{more}"
+        syslog.openlog("appector-helper", syslog.LOG_PID, syslog.LOG_AUTH)
+        syslog.syslog(
+            syslog.LOG_NOTICE,
+            f"action={action} ok={'yes' if ok else 'no'} uid={uid}{ids}",
+        )
+    except Exception:
+        pass
 
 
 def _write_event(stream, event):

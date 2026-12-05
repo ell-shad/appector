@@ -467,6 +467,9 @@ class HelperDeadlineTests(unittest.TestCase):
             script.chmod(0o755)
             with (
                 patch.object(helper_client, "helper_path", return_value=script),
+                # The override is the documented developer path and skips
+                # the installed-helper ownership/mode verification.
+                patch.dict(os.environ, {"APECTOR_HELPER": str(script)}),
                 patch.object(helper_client, "HELPER_TIMEOUT", 0.2),
                 patch.object(helper_client.os, "geteuid", return_value=0),
             ):
@@ -478,6 +481,59 @@ class HelperDeadlineTests(unittest.TestCase):
                 elapsed = time.monotonic() - started
         self.assertIn("did not finish", str(caught.exception))
         self.assertLess(elapsed, 10)
+
+
+class HelperVerificationTests(unittest.TestCase):
+    """HELPER-1: a helper others can edit is never executed."""
+
+    def test_group_or_world_writable_helper_is_refused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            script = Path(temporary) / "appector-helper"
+            script.write_text("#!/bin/sh\n", encoding="utf-8")
+            script.chmod(0o777)
+            with (
+                patch.object(helper_client, "helper_path", return_value=script),
+                patch.dict(os.environ, {"APECTOR_HELPER": ""}),
+            ):
+                with self.assertRaises(helper_client.HelperUnavailable) as caught:
+                    helper_client.require_helper()
+        self.assertIn("Refusing to run", str(caught.exception))
+        self.assertIn("writable", str(caught.exception))
+
+
+class HelperJournalTests(unittest.TestCase):
+    """S-06: one syslog line per executed handler."""
+
+    def test_executed_handler_is_journalled(self):
+        with (
+            patch("appector.helper.shutil.which", return_value="/usr/bin/apt-get"),
+            patch("appector.helper._run_streaming") as run,
+            patch("appector.helper.syslog.syslog") as journal,
+            patch("appector.helper.syslog.openlog"),
+            patch.dict(os.environ, {"PKEXEC_UID": "1000"}),
+        ):
+            run.return_value = type("R", (), {
+                "success": True, "output": "", "returncode": 0,
+            })()
+            helper.process_request(
+                {"version": 1, "action": "apt-update", "nonce": _nonce()},
+                stream=io.StringIO(),
+            )
+        line = journal.call_args.args[1]
+        self.assertIn("action=apt-update", line)
+        self.assertIn("ok=yes", line)
+        self.assertIn("uid=1000", line)
+
+    def test_rejected_request_is_not_journalled_as_executed(self):
+        with (
+            patch("appector.helper.syslog.syslog") as journal,
+            patch("appector.helper.syslog.openlog"),
+        ):
+            helper.process_request(
+                {"version": 1, "action": "not-an-action", "nonce": _nonce()},
+                stream=io.StringIO(),
+            )
+        journal.assert_not_called()
 
 
 class HelperClientTests(unittest.TestCase):

@@ -207,7 +207,7 @@ Turn three reviews into one tracked backlog; no product code changes.
 - [ ] **S-04** — treat missing/mismatched nonce as protocol violation (helper attaches nonce to
       rejection results when parseable); mandatory nonce + monotonic sequence on every event;
       terminate session, toast, reset state.
-- [ ] **HELPER-1** — startup verification of the packaged helper (uid 0, mode ≤ 0755, no
+- [x] **HELPER-1** — startup verification of the packaged helper (uid 0, mode ≤ 0755, no
       group/world write, optional build digest); restrict `APECTOR_HELPER` to debug builds /
       owned-by-invoking-user with a persistent warning; never honor it under session autostart.
 - [ ] **FLATPAK-1** — stage reviewed `.flatpakref` bytes (copy + digest), install the staged copy;
@@ -216,7 +216,7 @@ Turn three reviews into one tracked backlog; no product code changes.
       show repo URL / remote name / GPG key in confirmation; test with post-review file swap.
 - [ ] **S-03** — require equivalent consent proof for snap/flatpak actions **or** amend ADR-0003
       to state the polkit prompt is the boundary for those operations.
-- [ ] **S-06** — one journal line per executed handler (action, package list, invoking UID).
+- [x] **S-06** — one journal line per executed handler (action, package list, invoking UID).
 - [x] **S-08** — hard read cap (~1 MiB) on helper stdin before `json.loads`.
 - [ ] **S-09** — restrict `install-deb` sources to invoking-user ownership/home/tmp roots; drop
       `allow_gui=true` from all eight polkit actions (console helper needs no DISPLAY).

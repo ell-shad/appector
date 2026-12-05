@@ -739,12 +739,40 @@ class AptListsStalenessTests(unittest.TestCase):
             _success, result = actions.check_available_updates()
 
         self.assertTrue(
-            any("Could not refresh" in note and "E: boom" in note
+            any("reported a failure" in note and "E: boom" in note
                 for note in result["notes"]),
             result["notes"],
         )
         self.assertTrue(
             any("9 days ago" in note for note in result["notes"]),
+            result["notes"],
+        )
+
+    def test_partial_refresh_drops_the_stale_warning(self):
+        with (
+            patch(
+                "appector.actions.shutil.which",
+                side_effect=lambda name: "/usr/bin/apt" if name == "apt" else None,
+            ),
+            patch("appector.actions._run_command_raw", return_value=(0, "")),
+            patch(
+                "appector.actions.apt_lists_age_days", side_effect=[9.0, 0.5]
+            ),
+            patch(
+                "appector.helper_client.apt_update",
+                return_value=SimpleNamespace(
+                    ok=False, message="E: Failed to fetch http://x/y"
+                ),
+            ),
+        ):
+            _success, result = actions.check_available_updates()
+
+        self.assertFalse(
+            any("days ago" in note for note in result["notes"]),
+            result["notes"],
+        )
+        self.assertTrue(
+            any("reported a failure" in note for note in result["notes"]),
             result["notes"],
         )
 

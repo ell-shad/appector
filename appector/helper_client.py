@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import threading
 from dataclasses import dataclass, field
@@ -96,6 +97,40 @@ def helper_path() -> Path | None:
     return None
 
 
+def _verify_helper_installation(path: Path) -> None:
+    """HELPER-1: refuse a helper that root did not install, or others can edit.
+
+    A helper that replaced, or that the invoking user can write, is exactly
+    the binary root should not execute. The APECTOR_HELPER override is an
+    explicit developer choice and is not subject to these checks.
+    """
+    try:
+        info = path.stat()
+    except OSError as error:
+        raise HelperUnavailable(
+            f"Could not inspect the Appector helper at {path}: {error}"
+        ) from error
+
+    problems = []
+    if not stat.S_ISREG(info.st_mode):
+        problems.append("is not a regular file")
+    if info.st_uid != 0:
+        problems.append("is not owned by root")
+    if info.st_mode & 0o7777 & ~0o755:
+        problems.append(
+            "is writable by group or others, or carries set-id/setgid bits"
+        )
+    if not info.st_mode & stat.S_IXUSR:
+        problems.append("is not executable")
+    if problems:
+        raise HelperUnavailable(
+            f"Refusing to run the Appector helper at {path}: it "
+            + ", ".join(problems)
+            + ". Reinstall the package (sudo apt install --reinstall "
+            "appector) and try again."
+        )
+
+
 def require_helper() -> Path:
     path = helper_path()
     if path is None:
@@ -105,6 +140,8 @@ def require_helper() -> Path:
             "and the polkit policy), or set APECTOR_HELPER to the helper's "
             "path for development."
         )
+    if not os.environ.get(HELPER_ENV_OVERRIDE):
+        _verify_helper_installation(path)
     if shutil.which("pkexec") is None and os.geteuid() != 0:
         raise HelperUnavailable(
             "pkexec is required to run privileged Appector operations, but it "
