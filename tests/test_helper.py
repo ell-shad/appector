@@ -600,6 +600,28 @@ class MetadataGateTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         gate.assert_not_called()
 
+    def test_autoremove_refuses_before_running_anything(self):
+        plan = _plan(action="autoremove", removed=("demo-pkg",))
+        with (
+            patch("appector.helper.shutil.which", return_value="/usr/bin/apt-get"),
+            patch("appector.helper._simulate_apt",
+                  return_value=(0, "", ["demo-pkg"])),
+            patch(
+                "appector.apt_metadata.get_apt_metadata_map",
+                return_value={
+                    "demo-pkg": {
+                        "essential": "yes", "priority": "optional",
+                        "section": "admin"
+                    }
+                },
+            ),
+            patch("appector.helper._run_streaming") as run,
+        ):
+            result = helper.handle_apt_autoremove({"plan": plan}, None)
+        self.assertFalse(result["ok"])
+        self.assertIn("Essential", result["message"])
+        run.assert_not_called()
+
     def test_remove_apt_refuses_before_running_anything(self):
         plan = _plan()
         request = {

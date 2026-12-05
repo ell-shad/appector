@@ -301,7 +301,9 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       view switching.
 - [ ] Workflow-level tests: refresh → mark → preview → confirm → execute → refresh; install;
       cancellation; batch partial failure; post-operation refresh.
-- [ ] Mutation-style tests for the new gates (user-Flatpak `is_blocked`, metadata gate).
+- [x] Mutation-style tests for the new gates (user-Flatpak `is_blocked`, metadata gate).
+      The call-site tests pin both: blocking or gating removal makes them fail, and
+      `MetadataGateTests` covers the remove and autoremove call sites, not just the helper.
 - [ ] Disposable **Ubuntu VM** integration job: real .deb install/remove, helper authorization,
       residual purge, multiarch, Snap/Flatpak scope — isolated image + fixture packages; test
       doubles for destructive actions in routine CI.
