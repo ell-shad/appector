@@ -16,7 +16,7 @@ from gi.repository import Gtk, Adw, Gio, GLib, Gdk, GdkPixbuf, Pango
 from .scanners import scan_all, scan_leftover_configs
 from .models import compare_debian_versions, mark_duplicate_apps
 from .app_item import AppItem
-from .details import DetailsWindow
+from .ui.details_window import DetailsWindow
 from .ui.confirm_dialog import ConfirmPlanDialog
 from .ui.review_dialogs import FlatpakRefReviewDialog
 from .ui.progress_dialog import TaskProgressDialog
@@ -177,8 +177,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.selected_count = 0
         self.selected_marked_count = 0
         self.removable_marked_count = 0
-        self.progress_window = None
-        self.install_progress_window = None
+        self.progress_dialog = None
+        self.install_progress_dialog = None
         self._selection_ui_pending = False
         self.view_mode = self.load_ui_state().get("view_mode", "table")
         if self.view_mode not in {"table", "grid"}:
@@ -668,7 +668,7 @@ class MainWindow(Adw.ApplicationWindow):
         """U3: a crashed worker must never leave a modal window behind."""
         if what == "scan":
             self._set_scanning(False)
-        for attribute in ("progress_window", "install_progress_window"):
+        for attribute in ("progress_window", "install_progress_dialog"):
             dialog = getattr(self, attribute, None)
             if dialog is not None:
                 try:
@@ -885,12 +885,12 @@ class MainWindow(Adw.ApplicationWindow):
         dialog.present()
 
     def on_check_updates_clicked(self, button=None):
-        self.progress_window = TaskProgressDialog(
+        self.progress_dialog = TaskProgressDialog(
             self,
             "Checking for installed app updates",
         )
-        self.progress_window.present(self)
-        self.progress_window.start_indeterminate(
+        self.progress_dialog.present(self)
+        self.progress_dialog.set_status(
             "Checking available APT, Flatpak, and Snap package updates…"
         )
         run_async(
@@ -904,9 +904,9 @@ class MainWindow(Adw.ApplicationWindow):
         GLib.idle_add(self.on_check_updates_finished, success, message)
 
     def on_check_updates_finished(self, success, message):
-        if self.progress_window:
-            self.progress_window.close_window()
-            self.progress_window = None
+        if self.progress_dialog:
+            self.progress_dialog.close()
+            self.progress_dialog = None
         update_items = message.get("updates", [])
         dialog = Gtk.Dialog(
             transient_for=self,
@@ -1066,13 +1066,13 @@ class MainWindow(Adw.ApplicationWindow):
 
     def start_available_updates(self, updates):
         self._updates_cancel = CancelToken()
-        self.install_progress_window = TaskProgressDialog(
+        self.install_progress_dialog = TaskProgressDialog(
             self,
             "Updating apps",
             cancel_token=self._updates_cancel,
         )
-        self.install_progress_window.present(self)
-        self.install_progress_window.set_status(
+        self.install_progress_dialog.present(self)
+        self.install_progress_dialog.set_status(
             f"Installing {len(updates)} selected update(s)…"
         )
         run_async(
@@ -1082,11 +1082,11 @@ class MainWindow(Adw.ApplicationWindow):
         )
 
     def available_updates_worker(self, updates):
-        progress_window = self.install_progress_window
+        progress_dialog = self.install_progress_dialog
 
         def output_callback(line):
-            if progress_window:
-                GLib.idle_add(progress_window.append_output, line)
+            if progress_dialog:
+                GLib.idle_add(progress_dialog.append_output, line)
 
         success, message = execute_available_updates(
             updates,
@@ -1096,12 +1096,15 @@ class MainWindow(Adw.ApplicationWindow):
             self.on_available_updates_finished,
             success,
             message,
-            progress_window,
+            progress_dialog,
         )
 
-    def on_available_updates_finished(self, success, message, progress_window):
-        if progress_window:
-            progress_window.finish_update_results(message, success)
+    def on_available_updates_finished(self, success, message, progress_dialog):
+        if progress_dialog:
+            if success:
+                progress_dialog.finish_results(message)
+            else:
+                progress_dialog.finish_failure(message)
         self.reload()
         return False
 
@@ -1242,12 +1245,12 @@ class MainWindow(Adw.ApplicationWindow):
     ):
         appimage_paths = appimage_paths or []
         file_count = len(deb_paths) + len(flatpakref_paths) + len(appimage_paths)
-        self.install_progress_window = TaskProgressDialog(
+        self.install_progress_dialog = TaskProgressDialog(
             self,
             "Installing apps",
         )
-        self.install_progress_window.present(self)
-        self.install_progress_window.set_status(
+        self.install_progress_dialog.present(self)
+        self.install_progress_dialog.set_status(
             f"Installing {file_count} package file(s)…"
         )
 
@@ -1345,12 +1348,12 @@ class MainWindow(Adw.ApplicationWindow):
         user_install,
         delete_source,
     ):
-        self.install_progress_window = TaskProgressDialog(
+        self.install_progress_dialog = TaskProgressDialog(
             self,
             "Reviewing Debian packages",
         )
-        self.install_progress_window.present(self)
-        self.install_progress_window.set_status(
+        self.install_progress_dialog.present(self)
+        self.install_progress_dialog.set_status(
             "Inspecting package metadata and simulating the APT transaction…"
         )
 
@@ -1396,10 +1399,9 @@ class MainWindow(Adw.ApplicationWindow):
         user_install,
         delete_source,
     ):
-        if self.install_progress_window:
-            self.install_progress_window.stop_pulse()
-            self.install_progress_window.close_window()
-            self.install_progress_window = None
+        if self.install_progress_dialog:
+            self.install_progress_dialog.close()
+            self.install_progress_dialog = None
 
         if review is None:
             self.show_message(
@@ -1443,9 +1445,9 @@ class MainWindow(Adw.ApplicationWindow):
         deb_review=None,
     ):
         def output_callback(line):
-            if self.install_progress_window:
+            if self.install_progress_dialog:
                 GLib.idle_add(
-                    self.install_progress_window.append_output,
+                    self.install_progress_dialog.append_output,
                     line,
                 )
 
@@ -1520,20 +1522,19 @@ class MainWindow(Adw.ApplicationWindow):
         )
 
     def on_install_files_batch_finished(self, success, message):
-        if self.install_progress_window:
-            self.install_progress_window.stop_pulse()
+        if self.install_progress_dialog:
             self.reload()
 
             if success:
-                self.install_progress_window.close_window()
-                self.install_progress_window = None
+                self.install_progress_dialog.close()
+                self.install_progress_dialog = None
                 self.show_message(
                     "Installation finished",
                     message,
                     Gtk.MessageType.INFO,
                 )
             else:
-                self.install_progress_window.finish_batch_results(message)
+                self.install_progress_dialog.finish_failure(message)
 
         return False
 
@@ -2177,11 +2178,11 @@ class MainWindow(Adw.ApplicationWindow):
         else:
             label = Path(value).name
 
-        self.install_progress_window = TaskProgressDialog(
+        self.install_progress_dialog = TaskProgressDialog(
             self, "Installing Flatpak"
         )
-        self.install_progress_window.present(self)
-        self.install_progress_window.set_status(f"Installing {label}…")
+        self.install_progress_dialog.present(self)
+        self.install_progress_dialog.set_status(f"Installing {label}…")
 
         run_async(
             lambda: self.flatpak_install_worker(
@@ -2195,9 +2196,9 @@ class MainWindow(Adw.ApplicationWindow):
 
     def flatpak_install_worker(self, source_type, value, user_install, delete_source):
         def output_callback(line):
-            if self.install_progress_window:
+            if self.install_progress_dialog:
                 GLib.idle_add(
-                    self.install_progress_window.append_output,
+                    self.install_progress_dialog.append_output,
                     line,
                 )
 
@@ -2216,12 +2217,11 @@ class MainWindow(Adw.ApplicationWindow):
         )
 
     def on_flatpak_install_finished(self, success, message):
-        if self.install_progress_window:
-            self.install_progress_window.stop_pulse()
+        if self.install_progress_dialog:
 
             if success:
-                self.install_progress_window.close_window()
-                self.install_progress_window = None
+                self.install_progress_dialog.close()
+                self.install_progress_dialog = None
 
                 self.reload()
 
@@ -2235,17 +2235,17 @@ class MainWindow(Adw.ApplicationWindow):
                     Gtk.MessageType.INFO,
                 )
             else:
-                self.install_progress_window.finish_failure(message)
+                self.install_progress_dialog.finish_failure(message)
 
         return False
 
     def start_flatpak_app_id_batch_install(self, app_ids, user_install):
-        self.install_progress_window = TaskProgressDialog(
+        self.install_progress_dialog = TaskProgressDialog(
             self,
             "Installing Flatpak apps",
         )
-        self.install_progress_window.present(self)
-        self.install_progress_window.set_status(
+        self.install_progress_dialog.present(self)
+        self.install_progress_dialog.set_status(
             f"Installing {len(app_ids)} Flatpak app(s)…"
         )
 
@@ -2261,9 +2261,9 @@ class MainWindow(Adw.ApplicationWindow):
 
     def flatpak_app_id_batch_install_worker(self, app_ids, user_install):
         def output_callback(line):
-            if self.install_progress_window:
+            if self.install_progress_dialog:
                 GLib.idle_add(
-                    self.install_progress_window.append_output,
+                    self.install_progress_dialog.append_output,
                     line,
                 )
 
@@ -2280,20 +2280,19 @@ class MainWindow(Adw.ApplicationWindow):
         )
 
     def on_flatpak_app_id_batch_install_finished(self, success, message, _success_count):
-        if self.install_progress_window:
-            self.install_progress_window.stop_pulse()
+        if self.install_progress_dialog:
             self.reload()
 
             if success:
-                self.install_progress_window.close_window()
-                self.install_progress_window = None
+                self.install_progress_dialog.close()
+                self.install_progress_dialog = None
                 self.show_message(
                     "Installation finished",
                     message,
                     Gtk.MessageType.INFO,
                 )
             else:
-                self.install_progress_window.finish_batch_results(message)
+                self.install_progress_dialog.finish_failure(message)
 
         return False
 
@@ -2871,12 +2870,12 @@ class MainWindow(Adw.ApplicationWindow):
     # ------------------------------------------------------------
 
     def on_leftover_cleanup_clicked(self, button=None):
-        self.progress_window = TaskProgressDialog(
+        self.progress_dialog = TaskProgressDialog(
             self,
             "Checking leftover APT configurations",
         )
-        self.progress_window.present(self)
-        self.progress_window.start_indeterminate(
+        self.progress_dialog.present(self)
+        self.progress_dialog.set_status(
             "Checking for removed packages with remaining configuration files…"
         )
         run_async(
@@ -2929,9 +2928,9 @@ class MainWindow(Adw.ApplicationWindow):
     def on_leftover_cleanup_preview_finished(
         self, success, leftovers, error, size_estimate="", conffile_details=None
     ):
-        if self.progress_window:
-            self.progress_window.close_window()
-            self.progress_window = None
+        if self.progress_dialog:
+            self.progress_dialog.close()
+            self.progress_dialog = None
 
         if not success:
             self.show_message(
@@ -3260,11 +3259,11 @@ class MainWindow(Adw.ApplicationWindow):
             return
 
         # Show progress while checking preview
-        self.progress_window = TaskProgressDialog(
+        self.progress_dialog = TaskProgressDialog(
             self, "Checking orphaned packages"
         )
-        self.progress_window.present(self)
-        self.progress_window.start_indeterminate("Checking for orphaned packages…")
+        self.progress_dialog.present(self)
+        self.progress_dialog.set_status("Checking for orphaned packages…")
 
         run_async(
             self.autoremove_preview_worker,
@@ -3287,9 +3286,9 @@ class MainWindow(Adw.ApplicationWindow):
         )
 
     def on_autoremove_preview_finished(self, success, packages, space_freed, raw_output, plan=None):
-        if self.progress_window:
-            self.progress_window.close_window()
-            self.progress_window = None
+        if self.progress_dialog:
+            self.progress_dialog.close()
+            self.progress_dialog = None
 
         if not success:
             self.show_message(
@@ -3328,11 +3327,11 @@ class MainWindow(Adw.ApplicationWindow):
         title = f"Remove {len(packages)} orphaned packages?"
 
         def do_autoremove():
-            self.install_progress_window = TaskProgressDialog(
+            self.install_progress_dialog = TaskProgressDialog(
                 self, "Removing orphaned packages"
             )
-            self.install_progress_window.present(self)
-            self.install_progress_window.set_status("Removing orphaned packages…")
+            self.install_progress_dialog.present(self)
+            self.install_progress_dialog.set_status("Removing orphaned packages…")
             run_async(
                 lambda: self.autoremove_worker(plan),
                 on_error=lambda error: self._worker_failed(
@@ -3346,9 +3345,9 @@ class MainWindow(Adw.ApplicationWindow):
 
     def autoremove_worker(self, plan=None):
         def output_callback(line):
-            if self.install_progress_window:
+            if self.install_progress_dialog:
                 GLib.idle_add(
-                    self.install_progress_window.append_output,
+                    self.install_progress_dialog.append_output,
                     line,
                 )
 
@@ -3364,12 +3363,11 @@ class MainWindow(Adw.ApplicationWindow):
         )
 
     def on_autoremove_finished(self, success, message):
-        if self.install_progress_window:
-            self.install_progress_window.stop_pulse()
+        if self.install_progress_dialog:
 
             if success:
-                self.install_progress_window.close_window()
-                self.install_progress_window = None
+                self.install_progress_dialog.close()
+                self.install_progress_dialog = None
                 self.reload()
                 self.show_message(
                     "Cleanup finished",
@@ -3377,7 +3375,7 @@ class MainWindow(Adw.ApplicationWindow):
                     Gtk.MessageType.INFO,
                 )
             else:
-                self.install_progress_window.finish_failure(message)
+                self.install_progress_dialog.finish_failure(message)
 
         return False
 
@@ -3395,11 +3393,11 @@ class MainWindow(Adw.ApplicationWindow):
             return
 
         # Show progress while checking
-        self.progress_window = TaskProgressDialog(
+        self.progress_dialog = TaskProgressDialog(
             self, "Checking Flatpak runtimes"
         )
-        self.progress_window.present(self)
-        self.progress_window.start_indeterminate(
+        self.progress_dialog.present(self)
+        self.progress_dialog.set_status(
             "Checking for unused Flatpak runtimes…"
         )
 
@@ -3422,9 +3420,9 @@ class MainWindow(Adw.ApplicationWindow):
         )
 
     def on_flatpak_cleanup_preview_finished(self, success, preview_text, raw_output):
-        if self.progress_window:
-            self.progress_window.close_window()
-            self.progress_window = None
+        if self.progress_dialog:
+            self.progress_dialog.close()
+            self.progress_dialog = None
 
         if not success:
             self.show_message(
@@ -3447,11 +3445,11 @@ class MainWindow(Adw.ApplicationWindow):
         title = "Remove unused Flatpak runtimes?"
 
         def do_cleanup():
-            self.install_progress_window = TaskProgressDialog(
+            self.install_progress_dialog = TaskProgressDialog(
                 self, "Cleaning Flatpak runtimes"
             )
-            self.install_progress_window.present(self)
-            self.install_progress_window.set_status(
+            self.install_progress_dialog.present(self)
+            self.install_progress_dialog.set_status(
                 "Removing unused Flatpak runtimes…"
             )
             run_async(
@@ -3467,9 +3465,9 @@ class MainWindow(Adw.ApplicationWindow):
 
     def flatpak_cleanup_worker(self):
         def output_callback(line):
-            if self.install_progress_window:
+            if self.install_progress_dialog:
                 GLib.idle_add(
-                    self.install_progress_window.append_output,
+                    self.install_progress_dialog.append_output,
                     line,
                 )
 
@@ -3484,12 +3482,11 @@ class MainWindow(Adw.ApplicationWindow):
         )
 
     def on_flatpak_cleanup_finished(self, success, message):
-        if self.install_progress_window:
-            self.install_progress_window.stop_pulse()
+        if self.install_progress_dialog:
 
             if success:
-                self.install_progress_window.close_window()
-                self.install_progress_window = None
+                self.install_progress_dialog.close()
+                self.install_progress_dialog = None
                 self.reload()
                 self.show_message(
                     "Cleanup finished",
@@ -3497,7 +3494,7 @@ class MainWindow(Adw.ApplicationWindow):
                     Gtk.MessageType.INFO,
                 )
             else:
-                self.install_progress_window.finish_failure(message)
+                self.install_progress_dialog.finish_failure(message)
 
         return False
 
@@ -5174,13 +5171,13 @@ class MainWindow(Adw.ApplicationWindow):
             if getattr(app, "package_id", "")
         ]
 
-        self.install_progress_window = TaskProgressDialog(
+        self.install_progress_dialog = TaskProgressDialog(
             self,
             "Purging leftovers",
         )
 
-        self.install_progress_window.present(self)
-        self.install_progress_window.set_status(
+        self.install_progress_dialog.present(self)
+        self.install_progress_dialog.set_status(
             "Purging leftover configuration packages…"
         )
 
@@ -5194,9 +5191,9 @@ class MainWindow(Adw.ApplicationWindow):
 
     def purge_leftover_worker(self, package_ids):
         def output_callback(line):
-            if self.install_progress_window:
+            if self.install_progress_dialog:
                 GLib.idle_add(
-                    self.install_progress_window.append_output,
+                    self.install_progress_dialog.append_output,
                     line,
                 )
 
@@ -5212,11 +5209,10 @@ class MainWindow(Adw.ApplicationWindow):
         )
 
     def on_purge_leftovers_finished(self, success, message):
-        if self.install_progress_window:
-            self.install_progress_window.stop_pulse()  # compat no-op
+        if self.install_progress_dialog:
 
             if success:
-                self.install_progress_window.finish_batch_results(message)
+                self.install_progress_dialog.finish_results(message)
 
                 for key in getattr(self, "_pending_leftover_keys", []):
                     self.marked_keys.discard(key)
@@ -5226,7 +5222,7 @@ class MainWindow(Adw.ApplicationWindow):
 
                 self.reload()
             else:
-                self.install_progress_window.finish_failure(message)
+                self.install_progress_dialog.finish_failure(message)
 
         return False
 
@@ -5244,9 +5240,9 @@ class MainWindow(Adw.ApplicationWindow):
         )
 
     def on_apt_batch_prepare_finished(self, removable, preview):
-        if self.progress_window:
-            self.progress_window.close_window()
-            self.progress_window = None
+        if self.progress_dialog:
+            self.progress_dialog.close()
+            self.progress_dialog = None
 
         if preview:
             blocked_keys = preview.get("blocked_keys", set())
@@ -5329,11 +5325,11 @@ class MainWindow(Adw.ApplicationWindow):
         )
 
         if has_apt:
-            self.progress_window = TaskProgressDialog(
+            self.progress_dialog = TaskProgressDialog(
                 self, "Preparing removal"
             )
-            self.progress_window.present(self)
-            self.progress_window.start_indeterminate(
+            self.progress_dialog.present(self)
+            self.progress_dialog.set_status(
                 "Checking APT dependencies…"
             )
 
@@ -5473,13 +5469,13 @@ class MainWindow(Adw.ApplicationWindow):
         self.remove_marked_button.set_sensitive(False)
 
         self._batch_cancel = CancelToken()
-        self.install_progress_window = TaskProgressDialog(
+        self.install_progress_dialog = TaskProgressDialog(
             self,
             "Removing apps",
             cancel_token=self._batch_cancel,
         )
-        self.install_progress_window.present(self)
-        self.install_progress_window.set_status("Preparing removal…")
+        self.install_progress_dialog.present(self)
+        self.install_progress_dialog.set_status("Preparing removal…")
 
         apt_plan = apt_preview.get("plan") if apt_preview else None
         run_async(
@@ -5505,14 +5501,14 @@ class MainWindow(Adw.ApplicationWindow):
 
     def batch_worker(self, apps, purge=False, apt_plan=None):
         def progress_callback(current, total, message):
-            if self.install_progress_window:
+            if self.install_progress_dialog:
                 line = f"[{current}/{total}] {message}"
                 GLib.idle_add(
-                    self.install_progress_window.append_output,
+                    self.install_progress_dialog.append_output,
                     line,
                 )
                 GLib.idle_add(
-                    self.install_progress_window.set_status,
+                    self.install_progress_dialog.set_status,
                     message,
                 )
 
@@ -5549,19 +5545,18 @@ class MainWindow(Adw.ApplicationWindow):
 
         detailed = "\n".join(lines)
 
-        if self.install_progress_window:
-            self.install_progress_window.stop_pulse()
+        if self.install_progress_dialog:
 
             if detailed:
-                self.install_progress_window.append_output("")
-                self.install_progress_window.append_output(detailed)
+                self.install_progress_dialog.append_output("")
+                self.install_progress_dialog.append_output(detailed)
 
         self.reload()
 
         if failed_count == 0:
-            if self.install_progress_window:
-                self.install_progress_window.close_window()
-                self.install_progress_window = None
+            if self.install_progress_dialog:
+                self.install_progress_dialog.close()
+                self.install_progress_dialog = None
 
             self.show_message(
                 "Removal finished",
@@ -5569,8 +5564,8 @@ class MainWindow(Adw.ApplicationWindow):
                 Gtk.MessageType.INFO,
             )
         else:
-            if self.install_progress_window:
-                self.install_progress_window.finish_failure(summary)
+            if self.install_progress_dialog:
+                self.install_progress_dialog.finish_failure(summary)
 
         return False
 

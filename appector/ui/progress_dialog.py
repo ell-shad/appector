@@ -103,7 +103,7 @@ class TaskProgressDialog(Adw.Dialog):
 
         self._pulse_source = GLib.timeout_add(120, self._on_pulse)
         self._flush_source = GLib.timeout_add(_FLUSH_INTERVAL_MS, self._on_flush)
-        # Whatever closes the dialog (Close button, ESC, close_window(),
+        # Whatever closes the dialog (Close button, ESC, close(),
         # the parent tearing down), the timer sources must stop with it —
         # otherwise they keep firing forever on a dead dialog.
         self.connect("closed", self._on_closed)
@@ -220,28 +220,3 @@ class TaskProgressDialog(Adw.Dialog):
         self.append_output(message)
         self.flush_output()
         return False
-
-    # -- compatibility shims for the replaced progress windows -------------
-
-    def start_indeterminate(self, message):
-        """Compat: the dialog always shows an indeterminate pulse."""
-        self.set_status(message)
-
-    def start_pulse(self):
-        """Compat: the dialog pulses itself until finished."""
-
-    def stop_pulse(self):
-        """Compat: `_finish_ui` already stops the pulse."""
-
-    def close_window(self):
-        """Compat: close after finishing the UI (stops both timers)."""
-        self.flush_output()
-        self._finish_ui()
-        self.close()
-
-    def finish_update_results(self, message, success):
-        """Compat for the old updates flow."""
-        if success:
-            self.finish_results(message)
-        else:
-            self.finish_failure(message)

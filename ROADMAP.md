@@ -260,9 +260,13 @@ Turn three reviews into one tracked backlog; no product code changes.
 - [x] **A-05** — atomic 0600 write for `ui.json` shared with `marked.json` writer, save
       opportunistically, surface write failures; fix stale tooltip path + interpolate
       `RESIDUAL_PURGE_BACKUP_KEEP`.
-- [ ] **A-08 / G-09** — consolidate on `TaskProgressDialog`; delete `progress.py`, fold
-      `details.py` shim, migrate shim callers to `finish_*`, unify on Adw.Dialog, context menu on
-      both views, destroy (not just close) legacy dialogs.
+- [x] **A-08** — consolidate on `TaskProgressDialog`: `progress.py` deleted, the `details.py`
+      shim folded into `appector/ui/details_window.py`, compat calls migrated to
+      `finish_results`/`finish_failure`/`set_status`/`close`, and `progress_window` /
+      `install_progress_window` renamed to `*_progress_dialog`. This also fixes the failed
+      install and purge paths calling a `finish_batch_results` method the dialog never had.
+- [ ] **G-09 remainder** — unify the remaining Gtk/Adw dialogs, context menu on both views,
+      destroy rather than close legacy dialogs (GUI-only; needs visual verification).
 - **Exit:** overlapping flows impossible; one progress dialog; no orphaned modals.
 
 ### Phase 5 — Structural decomposition *(L, sustained; start after Phases 1–2 land)*
