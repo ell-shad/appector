@@ -242,7 +242,7 @@ Turn three reviews into one tracked backlog; no product code changes.
   `filter.changed()`; `SorterChange.DIFFERENT` instead of the sorter-reset hack.
 - [ ] **G-08** — remove `set_focusable(False)` where keyboard access is needed, rename the
       check-glyph column header, accessible labels on view toggles.
-- [ ] **A-05** — atomic 0600 write for `ui.json` shared with `marked.json` writer, save
+- [x] **A-05** — atomic 0600 write for `ui.json` shared with `marked.json` writer, save
       opportunistically, surface write failures; fix stale tooltip path + interpolate
       `RESIDUAL_PURGE_BACKUP_KEEP`.
 - [ ] **A-08 / G-09** — consolidate on `TaskProgressDialog`; delete `progress.py`, fold

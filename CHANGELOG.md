@@ -71,6 +71,9 @@ therefore cannot see pre-releases.
   fails closed, while a package dpkg does not describe still falls back to
   the static policy lists. Upgrades are exempt from this gate, because
   upgrading core packages is routine security work.
+- The leftover-purge dialog no longer hardcodes "10" or the retired
+  `~/.local/state/app-manager` path: the summary, prune tooltip and prune
+  button all use `RESIDUAL_PURGE_BACKUP_KEEP` and the real backup directory.
 - `ui.json` is now written atomically with mode 0600 (temporary file
   beside the target, `os.replace`), so a crash cannot truncate the saved
   view state and a failed save is recorded in the activity log.
