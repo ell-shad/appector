@@ -60,6 +60,10 @@ DEB_PATH_RE = re.compile(r"^/[^\n]+\.[Dd][Ee][Bb]$")
 MAX_STRING_LENGTH = 4096
 MAX_OUTPUT_EVENTS = 100000
 
+# S-08: bound what root reads before parsing. Real requests are a few KB;
+# anything larger is a mistake or an attempt to exhaust the helper.
+MAX_REQUEST_BYTES = 1024 * 1024
+
 HELPER_STAGING_ROOT = Path("/var/lib/appector/staging")
 
 
@@ -798,7 +802,7 @@ HANDLERS = {
 # ---------------------------------------------------------------------------
 
 
-def process_request(request, stream=sys.stdout, authorized_action=None):
+def process_request(request, stream=None, authorized_action=None):
     """Validate and execute one request; returns the result event dict.
 
     ``authorized_action`` is the action pkexec authorized (argv[1] of the
@@ -806,6 +810,8 @@ def process_request(request, stream=sys.stdout, authorized_action=None):
     execute a different, more privileged operation than the one the user
     approved.
     """
+    if stream is None:
+        stream = sys.stdout
     try:
         if (
             authorized_action is not None
@@ -867,8 +873,24 @@ def main(argv=None):
         return 2
 
     try:
-        request = json.loads(sys.stdin.read())
-    except (json.JSONDecodeError, ValueError) as error:
+        raw = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
+    except (OSError, ValueError) as error:
+        _write_event(sys.stdout, {
+            "type": "result",
+            "ok": False,
+            "message": f"Rejected: could not read the request: {error}",
+        })
+        return 1
+    if len(raw) > MAX_REQUEST_BYTES:
+        _write_event(sys.stdout, {
+            "type": "result",
+            "ok": False,
+            "message": "Rejected: request exceeds the 1 MiB limit.",
+        })
+        return 1
+    try:
+        request = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
         _write_event(sys.stdout, {
             "type": "result",
             "ok": False,
