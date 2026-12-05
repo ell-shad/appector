@@ -193,11 +193,11 @@ Turn three reviews into one tracked backlog; no product code changes.
       keyed by `name:architecture`, not one process per package.
 - [x] Pass metadata into the GUI risk path (`window.py:5343` currently omits it; details view
       already expects it).
-- [ ] **Enforce in the privileged helper**: re-query and validate metadata immediately before
+- [x] **Enforce in the privileged helper**: re-query and validate metadata immediately before
       mutation; keep static name/prefix denylist as a complement, not a substitute.
-- [ ] Fail closed when a metadata query required for a safety decision cannot complete.
+- [x] Fail closed when a metadata query required for a safety decision cannot complete.
 - [ ] Surface *why* a package is normal/high-risk/blocked in preview + confirmation UI.
-- [ ] Helper tests: `Essential: yes` and `Priority: required/important` packages refused even
+- [x] Helper tests: `Essential: yes` and `Priority: required/important` packages refused even
       when deliberately absent from static lists.
 - **Exit:** root-side metadata gate blocks test packages; lookup failure never silently
   downgrades protection.

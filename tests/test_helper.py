@@ -514,6 +514,82 @@ class HelperDeadlineTests(unittest.TestCase):
         self.assertLess(elapsed, 10)
 
 
+class MetadataGateTests(unittest.TestCase):
+    """META-1: root re-queries dpkg metadata before changing packages."""
+
+    def test_essential_package_is_refused(self):
+        with patch(
+            "appector.apt_metadata.get_apt_metadata_map_strict",
+            return_value={
+                "demo-pkg": {
+                    "essential": "yes", "priority": "optional", "section": "admin"
+                }
+            },
+        ):
+            ok, message = helper._metadata_gate(["demo-pkg"])
+        self.assertFalse(ok)
+        self.assertIn("Essential", message)
+
+    def test_required_priority_is_refused(self):
+        with patch(
+            "appector.apt_metadata.get_apt_metadata_map_strict",
+            return_value={
+                "demo-pkg": {
+                    "essential": "no", "priority": "required", "section": "admin"
+                }
+            },
+        ):
+            ok, message = helper._metadata_gate(["demo-pkg"])
+        self.assertFalse(ok)
+        self.assertIn("required", message)
+
+    def test_unanswerable_query_fails_closed(self):
+        from appector.apt_metadata import MetadataUnavailable
+
+        with patch(
+            "appector.apt_metadata.get_apt_metadata_map_strict",
+            side_effect=MetadataUnavailable("dpkg-query is missing"),
+        ):
+            ok, message = helper._metadata_gate(["demo-pkg"])
+        self.assertFalse(ok)
+        self.assertIn("nothing was changed", message)
+
+    def test_package_dpkg_does_not_describe_falls_back_to_static_lists(self):
+        with patch(
+            "appector.apt_metadata.get_apt_metadata_map_strict", return_value={}
+        ):
+            ok, message = helper._metadata_gate(["demo-pkg"])
+        self.assertTrue(ok)
+        self.assertEqual(message, "")
+
+    def test_remove_apt_refuses_before_running_anything(self):
+        plan = _plan()
+        request = {
+            "packages": ["demo-pkg"],
+            "plan": plan,
+            "purge": False,
+        }
+        with (
+            patch("appector.helper.shutil.which", return_value="/usr/bin/apt-get"),
+            patch("appector.helper._simulate_apt",
+                  return_value=(0, "", ["demo-pkg"])),
+            patch(
+                "appector.apt_metadata.get_apt_metadata_map_strict",
+                return_value={
+                    "demo-pkg": {
+                        "essential": "yes", "priority": "optional",
+                        "section": "admin"
+                    }
+                },
+            ),
+            patch("appector.helper._run_streaming") as run,
+        ):
+            result = helper.handle_remove_apt(request, None)
+        self.assertFalse(result["ok"])
+        self.assertIn("Essential", result["message"])
+        run.assert_not_called()
+
+
 class InstallSourceRestrictionTests(unittest.TestCase):
     """S-09: install-deb only accepts the invoking user's own files."""
 
