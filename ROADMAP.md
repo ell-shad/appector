@@ -260,8 +260,11 @@ Turn three reviews into one tracked backlog; no product code changes.
       toggles; destructive actions enabled only while selection + preview + policy are current.
 - [ ] **G-06** — icon pixbuf cache; incremental mark updates via property changes +
   `filter.changed()`; `SorterChange.DIFFERENT` instead of the sorter-reset hack.
-- [ ] **G-08** — remove `set_focusable(False)` where keyboard access is needed, rename the
-      check-glyph column header, accessible labels on view toggles.
+- [x] **G-08** — remove `set_focusable(False)` where keyboard access is needed, rename the
+      check-glyph column header, accessible labels on view toggles. Scope buttons and manager
+      chips are tabbable again, the mark checkbox stays focusable and labelled, the column
+      header is "Marked", and both view toggles carry accessible labels. Not visually verified
+      here (no GTK in this environment); code compiles and lints only.
 - [x] **A-05** — atomic 0600 write for `ui.json` shared with `marked.json` writer, save
       opportunistically, surface write failures; fix stale tooltip path + interpolate
       `RESIDUAL_PURGE_BACKUP_KEEP`.

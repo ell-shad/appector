@@ -34,6 +34,11 @@ therefore cannot see pre-releases.
 
 ### Changed
 
+- Keyboard and screen-reader access: the scope buttons and package-source
+  filter chips can be reached with Tab again, the mark checkbox is keyboard
+  focusable and labelled "Mark for removal", the check column header reads
+  "Marked" instead of a bare ✓, and both view toggles have accessible
+  labels.
 - The Version column sorts with Debian version rules instead of plain text,
   so `1.10` follows `1.9` and epochs, revisions, and `~` pre-releases order
   correctly.
