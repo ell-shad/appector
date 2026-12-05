@@ -34,6 +34,11 @@ therefore cannot see pre-releases.
 
 ### Changed
 
+- Internal: the `.deb` review/install and AppImage install code moved out of
+  `actions.py` into `appector/managers/deb.py` and
+  `appector/managers/appimage.py`, with the shared install-source Trash helper
+  in `appector/managers/shared.py`; the window imports the manager modules
+  directly (ADR-0002).
 - Keyboard and screen-reader access: the scope buttons and package-source
   filter chips can be reached with Tab again, the mark checkbox is keyboard
   focusable and labelled "Mark for removal", the check column header reads

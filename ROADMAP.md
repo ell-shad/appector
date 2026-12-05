@@ -292,8 +292,11 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       `OpResult { status: ok|failed|cancelled|drift, message, details, exit_code }` +
       central apt exit-code/stderr → user-message mapping (dialogs never show raw stderr).
       **Do this while extracting controllers to avoid double rewrites** (R1 §4 note).
-- [ ] **A-03** — finish ADR-0002: callers import `appector.managers.flatpak` directly; move
+- [x] **A-03** — finish ADR-0002: callers import `appector.managers.flatpak` directly; move
       .deb review/install → `managers/deb.py`, AppImage → `managers/appimage.py`.
+      `actions.py` dropped from ~3260 to ~2290 lines; the shared Trash helper lives in
+      `managers/shared.py`, `window.py` imports the manager modules directly, and `actions`
+      keeps thin re-exports for existing callers and tests.
 - [ ] **A-04** — thin GObject `AppItem` wrapping `AppEntry`; diff-by-key store rebuild.
 - [x] **A-07** — amend ADR-0002 (window as composition root) **or** enforce with
       import-linter once extraction lands. Amended: MainWindow is the composition root and may
