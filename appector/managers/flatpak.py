@@ -45,7 +45,7 @@ def invalidate_flathub_remote_cache() -> None:
 
 def _maybe_delete_source_file(path, delete_source, message):
     """Lazy re-export to avoid a circular import with actions."""
-    from ..actions import _maybe_delete_source_file as _impl
+    from .shared import _maybe_delete_source_file as _impl
 
     return _impl(path, delete_source, message)
 

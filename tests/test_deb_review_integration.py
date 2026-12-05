@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 
 from appector import actions
+from appector.managers import deb as deb_module
 
 DPKG_DEB = shutil.which("dpkg-deb")
 
@@ -144,7 +145,7 @@ class StructuredReviewTests(unittest.TestCase):
         self.assertTrue(any("pkgb" in w and "setuid" in w for w in flattened))
 
     def test_security_findings_pure_function(self):
-        findings = actions._security_findings([
+        findings = deb_module._security_findings([
             ("-rwsr-xr-x", "usr/bin/su"),
             ("-rw-r--r--", "etc/apt/sources.list.d/evil.list"),
             ("-rw-r--r--", "usr/share/doc/x/copyright"),

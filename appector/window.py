@@ -27,24 +27,24 @@ from .actions import (
     app_key,
     execute_batch_removal,
     prepare_apt_batch_preview,
-    add_flathub_remote,
-    flathub_remote_exists,
-    install_flatpak_source,
-    install_deb_batch,
-    install_appimage_batch,
     install_flatpak_ref_batch,
-    install_flatpak_app_id_batch,
-    extract_flathub_app_id,
-    parse_flatpak_app_inputs,
-    review_deb_batch,
     get_apt_autoremove_preview,
     execute_apt_autoremove,
-    get_flatpak_unused_preview,
-    execute_flatpak_unused_cleanup,
     check_available_updates,
     execute_available_updates,
     get_removal_size_estimate,
-
+)
+from .managers.deb import install_deb_batch, review_deb_batch
+from .managers.appimage import install_appimage_batch
+from .managers.flatpak import (
+    add_flathub_remote,
+    execute_flatpak_unused_cleanup,
+    extract_flathub_app_id,
+    flathub_remote_exists,
+    get_flatpak_unused_preview,
+    install_flatpak_app_id_batch,
+    install_flatpak_source,
+    parse_flatpak_app_inputs,
 )
 from ._proc import _log_action, state_dir
 from .paths import write_private_json
@@ -1298,7 +1298,10 @@ class MainWindow(Adw.ApplicationWindow):
                 )
 
         if flatpakref_paths:
-            from .actions import flatpakref_review_text, parse_flatpakref_file
+            from .managers.flatpak import (
+                flatpakref_review_text,
+                parse_flatpakref_file,
+            )
 
             review_texts = []
             reviewed_fields = {}

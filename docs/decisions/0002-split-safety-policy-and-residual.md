@@ -39,10 +39,16 @@ Split by *concern*, not by size:
 | `appector/policy.py` | Pure decisions: blocked/critical package lists, name validation, `is_blocked`, `can_remove*`, `get_removal_risk`. No I/O. |
 | `appector/_proc.py` | Process and logging primitives: apt lock serialisation, ANSI stripping, `_run_command*`, `_log_action`. |
 | `appector/residual.py` | The residual purge subsystem end to end: previews, gates, backup, purge. |
-| `appector/actions.py` | Remaining package-manager operations (install, update, remove, Flatpak/AppImage handling). |
+| `appector/managers/flatpak.py` | Flatpak remotes, installs, `.flatpakref` review, unused-runtime cleanup. |
+| `appector/managers/deb.py` | `.deb` review (staging, hashes, control fields, simulation) and batch install. |
+| `appector/managers/appimage.py` | AppImage validation, install and batch install. |
+| `appector/managers/shared.py` | The small install-source Trash helper used by more than one manager. |
+| `appector/actions.py` | Facade composing the managers for the UI plus APT/Snap/removal flows. |
 
 Dependency direction is one-way and acyclic:
-`window` → `actions` → `residual` → `policy` / `_proc`.
+`window` → `actions` / `managers.*` → `residual` → `policy` / `_proc`,
+with `managers.*` → `shared` / `policy` / `_proc`. The manager modules
+never import `actions`, `window` or `ui`.
 
 The single exception is `CONFFILE_LINE_RE`, a dpkg output-format constant
 shared by the residual preview and the size estimator in `actions`. It lives

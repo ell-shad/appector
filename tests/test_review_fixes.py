@@ -287,7 +287,9 @@ class DebReviewScratchDirTests(unittest.TestCase):
                 os.environ,
                 {"HOME": str(home), "XDG_CACHE_HOME": str(xdg_cache)},
             ):
-                scratch = actions._deb_review_scratch_dir()
+                from appector.managers import deb as deb_module
+
+                scratch = deb_module._deb_review_scratch_dir()
             self.assertEqual(scratch, xdg_cache / "appector" / "deb-review")
             self.assertTrue(scratch.is_dir())
 
@@ -324,11 +326,11 @@ class AppImageCopyIntegrityTests(unittest.TestCase):
             with (
                 patch("pathlib.Path.home", return_value=home),
                 patch(
-                    "appector.actions.appimage_dir",
+                    "appector.managers.appimage.appimage_dir",
                     side_effect=appimage_dir_swapping_source,
                 ),
                 patch(
-                    "appector.actions.legacy_appimage_dir",
+                    "appector.managers.appimage.legacy_appimage_dir",
                     return_value=home / ".local/share/app-manager/appimages",
                 ),
             ):
