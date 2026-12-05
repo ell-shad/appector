@@ -62,6 +62,10 @@ therefore cannot see pre-releases.
 - The helper client now stops a helper that runs past `HELPER_TIMEOUT`
   (an hour) and says so, killing its process group so a stuck `apt`/`dpkg`
   goes with it, instead of waiting on it indefinitely.
+- Duplicate detection no longer pairs apps just because they share an
+  executable name: within one manager both the display name and the
+  executable must match, while across managers (e.g. APT vs Flatpak) the
+  display name remains the signal.
 - Flatpak removal size estimates use the app's recorded installation
   (`--installation=NAME`), so apps from a non-default installation are no
   longer measured with the wrong scope; the details-text guess remains only

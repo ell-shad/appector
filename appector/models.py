@@ -34,15 +34,24 @@ def _identity(value: str) -> str:
 
 
 def mark_duplicate_apps(apps):
-    """Mark GUI apps that share a normalized name or executable across installs.
+    """Mark GUI apps that are installed more than once (F2, F-06).
 
-    Flatpak and Snap apps have globally unique IDs, so their exec_name is not
-    an identity (F2: two unrelated Flatpaks both derived exec_name "client"
-    from their ID and were flagged as duplicates). They participate in
-    matching through their display name only.
+    Identity rules:
+
+    * Flatpak and Snap ids are globally unique, so the package id is the
+      strong identity there: the same id in two installations (user and
+      system) is a duplicate, while two different ids sharing the display
+      name "Client" are not (F2).
+    * Managers without unique ids (APT, AppImage, Manual) need *both* the
+      normalized display name and the executable to match within the same
+      manager; executable-only matching paired unrelated wrappers (F-06).
+    * Across managers only the normalized display name is available (a
+      Flatpak's exec name is not an identity), and only pairs from different
+      managers are flagged.
     """
-    groups = {}
-    weak_groups = {}
+    unique_id_groups = {}
+    same_manager_groups = {}
+    name_groups = {}
     ignored_identities = {
         "python",
         "python3",
@@ -62,51 +71,59 @@ def mark_duplicate_apps(apps):
         if not app.is_gui_app:
             continue
 
-        if str(app.manager) in {"Flatpak", "Snap"}:
-            # Unique-ID managers: the package ID is the only strong
-            # identity; display-name collisions between two Flatpaks are
-            # not duplicates (F2), though a name shared across *different*
-            # managers still is.
-            strong = [_identity(app.package_id)]
-            weak = _identity(app.name)
-        else:
-            strong = [_identity(app.exec_name)]
-            weak = _identity(app.name)
+        manager = str(app.manager)
+        name = _identity(app.name)
+        exec_name = _identity(app.exec_name)
+        package_id = _identity(app.package_id)
 
-        for identity in strong:
-            if identity and len(identity) >= 4 and identity not in ignored_identities:
-                groups.setdefault(identity, []).append(app)
-        if weak and len(weak) >= 4 and weak not in ignored_identities:
-            weak_groups.setdefault(weak, []).append(app)
+        if manager in {"Flatpak", "Snap"}:
+            if package_id:
+                unique_id_groups.setdefault(package_id, []).append(app)
+        elif (
+            name
+            and exec_name
+            and len(name) >= 4
+            and len(exec_name) >= 4
+            and name not in ignored_identities
+            and exec_name not in ignored_identities
+        ):
+            same_manager_groups.setdefault(
+                (manager, name, exec_name), []
+            ).append(app)
 
-    def _mark(group):
+        if name and len(name) >= 4 and name not in ignored_identities:
+            name_groups.setdefault(name, []).append(app)
+
+    def _flag(app, others):
+        app.is_duplicate = True
+        app.duplicate_with = sorted(
+            set(app.duplicate_with)
+            | {f"{other.manager}::{other.package_id}" for other in others}
+        )
+
+    def _mark_separate_installs(group):
         installations = {
             (app.manager, app.package_id, app.details)
             for app in group
         }
-        if len(installations) > 1:
-            for app in group:
-                app.is_duplicate = True
-                app.duplicate_with = sorted(
-                    {
-                        f"{other.manager}::{other.package_id}"
-                        for other in group
-                        if other is not app
-                    }
-                )
+        if len(installations) < 2:
+            return
+        for app in group:
+            others = [other for other in group if other is not app]
+            if others:
+                _flag(app, others)
 
-    for group in groups.values():
-        _mark(group)
+    for group in unique_id_groups.values():
+        _mark_separate_installs(group)
 
-    for group in weak_groups.values():
-        managers = {app.manager for app in group}
-        # Same-manager name collisions are only meaningful for managers
-        # without unique IDs; Flatpak-vs-Flatpak "Client" is a naming
-        # artifact, not a duplicate install.
-        if "Flatpak" in managers or "Snap" in managers:
-            if len(managers) < 2:
-                continue
-        _mark(group)
+    for group in same_manager_groups.values():
+        _mark_separate_installs(group)
+
+    for group in name_groups.values():
+        for app in group:
+            others = [other for other in group if other.manager != app.manager]
+            if others:
+                _flag(app, others)
 
 
 def _version_is_digit(character):
