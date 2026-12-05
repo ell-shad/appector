@@ -422,6 +422,40 @@ class AptUpdateHelperTests(unittest.TestCase):
         self.assertIn("apt-get", result["message"])
 
 
+class HelperStdinLimitTests(unittest.TestCase):
+    """S-08: the helper reads at most 1 MiB of request before parsing."""
+
+    def _run_main(self, payload):
+        stdin = SimpleNamespace(buffer=io.BytesIO(payload))
+        stdout = io.StringIO()
+        with (
+            patch("appector.helper.os.geteuid", return_value=0),
+            patch("appector.helper.sys.stdin", stdin),
+            patch("appector.helper.sys.stdout", stdout),
+        ):
+            returncode = helper.main(["apt-update"])
+        events = [json.loads(line) for line in stdout.getvalue().splitlines()]
+        return returncode, events
+
+    def test_oversized_request_is_rejected_before_parsing(self):
+        payload = b"{" + b" " * (helper.MAX_REQUEST_BYTES + 10)
+        returncode, events = self._run_main(payload)
+        self.assertEqual(returncode, 1)
+        self.assertFalse(events[-1]["ok"])
+        self.assertIn("1 MiB", events[-1]["message"])
+
+    def test_normal_request_is_still_accepted(self):
+        payload = json.dumps(
+            {"version": 1, "action": "apt-update", "nonce": _nonce()}
+        ).encode("utf-8")
+        with patch("appector.helper.shutil.which", return_value=None):
+            returncode, events = self._run_main(payload)
+        # No apt-get here, but the request was parsed, not rejected for size.
+        self.assertEqual(events[0]["type"], "start")
+        self.assertNotIn("1 MiB", events[-1]["message"])
+        self.assertEqual(returncode, 1)
+
+
 class HelperClientTests(unittest.TestCase):
     def test_helper_unavailable_raises_with_instructions(self):
         with patch.object(

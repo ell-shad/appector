@@ -217,7 +217,7 @@ Turn three reviews into one tracked backlog; no product code changes.
 - [ ] **S-03** — require equivalent consent proof for snap/flatpak actions **or** amend ADR-0003
       to state the polkit prompt is the boundary for those operations.
 - [ ] **S-06** — one journal line per executed handler (action, package list, invoking UID).
-- [ ] **S-08** — hard read cap (~1 MiB) on helper stdin before `json.loads`.
+- [x] **S-08** — hard read cap (~1 MiB) on helper stdin before `json.loads`.
 - [ ] **S-09** — restrict `install-deb` sources to invoking-user ownership/home/tmp roots; drop
       `allow_gui=true` from all eight polkit actions (console helper needs no DISPLAY).
 - [ ] **BACKUP-1 (if confirmed by Phase 0)** — reuse staging open helpers (`O_NOFOLLOW|O_EXCL`,

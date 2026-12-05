@@ -57,6 +57,8 @@ therefore cannot see pre-releases.
 - A refresh blocked by another package manager's lock is reported as such,
   naming the APT lists lock and asking to retry, rather than echoing raw
   `apt-get` output.
+- The helper now reads at most 1 MiB of request from stdin and rejects
+  anything larger before parsing, instead of reading it all into memory.
 - The install dialog no longer runs `flatpak remotes` on every keystroke: the
   Flathub check is cached per scope and warmed in the background, and the
   leftover-purge preview collects its size estimate and conffile counts in the
