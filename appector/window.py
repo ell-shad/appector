@@ -58,7 +58,7 @@ from .residual import (
     purge_leftover_configs,
     simulate_leftover_purge,
 )
-from .residual import RESIDUAL_PURGE_BACKUP_KEEP
+from .residual import RESIDUAL_PURGE_BACKUP_KEEP, backup_root_dir
 
 
 # Single source of truth for keyboard shortcuts. The accelerators registered
@@ -3106,7 +3106,8 @@ class MainWindow(Adw.ApplicationWindow):
             "files remain.",
             "Appector backs up dpkg-registered conffiles (as root) before "
             "purging, and aborts if any file cannot be backed up safely. "
-            "Only the newest 10 backups are kept. This is a recovery copy, "
+            f"Only the newest {RESIDUAL_PURGE_BACKUP_KEEP} backups are kept. "
+            "This is a recovery copy, "
             "not an automatic restore.",
             "Maintainer purge scripts may remove files beyond the conffiles "
             "listed; review the simulation output.",
@@ -3535,7 +3536,8 @@ class MainWindow(Adw.ApplicationWindow):
                 "runtimes, or configuration files. Apart from limited copies of "
                 "dpkg-registered APT conffiles, Appector does not yet provide a "
                 "complete backup or one-click restore system. Purge backups keep "
-                "only the newest 10 copies and cover conffiles only. Review every "
+                f"only the newest {RESIDUAL_PURGE_BACKUP_KEEP} copies and cover "
+                "conffiles only. Review every "
                 "preview carefully; proceed only if you understand the changes. "
                 "You are responsible for confirming each cleanup."
             )
@@ -3571,17 +3573,20 @@ class MainWindow(Adw.ApplicationWindow):
             return (
                 f"{count} {noun} kept "
                 f"({files} configuration file{'s' if files != 1 else ''} "
-                f"copied in total) — newest 10 retained."
+                f"copied in total) — newest "
+                f"{RESIDUAL_PURGE_BACKUP_KEEP} retained."
             )
 
         backup_label.set_label(backup_summary_text(backup_count, total_files))
         prune_button = Gtk.Button(label="Prune old backups")
         prune_button.set_tooltip_text(
-            "Keep only the newest 10 purge backups under "
-            "~/.local/state/app-manager/purge-backups. Only backups beyond "
-            "that limit are deleted."
+            f"Keep only the newest {RESIDUAL_PURGE_BACKUP_KEEP} purge backups "
+            f"under {backup_root_dir()}. Only backups beyond that limit are "
+            "deleted."
         )
-        prune_button.set_sensitive(backup_count > 10)
+        prune_button.set_sensitive(
+            backup_count > RESIDUAL_PURGE_BACKUP_KEEP
+        )
         browse_button = Gtk.Button(label="Browse…")
         browse_button.set_tooltip_text(
             "Inspect saved pre-purge backups: which packages each purge "
