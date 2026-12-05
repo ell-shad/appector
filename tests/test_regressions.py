@@ -192,6 +192,52 @@ class F6DuplicateKeyTests(unittest.TestCase):
         self.assertNotIn("APT::editor-a", apt_b.duplicate_with)
 
 
+class F9TryExecTests(unittest.TestCase):
+    """F-09: the dead TryExec arm is gone and the remaining rule is pinned."""
+
+    def _hidden(self, tmpdir, try_exec):
+        path = tmpdir / "demo.desktop"
+        body = "[Desktop Entry]\nType=Application\nName=Demo\nExec=demo\n"
+        if try_exec is not None:
+            body += f"TryExec={try_exec}\n"
+        path.write_text(body)
+        from appector.scanners import parse_desktop_file
+
+        return parse_desktop_file(str(path))[2]
+
+    def test_missing_bare_name_is_hidden(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertTrue(
+                self._hidden(Path(tmp), "appector-no-such-binary-xyz")
+            )
+
+    def test_missing_absolute_path_is_hidden(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertTrue(
+                self._hidden(Path(tmp), "/nonexistent/appector-xyz")
+            )
+
+    def test_existing_absolute_executable_stays_visible(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertFalse(self._hidden(Path(tmp), "/bin/sh"))
+
+    def test_no_try_exec_stays_visible(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertFalse(self._hidden(Path(tmp), None))
+
+
 class F3NormalizeExecTests(unittest.TestCase):
     """F3: normalize_exec broke on quoted paths and wrapped commands."""
 

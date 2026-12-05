@@ -62,6 +62,11 @@ therefore cannot see pre-releases.
 - The helper client now stops a helper that runs past `HELPER_TIMEOUT`
   (an hour) and says so, killing its process group so a stuck `apt`/`dpkg`
   goes with it, instead of waiting on it indefinitely.
+- Update checks: Flatpak `remote-ls` lines without all four columns (headers,
+  "No updates.") are no longer listed as updates, every needrestart hint is
+  shown instead of only the first, the stale-list note points at a helper
+  refresh rather than `sudo`, and a desktop entry's TryExec hides it only
+  when the executable really cannot be found.
 - Duplicate detection no longer pairs apps just because they share an
   executable name: within one manager both the display name and the
   executable must match, while across managers (e.g. APT vs Flatpak) the

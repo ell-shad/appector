@@ -334,8 +334,11 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       security-fix window, prerelease vs stable vs APT-repo distinction; keep remediation
       reports/changelog aligned (completed / deferred / active).
 - [ ] **A-08 remainder** — delete dead code rather than keeping it out of coverage.
-- [ ] **F-09 remainder** — structural parsing keyed on column counts; surface all needrestart
-      hints; delete dead TryExec condition.
+- [x] **F-09 remainder** — structural parsing keyed on column counts; surface all needrestart
+      hints; delete dead TryExec condition. Flatpak `remote-ls` lines must carry all four
+      tab-separated fields (so "No updates." is not an entry), every distinct needrestart
+      hint is listed, the stale-list note no longer says `sudo`, and TryExec hides a bare
+      unresolved name but keeps an executable path visible.
 - [x] **HYG-1** — gitignore patterns + fixtures so artifacts never land in the tree.
 
 ---

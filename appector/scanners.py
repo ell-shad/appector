@@ -131,10 +131,14 @@ def _desktop_visible(parser) -> bool:
 
     try_exec = str(entry.get("tryexec", "")).strip()
     if try_exec and not shutil.which(try_exec):
-        # A resolved path (with a slash) that is not executable also hides.
-        if "/" in try_exec or not shutil.which(try_exec):
-            if not (Path(try_exec).is_file() and os.access(try_exec, os.X_OK)):
-                return False
+        # Nothing resolved through PATH. A bare name stays hidden; an
+        # absolute/relative path may still be an executable file that PATH
+        # does not contain (F-09 removed the dead `or shutil.which(...)`
+        # arm, which was always true inside this branch).
+        if "/" not in try_exec:
+            return False
+        if not (Path(try_exec).is_file() and os.access(try_exec, os.X_OK)):
+            return False
 
     current_desktops = {
         value.strip().lower()
