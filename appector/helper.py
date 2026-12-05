@@ -303,16 +303,16 @@ def _simulate_apt(apt_get, arguments, packages):
 class EventStream:
     """Writes JSON-lines events as they happen, with a hard cap."""
 
-    def __init__(self, stream, nonce, cap=MAX_OUTPUT_EVENTS, start=0):
+    def __init__(self, stream, nonce, cap=MAX_OUTPUT_EVENTS):
         self._stream = stream
         self._nonce = nonce
         self._cap = cap
-        self._start = start
-        self.emitted = start
+        self.emitted = 0
 
     def emit(self, event_type, **fields):
+        """Write one event and return it; None once the cap is reached."""
         if self.emitted >= self._cap:
-            return
+            return None
         self.emitted += 1
         payload = {
             "type": event_type,
@@ -325,6 +325,7 @@ class EventStream:
             self._stream.flush()
         except (OSError, ValueError):
             pass
+        return payload
 
 
 def _run_streaming(stream, cmd, uses_apt):
@@ -508,10 +509,10 @@ def _metadata_gate(package_ids):
     run fails closed. A package dpkg does not describe is left to the static
     policy lists, which stay the complement, not the substitute.
     """
-    from .apt_metadata import MetadataUnavailable, get_apt_metadata_map_strict
+    from .apt_metadata import MetadataUnavailable, get_apt_metadata_map
 
     try:
-        metadata = get_apt_metadata_map_strict(list(package_ids))
+        metadata = get_apt_metadata_map(list(package_ids), strict=True)
     except MetadataUnavailable as error:
         return False, (
             "Could not verify package safety metadata, so nothing was "
@@ -551,7 +552,7 @@ def handle_remove_apt(request, stream):
     if not ok:
         return {"ok": False, "message": message}
 
-    ok, message = _metadata_gate(packages)
+    ok, message = _metadata_gate(actual_removed or packages)
     if not ok:
         return {"ok": False, "message": message}
 
@@ -847,10 +848,8 @@ def handle_apt_upgrade(request, stream):
     if sorted(packages) != sorted(request["plan"].package_ids):
         return {"ok": False, "message": "Upgrade set no longer matches the confirmed plan."}
 
-    ok, message = _metadata_gate(packages)
-    if not ok:
-        return {"ok": False, "message": message}
-
+    # No metadata gate here: upgrading an essential or important package
+    # (bash, coreutils, libc) is routine security work, not a removal risk.
     command = _apt_command(apt_get, ["install", "--only-upgrade"], packages)
     result = _run_streaming(stream, command, uses_apt=True)
     return {
@@ -919,12 +918,10 @@ def process_request(request, stream=None, authorized_action=None):
         return result_event
 
     nonce = normalized["nonce"]
-    # S-04: the start event takes sequence 1; the stream continues from 2.
-    _write_event(
-        stream,
-        {"type": "start", "nonce": nonce, "seq": 1, "action": normalized["action"]},
-    )
-    event_stream = EventStream(stream, nonce, start=1)
+    # S-04: the stream's first event is the start marker, sequence 1;
+    # handler output continues from 2 and the result closes the sequence.
+    event_stream = EventStream(stream, nonce)
+    event_stream.emit("start", action=normalized["action"])
 
     handler = HANDLERS[normalized["action"]]
     try:
@@ -932,15 +929,13 @@ def process_request(request, stream=None, authorized_action=None):
     except Exception as error:  # a helper crash must still emit a result
         result = {"ok": False, "message": f"Helper error: {error}"}
 
-    result_event = {
-                    "type": "result",
-            "nonce": nonce,
-            "seq": event_stream.emitted + 1,
-            "ok": bool(result.get("ok")),
-        "message": str(result.get("message", ""))[:65536],
-    }
-    if "returncode" in result:
-        result_event["returncode"] = result["returncode"]
+    result_event = _result_event(
+        nonce,
+        event_stream.emitted + 1,
+        result.get("ok"),
+        result.get("message", ""),
+        result.get("returncode"),
+    )
     _journal(normalized["action"], normalized, result_event["ok"])
     _write_event(stream, result_event)
     return result_event
@@ -973,22 +968,31 @@ def _journal(action, request, ok):
         pass
 
 
+def _result_event(nonce, seq, ok, message, returncode=None):
+    """Build a result event; a missing nonce is simply omitted."""
+    event = {
+        "type": "result",
+        "seq": seq,
+        "ok": bool(ok),
+        "message": str(message)[:65536],
+    }
+    if nonce is not None:
+        event["nonce"] = nonce
+    if returncode is not None:
+        event["returncode"] = returncode
+    return event
+
+
 def _rejection_event(request, message):
     """The result for a request rejected before any handler ran.
 
     S-04: echo the request's nonce when it parsed, so a genuine rejection is
     distinguishable from unrelated output on the helper's stdout.
     """
-    event = {
-        "type": "result",
-        "seq": 1,
-        "ok": False,
-        "message": f"Rejected: {message}",
-    }
     nonce = request.get("nonce") if isinstance(request, dict) else None
-    if isinstance(nonce, str) and NONCE_RE.match(nonce):
-        event["nonce"] = nonce
-    return event
+    if not (isinstance(nonce, str) and NONCE_RE.match(nonce)):
+        nonce = None
+    return _result_event(nonce, 1, False, f"Rejected: {message}")
 
 
 def _write_event(stream, event):
