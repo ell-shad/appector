@@ -62,6 +62,10 @@ therefore cannot see pre-releases.
 - The helper client now stops a helper that runs past `HELPER_TIMEOUT`
   (an hour) and says so, killing its process group so a stuck `apt`/`dpkg`
   goes with it, instead of waiting on it indefinitely.
+- Flatpak removal size estimates use the app's recorded installation
+  (`--installation=NAME`), so apps from a non-default installation are no
+  longer measured with the wrong scope; the details-text guess remains only
+  for entries the scanner left without one.
 - Conffile lines are parsed up to their trailing 32-hex digest, so
   configuration paths containing spaces are recognised in the leftover
   preview and the size estimate instead of being treated as unparsable.

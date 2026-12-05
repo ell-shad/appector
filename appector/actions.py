@@ -204,11 +204,20 @@ def get_removal_size_estimate(
             except (OSError, subprocess.TimeoutExpired):
                 pass
         elif manager == "Flatpak":
-            details = str(getattr(app, "details", "") or "").lower()
-            scope = "--user" if "user" in details else "--system"
+            installation = str(getattr(app, "installation", "") or "").strip()
+            if installation:
+                scope = [
+                    "--user" if installation.lower() == "user"
+                    else f"--installation={installation}"
+                ]
+            else:
+                # Only when the scanner recorded no installation: the old
+                # substring guess over the details text.
+                details = str(getattr(app, "details", "") or "").lower()
+                scope = ["--user"] if "user" in details else ["--system"]
             try:
                 result = subprocess.run(
-                    ["flatpak", "info", "--show-size", scope, package_id],
+                    ["flatpak", "info", "--show-size", *scope, package_id],
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,

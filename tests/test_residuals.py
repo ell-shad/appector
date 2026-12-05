@@ -291,6 +291,36 @@ class ResidualValidationTests(unittest.TestCase):
         first = run.call_args_list[0].args[0]
         self.assertEqual(first[-2:], ["--", "demo"])
 
+    def test_flatpak_size_estimate_uses_the_installation_field(self):
+        fake_app = type("A", (), {
+            "manager": "Flatpak",
+            "package_id": "org.gimp.GIMP",
+            "installation": "fedora",
+            "details": "Installation: user",
+        })()
+        with patch("appector.actions.subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess(
+                args=[], returncode=0, stdout="", stderr=""
+            )
+            actions.get_removal_size_estimate([fake_app])
+        cmd = run.call_args_list[0].args[0]
+        self.assertIn("--installation=fedora", cmd)
+        self.assertNotIn("--user", cmd)
+
+    def test_flatpak_size_estimate_falls_back_to_details(self):
+        fake_app = type("A", (), {
+            "manager": "Flatpak",
+            "package_id": "org.gimp.GIMP",
+            "details": "Installation: user",
+        })()
+        with patch("appector.actions.subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess(
+                args=[], returncode=0, stdout="", stderr=""
+            )
+            actions.get_removal_size_estimate([fake_app])
+        cmd = run.call_args_list[0].args[0]
+        self.assertIn("--user", cmd)
+
     def test_apt_size_query_passes_ids_after_terminator(self):
         with patch("appector.actions.subprocess.run") as run:
             run.return_value = subprocess.CompletedProcess(
