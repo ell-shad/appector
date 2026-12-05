@@ -3,8 +3,8 @@
 **Purpose:** Merge three independent reviews into one prioritized roadmap for further progression.
 **Repository state:** planning baseline `main` @ `6a949c3` (2026-12-04); the ticked
 items below are implemented on this branch.
-**Status:** Phase 1 is complete, the GUI half of META-1 is wired, and DOC-1 is
-closed. Every unticked box remains open.
+**Status:** Phase 0 and Phase 1 are complete, META-1 is wired on both sides, and
+DOC-1 is closed. Every unticked box remains open.
 
 ## Source documents
 
@@ -133,11 +133,19 @@ Turn three reviews into one tracked backlog; no product code changes.
       **Verdict (2026-12-05):** present — sources and destinations are opened with
       `O_NOFOLLOW` (destination also `O_EXCL`) and inode/device are re-checked around the copy;
       no writer change needed.
-- [ ] Re-verify each High finding at `6a949c3` (R3 was reviewed on a 3 Dec working tree; R1 on
+- [x] Re-verify each High finding at `6a949c3` (R3 was reviewed on a 3 Dec working tree; R1 on
       the same commit) and note any drift; strike R1 §3.7 per D1.
-- [ ] Adopt this register as the single tracking list; assign each item an issue/milestone.
-- [ ] Decide test runner direction: stay on `unittest discover` (status quo, already in CI) vs
+      **Re-verified on this branch (2026-12-05):** S-01, META-1, F-01/F-02/F-03 and G-01/G-02/G-03
+      are fixed. CANCEL-1 drifted but is open — `_proc.run(cancel=…)` and the helper-client
+      deadline now exist, while the UI token and the helper `cancel` message do not. A-01
+      (`window.py` is 5,632 lines), A-02 (six GUI modules still in `coverage.omit`) and CONCUR-1
+      (shared `progress_window` / `install_progress_window` slots) are unchanged. R1 §3.7 struck
+      per D1.
+- [x] Adopt this register as the single tracking list; assign each item an issue/milestone.
+      **Decision (2026-12-05):** `ROADMAP.md` stays the single tracker; no GitHub issue mirror.
+- [x] Decide test runner direction: stay on `unittest discover` (status quo, already in CI) vs
       migrate to pytest — **do not add a redundant pytest job** (D1).
+      **Decision (2026-12-05):** stay on `unittest discover`; no pytest dependency or job.
 - **Exit:** one register, no unresolved contradictions, decisions recorded.
 
 ### Phase 1 — Truth-telling & safety defects *(S–M effort, surgical, test-backed)*
@@ -302,7 +310,7 @@ follows them. Pair every extraction with tests first — one seam per change, AD
 ### Phase 7 — Functionality correctness backlog *(S, mostly independent)*
 *From R3; safe to parallelize as separate small PRs.*
 
-- [ ] **F-04** — use `app.installation` / `--installation=NAME` for size estimates.
+- [x] **F-04** — use `app.installation` / `--installation=NAME` for size estimates.
 - [ ] **F-05** — metadata-driven snap classification (snap.yaml `apps`) replacing name heuristics.
 - [ ] **F-06** — tighten duplicate strong key (name + exec); scope weak-name fallback.
 - [x] **F-07** — parse conffile lines on the trailing 32-hex digest token; tolerate spaces in paths.
