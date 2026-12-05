@@ -130,6 +130,68 @@ class F2DuplicateDetectionTests(unittest.TestCase):
         self.assertTrue(b.is_duplicate)
 
 
+class F6DuplicateKeyTests(unittest.TestCase):
+    """F-06: name + exec within a manager, name-only across managers."""
+
+    def _app(self, name, manager, package_id, exec_name, source="repo"):
+        from appector.models import AppEntry
+
+        return AppEntry(name, manager, source, package_id, exec_name=exec_name)
+
+    def test_shared_exec_across_different_names_is_not_a_duplicate(self):
+        a = self._app("Foo Tool", "APT", "foo-tool", "client")
+        b = self._app("Bar Tool", "APT", "bar-tool", "client")
+        from appector.models import mark_duplicate_apps
+
+        mark_duplicate_apps([a, b])
+        self.assertFalse(a.is_duplicate)
+        self.assertFalse(b.is_duplicate)
+
+    def test_same_name_and_exec_in_one_manager_is_a_duplicate(self):
+        a = self._app("Foo Tool", "APT", "foo-tool", "footool")
+        b = self._app("Foo Tool", "APT", "foo-tool-classic", "footool")
+        from appector.models import mark_duplicate_apps
+
+        mark_duplicate_apps([a, b])
+        self.assertTrue(a.is_duplicate)
+        self.assertTrue(b.is_duplicate)
+
+    def test_same_name_different_exec_in_one_manager_is_not_a_duplicate(self):
+        a = self._app("Editor", "APT", "editor-a", "editor-a")
+        b = self._app("Editor", "APT", "editor-b", "editor-b")
+        from appector.models import mark_duplicate_apps
+
+        mark_duplicate_apps([a, b])
+        self.assertFalse(a.is_duplicate)
+        self.assertFalse(b.is_duplicate)
+
+    def test_cross_manager_name_match_is_a_duplicate(self):
+        a = self._app("Firefox", "APT", "firefox", "firefox")
+        b = self._app("Firefox", "Flatpak", "org.mozilla.firefox", "firefox")
+        from appector.models import mark_duplicate_apps
+
+        mark_duplicate_apps([a, b])
+        self.assertTrue(a.is_duplicate)
+        self.assertTrue(b.is_duplicate)
+        self.assertIn("Flatpak::org.mozilla.firefox", a.duplicate_with)
+
+    def test_cross_manager_pairs_ignore_same_manager_neighbours(self):
+        apt_a = self._app("Editor", "APT", "editor-a", "editor-a")
+        apt_b = self._app("Editor", "APT", "editor-b", "editor-b")
+        flatpak = self._app(
+            "Editor", "Flatpak", "org.example.Editor", "editor"
+        )
+        from appector.models import mark_duplicate_apps
+
+        mark_duplicate_apps([apt_a, apt_b, flatpak])
+        self.assertTrue(flatpak.is_duplicate)
+        self.assertIn("APT::editor-a", flatpak.duplicate_with)
+        self.assertIn("APT::editor-b", flatpak.duplicate_with)
+        # The two APT entries differ in executable, so they stay unpaired.
+        self.assertNotIn("APT::editor-b", apt_a.duplicate_with)
+        self.assertNotIn("APT::editor-a", apt_b.duplicate_with)
+
+
 class F3NormalizeExecTests(unittest.TestCase):
     """F3: normalize_exec broke on quoted paths and wrapped commands."""
 
