@@ -643,7 +643,6 @@ APT_LOCK_PROCESS_NAMES = {
     "apt-get": "APT",
     "aptitude": "APT",
     "dpkg": "dpkg",
-    "packagekitd": "PackageKit",
     "unattended-upgr": "unattended-upgrades",
 }
 
