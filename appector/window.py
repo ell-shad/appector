@@ -1298,19 +1298,22 @@ class MainWindow(Adw.ApplicationWindow):
                 )
 
         if flatpakref_paths:
-            from .managers.flatpak import (
-                flatpakref_review_text,
-                parse_flatpakref_file,
-            )
+            from .managers.flatpak import FlatpakRefReview
 
-            review_texts = []
-            reviewed_fields = {}
-            for ref_path in flatpakref_paths:
-                review_texts.append(flatpakref_review_text(ref_path))
-                reviewed_fields[
-                    str(Path(ref_path).expanduser().absolute())
-                ] = parse_flatpakref_file(ref_path)
+            try:
+                review = FlatpakRefReview(flatpakref_paths)
+            except ValueError as error:
+                self.show_message(
+                    "Flatpak references cannot be installed",
+                    str(error),
+                    Gtk.MessageType.ERROR,
+                )
+                return
 
+            review_texts = review.texts
+            reviewed_fields = review.fields_by_path
+            self._flatpakref_review = review
+            self._flatpakref_staged = review.entries
             self._flatpakref_reviewed_fields = reviewed_fields
             dialog = FlatpakRefReviewDialog(
                 self,
@@ -1504,7 +1507,13 @@ class MainWindow(Adw.ApplicationWindow):
                     reviewed_fields_by_path=getattr(
                         self, "_flatpakref_reviewed_fields", None
                     ),
+                    staged_by_path=getattr(self, "_flatpakref_staged", None),
                 )
+                flatpak_review = getattr(self, "_flatpakref_review", None)
+                if flatpak_review is not None:
+                    flatpak_review.close()
+                    self._flatpakref_review = None
+                    self._flatpakref_staged = None
                 results.append(f"Flatpak references:\n{message}")
                 success_count += resolved_count
 
