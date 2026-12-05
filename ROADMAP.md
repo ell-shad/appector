@@ -363,9 +363,10 @@ Release gate Phase 8 DOC-1 + acceptance checklist (below)
 **APT metadata safety**
 - [x] Batched metadata query keyed by `name:architecture`.
 - [ ] Preview/details explain metadata-derived risk.
-- [ ] Privileged helper independently validates current metadata immediately before execution.
-- [ ] Metadata lookup failure blocks the dependent decision (fail closed).
-- [ ] Tests cover Essential/required/important where names aren't in static denylists.
+- [x] Privileged helper independently validates current metadata immediately before a removal or
+      autoremove (upgrades are deliberately exempt: updating core packages is routine).
+- [x] Metadata lookup failure blocks the dependent decision (fail closed).
+- [x] Tests cover Essential/required/important where names aren't in static denylists.
 
 **Flatpak reference integrity**
 - [ ] Reviewed file copied to private staging; digest verified; Flatpak installs the staged bytes.
@@ -382,7 +383,7 @@ Release gate Phase 8 DOC-1 + acceptance checklist (below)
 - [ ] Coverage: extracted modules leave the `omit` list; floor ratchets up from 42.
 - [ ] Xvfb lifecycle + workflow tests green; disposable VM job validates real helper/polkit/
       package-manager interaction.
-- [ ] Helper binary verified at startup; nonce mandatory on every protocol event.
+- [x] Helper binary verified at startup; nonce mandatory on every protocol event.
 
 **Documentation & release**
 - [x] `SECURITY.md` reflects the published releases + supported-version policy.
