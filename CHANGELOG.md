@@ -62,6 +62,9 @@ therefore cannot see pre-releases.
 - The helper client now stops a helper that runs past `HELPER_TIMEOUT`
   (an hour) and says so, killing its process group so a stuck `apt`/`dpkg`
   goes with it, instead of waiting on it indefinitely.
+- Conffile lines are parsed up to their trailing 32-hex digest, so
+  configuration paths containing spaces are recognised in the leftover
+  preview and the size estimate instead of being treated as unparsable.
 - The helper re-queries dpkg metadata immediately before removing, purging,
   autoremoving or upgrading packages and refuses `Essential: yes` or
   `Priority: required/important` packages; a query that cannot be run at all
