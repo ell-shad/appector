@@ -62,6 +62,15 @@ therefore cannot see pre-releases.
 - The helper client now stops a helper that runs past `HELPER_TIMEOUT`
   (an hour) and says so, killing its process group so a stuck `apt`/`dpkg`
   goes with it, instead of waiting on it indefinitely.
+- The helper writes one syslog line per executed handler
+  (`action=… ok=… uid=… packages=…`), so privileged actions are
+  auditable with `journalctl`; a rejected request writes none.
+- The client refuses to run a packaged helper that is not a root-owned
+  regular file with mode ≤ 0755, explaining how to reinstall; the
+  `APECTOR_HELPER` development override is exempt.
+- A refresh that partially succeeded no longer claims the lists are stale:
+  the age is measured again after every attempt, and the failing line is
+  still reported.
 - The update check only asks for root when the user started it:
   `check_available_updates(interactive=False)` skips the refresh for future
   background checks and keeps the stale-lists warning.
