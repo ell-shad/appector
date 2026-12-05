@@ -14,22 +14,21 @@ from .policy import _is_safe_package_id
 _METADATA_TIMEOUT = 30
 
 
-def get_apt_metadata_map(package_ids: list[str]) -> dict[str, dict]:
-    """Return ``{name:arch: {"essential": ..., "priority": ..., "section": ...}}``.
+class MetadataUnavailable(RuntimeError):
+    """dpkg-query could not be run, so no safety decision can rest on it."""
 
-    Packages that cannot be queried are simply absent; callers treat a
-    missing entry as "no metadata" and fall back to the policy lists.
+
+def _query(valid_ids):
+    """Run one batched dpkg-query; returns (metadata, error).
+
+    ``metadata`` is None only when the command could not be run at all.
     """
-    valid = [pid for pid in (package_ids or []) if _is_safe_package_id(pid)]
-    if not valid:
-        return {}
-
     command = [
         "dpkg-query",
         "-W",
         "-f=${binary:Package}\t${Essential}\t${Priority}\t${Section}\n",
         "--",
-        *valid,
+        *valid_ids,
     ]
     try:
         result = subprocess.run(
@@ -41,8 +40,8 @@ def get_apt_metadata_map(package_ids: list[str]) -> dict[str, dict]:
             timeout=_METADATA_TIMEOUT,
             env={**os.environ, "LC_ALL": "C"},
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return {}
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return None, str(error)
 
     metadata = {}
     for line in result.stdout.splitlines():
@@ -55,6 +54,35 @@ def get_apt_metadata_map(package_ids: list[str]) -> dict[str, dict]:
             "priority": priority,
             "section": section,
         }
+    return metadata, None
+
+
+def get_apt_metadata_map(package_ids: list[str]) -> dict[str, dict]:
+    """Return ``{name:arch: {"essential": ..., "priority": ..., "section": ...}}``.
+
+    Packages that cannot be queried are simply absent; callers treat a
+    missing entry as "no metadata" and fall back to the policy lists.
+    """
+    valid = [pid for pid in (package_ids or []) if _is_safe_package_id(pid)]
+    if not valid:
+        return {}
+    metadata, _error = _query(valid)
+    return metadata or {}
+
+
+def get_apt_metadata_map_strict(package_ids: list[str]) -> dict[str, dict]:
+    """Like :func:`get_apt_metadata_map`, but raise when dpkg cannot be run.
+
+    META-1 uses this root-side, where an unanswerable query must not silently
+    downgrade a safety decision. A query that ran and reported no packages
+    still returns ``{}``: callers fall back to the static policy lists.
+    """
+    valid = [pid for pid in (package_ids or []) if _is_safe_package_id(pid)]
+    if not valid:
+        return {}
+    metadata, error = _query(valid)
+    if metadata is None:
+        raise MetadataUnavailable(error or "dpkg-query could not be run")
     return metadata
 
 

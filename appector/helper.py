@@ -500,6 +500,40 @@ def handle_install_deb(request, stream):
         return {"ok": True, "message": "Installed reviewed packages.", "staged": len(staged)}
 
 
+def _metadata_gate(package_ids):
+    """META-1: re-check dpkg metadata as root before changing packages.
+
+    The user-side risk decision can be stale or skipped; root re-queries the
+    only authority (dpkg) immediately before acting. A query that cannot be
+    run fails closed. A package dpkg does not describe is left to the static
+    policy lists, which stay the complement, not the substitute.
+    """
+    from .apt_metadata import MetadataUnavailable, get_apt_metadata_map_strict
+
+    try:
+        metadata = get_apt_metadata_map_strict(list(package_ids))
+    except MetadataUnavailable as error:
+        return False, (
+            "Could not verify package safety metadata, so nothing was "
+            f"changed:\n{error}"
+        )
+    for package_id in package_ids:
+        entry = metadata.get(package_id)
+        if not entry:
+            continue
+        if (entry.get("essential") or "").lower() == "yes":
+            return False, (
+                f"Refusing to change {package_id}: dpkg marks it Essential."
+            )
+        priority = (entry.get("priority") or "").lower()
+        if priority in {"required", "important"}:
+            return False, (
+                f"Refusing to change {package_id}: its dpkg priority is "
+                f"{entry.get('priority')}."
+            )
+    return True, ""
+
+
 def handle_remove_apt(request, stream):
     apt_get = shutil.which("apt-get")
     if not apt_get:
@@ -514,6 +548,10 @@ def handle_remove_apt(request, stream):
         return {"ok": False, "message": f"APT simulation failed:\n{output}"}
 
     ok, message = _critical_apt_gate(packages, plan, actual_removed)
+    if not ok:
+        return {"ok": False, "message": message}
+
+    ok, message = _metadata_gate(packages)
     if not ok:
         return {"ok": False, "message": message}
 
@@ -756,6 +794,10 @@ def handle_apt_autoremove(request, stream):
     if not ok:
         return {"ok": False, "message": message}
 
+    ok, message = _metadata_gate(actual_removed)
+    if not ok:
+        return {"ok": False, "message": message}
+
     # S-05: route autoremove through the same helper as every other APT
     # transaction, so it inherits the non-interactive dpkg conffile options
     # instead of prompting (or failing) with stdin closed.
@@ -804,6 +846,10 @@ def handle_apt_upgrade(request, stream):
         return {"ok": False, "message": upgrade_message}
     if sorted(packages) != sorted(request["plan"].package_ids):
         return {"ok": False, "message": "Upgrade set no longer matches the confirmed plan."}
+
+    ok, message = _metadata_gate(packages)
+    if not ok:
+        return {"ok": False, "message": message}
 
     command = _apt_command(apt_get, ["install", "--only-upgrade"], packages)
     result = _run_streaming(stream, command, uses_apt=True)
