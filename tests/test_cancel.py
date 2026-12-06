@@ -270,9 +270,14 @@ class OperationCancelTests(unittest.TestCase):
         self.assertEqual(len(results), 2)
         self.assertTrue(all(not success for _, success, _ in results))
         self.assertTrue(
-            all(message.startswith(actions.CANCELLED_MESSAGE) for _, _, message in results)
+            all(
+                message.startswith(actions.NOT_STARTED_MESSAGE)
+                for _, _, message in results
+            )
         )
-        self.assertEqual(summary, "0 removed, 0 failed, 2 cancelled.")
+        self.assertEqual(
+            summary, "0 removed, 0 failed, 0 cancelled, 2 not started."
+        )
 
     def test_cancelled_privileged_update_is_reported_and_stops_later_groups(self):
         from appector import actions

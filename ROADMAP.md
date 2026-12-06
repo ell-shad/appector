@@ -194,7 +194,7 @@ Turn three reviews into one tracked backlog; no product code changes.
 - [x] State machine per R2 §5: `preparing → awaiting-confirmation → running → cancelling →
       partially-completed / succeeded / failed`. Dialog shows "Cancelling…" until the worker
       reports a terminal outcome; never claim "Cancelled" early.
-- [ ] Batch summaries list completed / failed / not-started separately (partial ≠ cancelled).
+- [x] Batch summaries list completed / failed / not-started separately (partial ≠ cancelled).
 - [x] Close vs Cancel semantics distinct: the progress dialog cannot be closed while the task
       runs (ESC/header close disabled), and a forced close cancels the token instead of orphaning
       the task.
@@ -461,7 +461,7 @@ Release gate Phase 8 DOC-1 + acceptance checklist (below)
 - [x] Token reaches worker + process execution layer; helper enforces a deadline.
 - [x] No "Cancelled" shown until the worker reports a terminal state ("Cancelling…" in between).
 - [x] Cancellation disabled/deferred during unsafe dpkg critical sections.
-- [ ] Batch summary lists completed / failed / not-started accurately.
+- [x] Batch summary lists completed / failed / not-started accurately.
 - [x] Closing a dialog never silently leaves a destructive task running.
 
 **APT metadata safety**
