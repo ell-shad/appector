@@ -441,6 +441,96 @@ class CancellationReviewTests(unittest.TestCase):
         self.assertEqual(message, "Command was cancelled.")
         self.assertIs(run.call_args.kwargs["cancel"], cancel)
 
+    def test_user_flatpak_removal_is_cancellable(self):
+        from appector import actions
+
+        app = types.SimpleNamespace(
+            name="Example",
+            manager="Flatpak",
+            package_id="org.example.App",
+            installation="user",
+            details="",
+        )
+        cancel = threading.Event()
+        with (
+            patch.object(actions, "is_blocked", return_value=False),
+            patch.object(actions, "can_remove", return_value=True),
+            patch.object(actions.shutil, "which", return_value="/usr/bin/flatpak"),
+            patch.object(
+                actions,
+                "_run_command_raw",
+                return_value=(130, "Command was cancelled."),
+            ) as run,
+        ):
+            success, message = actions.execute_removal(app, cancel=cancel)
+
+        self.assertFalse(success)
+        self.assertEqual(message, "Cancelled.")
+        self.assertIs(run.call_args.kwargs["cancel"], cancel)
+
+    def test_system_flatpak_removal_forwards_cancel_to_the_helper(self):
+        from appector import actions
+
+        app = types.SimpleNamespace(
+            name="Example",
+            manager="Flatpak",
+            package_id="org.example.App",
+            installation="system",
+            details="",
+        )
+        cancel = threading.Event()
+        result = helper_client.HelperResult(
+            ok=False, message="Command was cancelled.", cancelled=True
+        )
+        with (
+            patch.object(actions, "is_blocked", return_value=False),
+            patch.object(actions, "can_remove", return_value=True),
+            patch.object(
+                actions.helper_client, "remove_flatpak_system", return_value=result
+            ) as remove,
+        ):
+            success, message = actions.execute_removal(app, cancel=cancel)
+
+        self.assertFalse(success)
+        self.assertEqual(message, "Command was cancelled.")
+        self.assertIs(remove.call_args.kwargs["cancel"], cancel)
+
+    def test_cancelled_manual_removal_deletes_nothing(self):
+        from appector import actions
+
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "tool"
+            target.write_text("binary", encoding="utf-8")
+            app = types.SimpleNamespace(
+                name="Tool",
+                manager="Manual",
+                package_id=str(target),
+                installation="",
+                details="",
+                removal_paths=[str(target)],
+            )
+            cancel = threading.Event()
+            cancel.set()
+            with (
+                patch.object(actions, "is_blocked", return_value=False),
+                patch.object(actions, "can_remove", return_value=True),
+                patch.object(
+                    actions,
+                    "_manual_removal_paths",
+                    return_value=[str(target)],
+                ),
+                patch.object(
+                    actions,
+                    "_validate_removal_file",
+                    return_value=str(target),
+                ),
+            ):
+                success, message = actions.execute_removal(app, cancel=cancel)
+
+            self.assertFalse(success)
+            self.assertEqual(message, "Cancelled.")
+            self.assertTrue(target.exists(), "a cancelled removal deleted a file")
+
     def test_single_item_apt_removal_forwards_cancel(self):
         from appector import actions
 

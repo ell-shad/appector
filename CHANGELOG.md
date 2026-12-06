@@ -17,9 +17,12 @@ therefore cannot see pre-releases.
 - Cancelling a running operation: the progress dialog stays on
   "Cancelling…" until the worker reports a terminal state, cannot be closed
   while work runs, and batch removal, available updates, orphaned-package
-  cleanup and single-item APT removal pass a cancel token down to the
-  privileged helper. The details card cannot be dismissed while an APT
-  removal from it runs. A helper cancel
+  cleanup and single-item APT, Flatpak and AppImage removals pass a cancel
+  token down to the helper or command runner. Single-item Flatpak removal
+  from the details card now actually runs (user installs directly, system
+  installs through the helper) instead of telling the user to use batch
+  removal, and every details-card removal opens a cancellable progress
+  dialog before its card can become non-closable. A helper cancel
   message stops apt between package operations (SIGTERM to apt only, so dpkg
   finishes its current package; a running dpkg extends the wait, up to a
   hard cap) and reports a terminal `cancelled`; the client stops the helper
