@@ -11,6 +11,7 @@ F7), and APT identities are `name:arch` everywhere (F4, S2).
 
 import configparser
 import gzip
+import logging
 import os
 import re
 import shlex
@@ -26,6 +27,8 @@ from urllib.parse import unquote, urlsplit
 from .models import AppEntry
 from .paths import appimage_dir, legacy_appimage_dir
 from .policy import SNAP_SKIP_NAMES, _base_package_name
+
+logger = logging.getLogger(__name__)
 
 # Per-call timeouts: a hung snapd or flatpak must never freeze the scan.
 SCAN_TIMEOUT = 60
@@ -244,7 +247,7 @@ def _find_snap_icon_uncached(desktop_dir: Path, snap_name: str) -> str:
                 icon = get_desktop_icon(path)
                 if icon:
                     return icon
-        except Exception:
+        except OSError:  # unreadable directory: try the next pattern
             continue
 
     # Fallback: scan snap desktop entries and match by Exec/content.
@@ -252,7 +255,7 @@ def _find_snap_icon_uncached(desktop_dir: Path, snap_name: str) -> str:
         for path in desktop_dir.glob("*.desktop"):
             try:
                 text = path.read_text(encoding="utf-8", errors="replace")
-            except Exception:
+            except OSError:  # unreadable desktop file: skip it
                 continue
 
             if (
@@ -263,7 +266,7 @@ def _find_snap_icon_uncached(desktop_dir: Path, snap_name: str) -> str:
                 icon = get_desktop_icon(path)
                 if icon:
                     return icon
-    except Exception:
+    except OSError:  # a missing desktop directory is not an error
         pass
 
     return ""
@@ -276,7 +279,7 @@ def get_desktop_icon(path) -> str:
                 line = raw.strip()
                 if line.startswith("Icon="):
                     return line.split("=", 1)[1].strip()
-    except Exception:
+    except OSError:  # an unreadable desktop file has no icon
         pass
     return ""
 
@@ -546,7 +549,7 @@ def get_apt_install_dates(package_ids=None) -> dict[str, str]:
                 if line.startswith("Start-Date:"):
                     try:
                         current_date = line.split(":", 1)[1].strip().split()[0]
-                    except Exception:
+                    except (IndexError, ValueError):  # malformed Start-Date line
                         current_date = None
 
                 elif line.startswith(("Install:", "Upgrade:")) and current_date:
@@ -628,13 +631,17 @@ def get_apt_source_map(package_names: list[str]) -> dict[str, str]:
 
         apt_pkg.init()
         cache = apt_pkg.Cache()
-    except Exception:
+    except (ImportError, OSError, SystemError) as error:
+        logger.warning(
+            "python-apt is unavailable; APT install sources will be incomplete: %s",
+            error,
+        )
         return source_map
 
     for package_name in package_names:
         try:
             pkg = cache[package_name]
-        except Exception:
+        except KeyError:  # the package is not in this cache snapshot
             continue
 
         current_version = getattr(pkg, "current_ver", None)
@@ -647,7 +654,7 @@ def get_apt_source_map(package_names: list[str]) -> dict[str, str]:
 
         try:
             file_list = current_version.file_list
-        except Exception:
+        except AttributeError:  # a version without file metadata
             file_list = []
 
         for entry in file_list:
@@ -658,7 +665,7 @@ def get_apt_source_map(package_names: list[str]) -> dict[str, str]:
                 origin = getattr(file_item, "origin", "") or ""
                 site = getattr(file_item, "site", "") or ""
                 index_label = getattr(file_item, "label", "") or ""
-            except Exception:
+            except (IndexError, TypeError):  # unexpected entry shape
                 continue
 
             if filename == "/var/lib/dpkg/status":
@@ -863,7 +870,7 @@ def scan_apt() -> list[AppEntry]:
 
         try:
             entries = sorted(os.listdir(directory), key=str.lower)
-        except Exception:
+        except OSError:  # unreadable desktop directory
             continue
 
         desktop_files = [name for name in entries if name.endswith(".desktop")]
@@ -967,7 +974,8 @@ def get_snap_install_dates(revisions: dict[str, str]) -> dict[str, str]:
                 timeout=SCAN_TIMEOUT,
                 env=_dpkg_env(),
             )
-        except Exception:
+        except (OSError, subprocess.SubprocessError):
+            # `snap changes` is optional history; fall back to file mtimes.
             continue
 
         for line in out.splitlines():
@@ -1006,7 +1014,7 @@ def get_snap_install_dates(revisions: dict[str, str]) -> dict[str, str]:
                 if exact_file.exists():
                     try:
                         timestamps.append(exact_file.stat().st_mtime)
-                    except Exception:
+                    except OSError:  # the revision file vanished
                         pass
 
             # Also check other revisions and use the earliest timestamp.
@@ -1014,9 +1022,9 @@ def get_snap_install_dates(revisions: dict[str, str]) -> dict[str, str]:
                 for path in snap_dir.glob(f"{snap_name}_*.snap"):
                     try:
                         timestamps.append(path.stat().st_mtime)
-                    except Exception:
+                    except OSError:  # the revision file vanished
                         continue
-            except Exception:
+            except OSError:
                 pass
 
             if timestamps:
@@ -1159,7 +1167,7 @@ def find_flatpak_install_date(app_id: str, installation: str) -> str | None:
     for path in expanded_candidates:
         try:
             timestamps.append(path.stat().st_mtime)
-        except Exception:
+        except OSError:
             continue
 
     if not timestamps:
@@ -1380,7 +1388,7 @@ def scan_appimage() -> list[AppEntry]:
                 try:
                     st = path.stat()
                     installed_at = datetime.fromtimestamp(st.st_mtime).date().isoformat()
-                except Exception:
+                except OSError:  # unreadable file: leave the date unknown
                     installed_at = None
 
                 if any(app.package_id == str(path) for app in apps):
@@ -1404,7 +1412,7 @@ def scan_appimage() -> list[AppEntry]:
                         exec_name=exec_name,
                     )
                 )
-        except Exception:
+        except OSError:  # unreadable search directory
             continue
 
     return apps
@@ -1710,6 +1718,7 @@ def _run_one_scanner(source: str, tool: str | None, scanner):
         apps = scanner() or []
         return source, apps, (source, "ok", f"{len(apps)} item(s)")
     except Exception as error:  # a failing source must not abort the scan
+        logger.warning("Scanner for %s failed: %s", source, error)
         return source, [], (source, "failed", str(error))
 
 

@@ -305,8 +305,16 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       import-linter once extraction lands. Amended: MainWindow is the composition root and may
       import policy/_proc/residual/actions; the enforced direction is that nothing below the
       window imports it or UI, and import-linter is deferred until A-03/A-01 reshape the edges.
-- [ ] **A-06** — narrow broad catches for non-best-effort paths, log at WARNING; single Debian
+- [x] **A-06** — narrow broad catches for non-best-effort paths, log at WARNING; single Debian
       version comparator with graceful fallback when dpkg is absent.
+      Engine paths done: scanner lookups narrow to `OSError`, `KeyError`, `AttributeError`,
+      `IndexError`/`TypeError` and malformed-log-value parsing; needrestart hints and the
+      autoremove preview narrow to `OSError`; scanner-boundary, helper-handler, Flatpak-remote
+      and backup-prune failures are logged at WARNING. `updater` keeps `dpkg` as the authority
+      and falls back to `models.compare_debian_versions` (with a WARNING) when it is missing.
+      The remaining broad catches in `window.py` are GTK signal boundaries and cosmetic
+      fallbacks (`handler_disconnect`, sorter resets, icon lookups); they stay until A-01 moves
+      the controllers out.
 - [ ] **A-02 (ratchet)** — move extracted logic into coverage-eligible modules, remove them from
       the `omit` list, raise `--fail-under=42` incrementally with each extraction; replace
       AST-parsing GUI tests with executed behaviour tests where feasible.

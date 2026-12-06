@@ -316,7 +316,7 @@ def run_helper(
             if event.get("type") == "output" and output_callback is not None:
                 try:
                     output_callback(str(event.get("line", "")))
-                except Exception:
+                except Exception:  # a display callback must not kill the reader
                     pass
             events.append(event)
             if event.get("type") == "result":

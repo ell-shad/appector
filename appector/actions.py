@@ -1,3 +1,4 @@
+import logging
 import os
 import re
 import shlex
@@ -79,6 +80,9 @@ from .residual import (
     CONFFILE_LINE_RE,
     _purge_backup_note,
 )
+
+logger = logging.getLogger(__name__)
+
 
 def app_key(app) -> str:
     manager = str(getattr(app, "manager", "") or "").strip()
@@ -517,8 +521,8 @@ def check_available_updates(interactive=True):
                 # affected services behind it (F-09).
                 for hint in dict.fromkeys(hints):
                     notes.append(f"needrestart: {hint}")
-        except Exception:
-            pass
+        except OSError as error:
+            logger.warning("Could not read needrestart hints: %s", error)
         returncode, output = _run_command_raw(
             [apt_command, "list", "--upgradable"],
             timeout=90,
@@ -1102,7 +1106,7 @@ def execute_removal(app):
             message = f"Deleted:\n{path}"
             _log_action(f"REMOVE_SUCCESS {key} manager=AppImage")
             return True, message
-        except Exception as e:
+        except OSError as e:
             message = str(e)
             _log_action(f"REMOVE_FAILED {key} manager=AppImage error={message}")
             return False, message
@@ -2236,7 +2240,8 @@ def get_apt_autoremove_preview():
         )
         return True, packages, space_freed, output, plan
 
-    except Exception as e:
+    except OSError as e:
+        logger.warning("apt-get autoremove simulation failed: %s", e)
         return False, [], "", str(e), None
 
 

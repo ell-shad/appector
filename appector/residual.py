@@ -27,6 +27,7 @@ Appector never restores automatically.
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shlex
@@ -864,8 +865,12 @@ def purge_leftover_configs(
                 f"Pruned {removed} older purge backup(s); newest "
                 f"{RESIDUAL_PURGE_BACKUP_KEEP} retained."
             )
-    except Exception:
-        pass
+    except OSError as error:
+        # Pruning is housekeeping; the purge itself already succeeded, so a
+        # failure is logged rather than turned into a purge error.
+        logging.getLogger(__name__).warning(
+            "Could not prune older purge backups: %s", error
+        )
 
     if success:
         _log_action("LEFTOVER_PURGE_SUCCESS")

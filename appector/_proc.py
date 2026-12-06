@@ -340,7 +340,7 @@ def run(
             if stream_cb is not None:
                 try:
                     stream_cb(line)
-                except Exception:
+                except Exception:  # a display callback must not kill the run
                     pass
 
         try:
