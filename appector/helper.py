@@ -17,6 +17,7 @@ re-previews. See "The simulate-to-execute window" in ADR-0003 (S-07).
 
 import hashlib
 import json
+import logging
 import os
 import pwd
 import re
@@ -1001,6 +1002,12 @@ def process_request(request, stream=None, authorized_action=None):
     try:
         result = handler(normalized, event_stream)
     except Exception as error:  # a helper crash must still emit a result
+        logging.getLogger(__name__).warning(
+            "Helper action %s raised: %s",
+            normalized["action"],
+            error,
+            exc_info=True,
+        )
         result = {"ok": False, "message": f"Helper error: {error}"}
 
     result_event = _result_event(

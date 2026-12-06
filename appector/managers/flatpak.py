@@ -9,6 +9,7 @@ callers; new Flatpak code belongs here.
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import re
 import shlex
@@ -126,7 +127,12 @@ def flathub_remote_exists(user_install: bool = True) -> bool:
 
     try:
         exists = FLATHUB_REMOTE_NAME in get_flatpak_remotes(key)
-    except Exception:
+    except (OSError, ValueError) as error:
+        # Unknown state is reported as "not added" so the dialog offers the
+        # add button; the log keeps the reason for the failure.
+        logging.getLogger(__name__).warning(
+            "Could not read the Flatpak remotes: %s", error
+        )
         exists = False
     _flathub_remote_cache[key] = (now, exists)
     return exists

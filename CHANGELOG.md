@@ -34,6 +34,12 @@ therefore cannot see pre-releases.
 
 ### Changed
 
+- Internal: unexpected failures in the engine no longer disappear silently.
+  Scanner lookups catch only the errors they can raise (missing or
+  unreadable files, a package that left the apt cache, an unexpected
+  metadata shape), and failures at the scanner boundary, in the helper's
+  action handler, the Flatpak-remote probe, the needrestart hint reader and
+  backup pruning are logged at WARNING instead of being dropped.
 - `.flatpakref` installs now use the bytes that were reviewed: the file is
   copied to private staging while being hashed at review time, user installs
   use that copy, and system installs go through a new `install-flatpak-ref`
@@ -57,6 +63,10 @@ therefore cannot see pre-releases.
 
 ### Fixed
 
+- The in-app update check no longer fails when `dpkg` is not installed. The
+  release tag is validated by shape and compared with Appector's own Debian
+  version comparator, and the fallback is noted in the log; a real `dpkg`
+  failure still reports an error.
 - A batch purge now makes the conffile backup the confirmation dialog has
   always promised: the helper copies dpkg-registered configuration files as
   root into the invoking user's `purge-backups` directory, refuses the purge
