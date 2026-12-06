@@ -34,6 +34,17 @@ therefore cannot see pre-releases.
 
 ### Changed
 
+- Flatpak installs are now judged by exit codes. A non-zero `flatpak install`
+  is reported as a failure even when its output contains "already installed",
+  so the result no longer depends on flatpak's translated wording. Apps that
+  are already installed are recognized first with `flatpak info` — for app
+  IDs, for `.flatpakref` files (which name their ref) and in the batch
+  summary. Installing a remote `.flatpakref` *URL* for an app that is already
+  installed now shows flatpak's own error rather than a silent success.
+- AppImage installs report a structured status: `install_appimage` returns an
+  `AppImageInstallResult` whose `status` is `installed`, `already-installed`
+  or `failed`, and the batch summary is built from that status instead of
+  matching a message prefix.
 - Internal: unexpected failures in the engine no longer disappear silently.
   Scanner lookups catch only the errors they can raise (missing or
   unreadable files, a package that left the apt cache, an unexpected
