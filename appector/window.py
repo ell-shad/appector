@@ -5495,21 +5495,6 @@ class MainWindow(Adw.ApplicationWindow):
             name="batch-removal",
         )
 
-    def on_confirm_batch_response(self, dialog, response, removable, apt_plan=None):
-        """Legacy dialog response path; delegates to the shared start."""
-        dialog.close()
-
-        if response != Gtk.ResponseType.OK:
-            return
-
-        purge = False
-        if hasattr(dialog, "purge_check"):
-            purge = dialog.purge_check.get_active()
-
-        self.start_batch_removal(
-            removable, purge, {"plan": apt_plan} if apt_plan else None
-        )
-
     def batch_worker(self, apps, purge=False, apt_plan=None):
         def progress_callback(current, total, message):
             if self.install_progress_dialog:

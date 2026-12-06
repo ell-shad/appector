@@ -34,6 +34,11 @@ therefore cannot see pre-releases.
 
 ### Changed
 
+- Internal: removed code that nothing referenced — an unused shell-join helper,
+  an unused export summary and regular-file check, an unused package-owner
+  wrapper, an unused field-code pattern, a `Plan` identity helper, a
+  documented-but-never-implemented reverse-dependency placeholder, and the
+  legacy batch-confirmation dialog handler. No behaviour changes.
 - Snap entries are classified from the snap's own metadata instead of its
   name. Appector reads the `apps` block of `snap.yaml`: a snap that declares
   no apps is a component, a snap with a desktop entry is a GUI app, and a

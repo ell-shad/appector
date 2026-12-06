@@ -28,7 +28,6 @@ import logging
 import os
 import re
 import selectors
-import shlex
 import shutil
 import signal
 import subprocess
@@ -515,6 +514,3 @@ def _log_action(message: str):
             os.close(descriptor)
 
 
-def shlex_join(cmd) -> str:
-    """Logging-safe rendering of a command line."""
-    return shlex.join(str(part) for part in cmd)

@@ -109,14 +109,3 @@ def enrich_apps_with_apt_metadata(apps) -> int:
         if app.apt_metadata:
             enriched += 1
     return enriched
-
-
-def reverse_dependency_count(_package_id: str) -> int:
-    """Placeholder for the reverse-dependency signal from the simulation.
-
-    The removal flows read the dependency cascade directly from the APT
-    simulation (the number of extra ``Remv`` lines), which is both cheaper
-    and more precise than a separate rdepends query, so this helper exists
-    only to document that mapping. It returns -1 meaning "unknown".
-    """
-    return -1
