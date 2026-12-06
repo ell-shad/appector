@@ -757,6 +757,9 @@ def prepare_available_updates(updates):
 
 
 CANCELLED_MESSAGE = "Cancelled."
+# An item the batch never began: distinct from one whose group started and
+# was stopped, so a summary can report not-started work honestly.
+NOT_STARTED_MESSAGE = "Not started (cancelled)."
 
 
 def execute_available_updates(updates, output_callback=None, cancel=None):
@@ -1814,8 +1817,8 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
     def cancel_requested():
         return cancel is not None and cancel.is_set()
 
-    def mark_cancelled(app):
-        results_by_key[result_key(app)] = (False, CANCELLED_MESSAGE)
+    def mark_not_started(app):
+        results_by_key[result_key(app)] = (False, NOT_STARTED_MESSAGE)
 
     def result_key(app):
         """F-02: one result per installation, not only per package ID."""
@@ -1876,7 +1879,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
 
     for app in manual_apps:
         if cancel_requested():
-            mark_cancelled(app)
+            mark_not_started(app)
             continue
         name = getattr(app, "name", "Manual app")
         report(f"Removing {name}…")
@@ -1888,7 +1891,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
     # ------------------------------------------------------------
     for app in appimages:
         if cancel_requested():
-            mark_cancelled(app)
+            mark_not_started(app)
             continue
         name = getattr(app, "name", "AppImage")
         report(f"Removing {name}…")
@@ -1904,7 +1907,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
 
         for app in user_flatpaks:
             if cancel_requested():
-                mark_cancelled(app)
+                mark_not_started(app)
                 continue
             package_id = getattr(app, "package_id", "") or ""
             # F-01: mirror the system branch's safety gate. The user-scope
@@ -1950,7 +1953,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
 
     if apts and cancel_requested():
         for app in apts:
-            mark_cancelled(app)
+            mark_not_started(app)
         apts = []
 
     if apts:
@@ -2092,7 +2095,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
 
     if cancel_requested():
         for app in privileged_apps:
-            mark_cancelled(app)
+            mark_not_started(app)
 
     if snap_ids or system_flatpak_ids or apt_ids:
         report("Removing apps with administrator privileges…", reserve=True)
@@ -2166,7 +2169,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
 
         busy = running_package_manager() if apt_ids else None
         if apt_ids and cancel_requested():
-            fail_group(apt_valid_apps, CANCELLED_MESSAGE)
+            fail_group(apt_valid_apps, NOT_STARTED_MESSAGE)
         elif apt_ids and busy:
             fail_group(apt_valid_apps, apt_lock_busy_message(busy))
         elif apt_ids and apt_plan is None:
@@ -2225,18 +2228,23 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
         results.append((app, success, message))
 
     success_count = sum(1 for _, success, _ in results if success)
+    not_started_count = sum(
+        1
+        for _, success, message in results
+        if not success and (message or "").startswith(NOT_STARTED_MESSAGE)
+    )
     cancelled_count = sum(
         1
         for _, success, message in results
         if not success and (message or "").startswith(CANCELLED_MESSAGE)
     )
-    failed_count = len(results) - success_count - cancelled_count
+    failed_count = len(results) - success_count - cancelled_count - not_started_count
 
     summary = f"{success_count} removed, {failed_count} failed."
-    if cancelled_count:
+    if cancelled_count or not_started_count:
         summary = (
             f"{success_count} removed, {failed_count} failed, "
-            f"{cancelled_count} cancelled."
+            f"{cancelled_count} cancelled, {not_started_count} not started."
         )
 
     _log_action(f"BATCH_REMOVAL_FINISHED {summary}")
