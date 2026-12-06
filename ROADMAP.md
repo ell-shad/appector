@@ -269,6 +269,10 @@ Turn three reviews into one tracked backlog; no product code changes.
       flows while non-idle with an inline toast; one progress window at a time, obtained only
       through the coordinator; retire shared `self.progress_window` /
       `self.install_progress_window` slots (R3 G-07: capture the dialog in the worker closure).
+      Note for this work (found while writing the Xvfb tests): `Adw.Dialog.close()` honours
+      `can-close` and only emits `close-attempt`; it does not close a dialog that blocked closing.
+      Only `force_close()` (or the parent tearing down) does, so coordinator code must not assume
+      `close()` worked while a flow is running.
 - [ ] Disable action buttons reactively off coordinator state instead of per-handler sensitivity
       toggles; destructive actions enabled only while selection + preview + policy are current.
 - [ ] **G-06** — icon pixbuf cache; incremental mark updates via property changes +
@@ -328,11 +332,13 @@ follows them. Pair every extraction with tests first — one seam per change, AD
 - [x] **A-02 (ratchet)** — move extracted logic into coverage-eligible modules, remove them from
       the `omit` list, raise `--fail-under=42` incrementally with each extraction; replace
       AST-parsing GUI tests with executed behaviour tests where feasible.
-      Measured with `coverage run -m unittest discover -s tests` (2026-12-06, 362 tests, 16
-      skipped): **55% total**. The extracted modules are measured and strong — `managers/deb.py`
+      Measured with `coverage run -m unittest discover -s tests` (2026-12-06, 422 tests, 34
+      skipped): **57% total**. The extracted modules are measured and strong — `managers/deb.py`
       81%, `managers/appimage.py` 76%, `managers/shared.py` 29% (thin Trash helper),
       `snap_meta.py` 95%, `apt_metadata.py` 95%, `policy.py` 89%, `updater.py` 83%; the low
-      numbers are `scanners.py` 43%, `actions.py` 45% and `managers/flatpak.py` 61%.
+      numbers are `scanners.py` 43%, `actions.py` 50%, `residual.py` 65% and
+      `managers/flatpak.py` 61%. The `ui/` dialogs that CI's non-GTK interpreter cannot import
+      count as 0% here; they are built in the `ui-smoke` job instead, not measured there.
       `main.py` left the `omit` list (75%: it is GTK-free and its version/root-refusal paths are
       tested). The four remaining omissions (`window.py`, `ui/details_window.py`,
       `app_item.py`, `app.py`) all import `gi` at module level and are documented in
@@ -355,7 +361,8 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       the search debounce, and view switching (stack + saved `ui.json`), plus application
       activation (one window, held CLI files flushed once). It skips without a display and runs
       in the `ui-smoke` job. Selection and row-level interactions are still untested, and the
-      suite has not been observed green on a display yet.
+      suite has not been observed green on a display yet. CI now also runs on pushes to
+      `freebuff/**`, so this branch's push is the first executed evidence for it.
 - [ ] Workflow-level tests: refresh → mark → preview → confirm → execute → refresh; install;
       cancellation; batch partial failure; post-operation refresh.
       `tests/test_ui_lifecycle.py` covers the cancellation dialog's lifecycle (running task
@@ -375,8 +382,9 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       helper and cancels a real removal of a fixture package whose `prerm` sleeps: it proves apt
       (not dpkg) receives SIGTERM, the maintainer script finishes, the helper reports
       `cancelled`, and `dpkg --audit` is clean. The module skips on every other machine. Still
-      open: a real polkit prompt, residual purge, multiarch, and Snap/Flatpak scope, and the job
-      has not run in Actions yet.
+      open: a real polkit prompt, residual purge, multiarch, and Snap/Flatpak scope. CI now
+      triggers on pushes to `freebuff/**`, so the branch push is the first time either new job
+      executes; until it is green, the container behaviour above is a design expectation.
 - [x] Package-install test validating helper ownership, permissions, installed path, polkit
       action IDs.
       `scripts/verify-deb-package.sh` checks the built `.deb` as an installation would: the helper
@@ -388,7 +396,9 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       pins the policy's action IDs to `helper.ALLOWED_ACTIONS`, their `exec.path`/`argv1`, and
       that no action allows passwordless use. Verified locally against a real build
       (`appector_0.3.1_all.deb`) and against a deliberately 0777 helper.
-      Not covered: a real `dpkg -i`/polkit prompt; that stays with the VM job.
+      Not covered by this check: the `vm-integration` job now installs the real `.deb` with
+      `apt-get` and drives the installed helper as root, but a real `pkexec`/polkit prompt and a
+      bare `dpkg -i` are still unexercised.
 - [x] Keep CI practices: pinned Actions by SHA, APT repo consumption checks, provenance.
       Verified unchanged: every `uses:` in `ci.yml`, `release.yml` and `apt-repository.yml` is a
       40-hex SHA; CI runs `scripts/check-apt-repository.sh`, which builds a signed copy, runs the
@@ -510,7 +520,7 @@ Release gate Phase 8 DOC-1 + acceptance checklist (below)
 - [x] Coverage: extracted modules leave the `omit` list; floor ratchets up from 42.
       Extracted modules (`managers/*`, `snap_meta`, `export`, `apt_metadata`) were never omitted and
       are measured; `main.py` left the omit list at 75%; the floor is now 52% against a measured
-      55% (A-02). The four GUI modules remain omitted and documented in `pyproject.toml`.
+      57% (A-02). The four GUI modules remain omitted and documented in `pyproject.toml`.
 - [ ] Xvfb lifecycle + workflow tests green; disposable VM job validates real helper/polkit/
       package-manager interaction.
 - [x] Helper binary verified at startup; nonce mandatory on every protocol event.
@@ -528,7 +538,9 @@ Release gate Phase 8 DOC-1 + acceptance checklist (below)
 
 - No framework change; keep GTK 4 / libadwaita and public behaviour (R2).
 - No big-bang rewrite of `window.py` — seam-by-seam extraction only (R3).
-- No redundant CI test job — CI already runs lint + unit tests + Xvfb smoke (D1).
+- No redundant CI *unit* test job — CI already runs lint + unit tests + Xvfb smoke (D1);
+  the `vm-integration` job is a disposable-container tier that installs the real package, not a
+  duplicate of that unit tier.
 - No "fix" of backup hardening until BACKUP-1 is resolved (D5).
 - Findings here are code-review observations, not exploited vulnerabilities; no destructive
   runtime testing was performed as part of these reviews.

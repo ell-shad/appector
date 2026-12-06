@@ -63,6 +63,9 @@ therefore cannot see pre-releases.
 
 ### Changed
 
+- CI now runs on pushes to `freebuff/**` working branches as well as `main` and pull
+  requests, so the Xvfb lifecycle job and the disposable `vm-integration` container job run
+  before an agent branch is merged instead of only when a pull request opens.
 - The built `.deb` is now verified as an installation would see it:
   `scripts/verify-deb-package.sh` (run by CI) checks that the helper ships at
   `/usr/lib/appector/appector-helper` owned by `root/root` with mode 0755,
