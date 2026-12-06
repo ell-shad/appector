@@ -152,5 +152,54 @@ jobs:
             gir1.2-adw-1 gir1.2-gdkpixbuf-2.0 gir1.2-gtk-4.0 \
             python3-gi xvfb
 
-      - name: Construct the real dialogs under Xvfb
-        run: xvfb-run -a python3 -m unittest tests.test_ui_smoke -v
+      - name: Construct the real dialogs and drive the window lifecycle under Xvfb
+        run: >-
+          xvfb-run -a python3 -m unittest
+          tests.test_ui_smoke tests.test_ui_lifecycle -v
+
+  # TEST-1: a disposable Ubuntu machine, thrown away after the run. This is
+  # the only tier that installs the built .deb, talks to the installed helper
+  # as root, and cancels a real apt transaction. It needs no display: the
+  # GTK tests skip here, and the job's purpose is the package/helper/apt
+  # contract the unit tier can only mock.
+  vm-integration:
+    runs-on: ubuntu-24.04
+    container: ubuntu:24.04
+    steps:
+      # actions/checkout needs git, and the bare ubuntu image has none.
+      - name: Install the container prerequisites
+        run: |
+          apt-get update
+          apt-get install --yes --no-install-recommends ca-certificates git
+
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Install the package's runtime dependencies
+        run: |
+          apt-get install --yes \
+            dpkg-dev gir1.2-adw-1 gir1.2-gdkpixbuf-2.0 gir1.2-gtk-4.0 \
+            python3 python3-gi
+
+      - name: Build the .deb
+        run: ./scripts/build-deb.sh
+
+      - name: Install the .deb the way a user does
+        run: |
+          package=$(find dist -maxdepth 1 -name '*.deb' -print -quit)
+          test -n "$package"
+          sh ./scripts/verify-deb-package.sh "$package"
+          apt-get install --yes "$package"
+          test -x /usr/lib/appector/appector-helper
+          test -f /usr/share/polkit-1/actions/com.appector.appector.policy
+
+      - name: Exercise the real package, helper and apt cancellation
+        env:
+          APPECTOR_VM_INTEGRATION: "1"
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          python3 -m unittest tests.test_vm_integration -v
+
+      - name: Remove the package
+        if: always()
+        run: apt-get remove --yes appector || true

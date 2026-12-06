@@ -29,6 +29,20 @@ therefore cannot see pre-releases.
   group if it does not answer within 15 seconds, with a `dpkg --configure -a`
   hint. A partial batch is reported as "Stopped" with completed, failed,
   cancelled and not-started counts, never as fully cancelled.
+- Executed GUI lifecycle tests (`tests/test_ui_lifecycle.py`) run under Xvfb
+  in CI: they build the real `MainWindow` and drive startup, refresh, a
+  finished and a failed scan, the search debounce, view switching and close
+  (state written to `ui.json`), application activation, and the cancellable
+  progress dialog's lifecycle (Close blocked while running, Cancel waits for
+  the worker, partial stops read "Stopped (partial).", closing a running
+  dialog cancels it). They skip where GTK or a display is unavailable.
+- A disposable `vm-integration` CI job installs the built `.deb` in a
+  throwaway Ubuntu container and runs `tests/test_vm_integration.py`
+  (`APPECTOR_VM_INTEGRATION=1`): it checks the installed helper, policy and
+  launcher, drives the real helper over its protocol, and cancels a real
+  `apt-get remove` during a fixture package's `prerm`, asserting apt is
+  signalled rather than dpkg, the maintainer script finishes, the result is
+  `cancelled`, and `dpkg --audit` is clean. The module skips everywhere else.
 - The table can show an optional Installed column, toggled from the View
   menu and remembered in `ui.json`.
 - The primary menu has a Quit item backed by an application action.
