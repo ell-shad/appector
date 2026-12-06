@@ -2,7 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # `freebuff/**` covers agent working branches: without it the Xvfb and
+    # disposable-container jobs only ran for pull requests, so a branch could
+    # be merged with neither of them ever executed.
+    branches: [main, "freebuff/**"]
   pull_request:
 
 permissions:
