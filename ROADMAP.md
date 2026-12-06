@@ -353,8 +353,18 @@ follows them. Pair every extraction with tests first — one seam per change, AD
 - [ ] Disposable **Ubuntu VM** integration job: real .deb install/remove, helper authorization,
       residual purge, multiarch, Snap/Flatpak scope — isolated image + fixture packages; test
       doubles for destructive actions in routine CI.
-- [ ] Package-install test validating helper ownership, permissions, installed path, polkit
+- [x] Package-install test validating helper ownership, permissions, installed path, polkit
       action IDs.
+      `scripts/verify-deb-package.sh` checks the built `.deb` as an installation would: the helper
+      is at `/usr/lib/appector/appector-helper` (the `helper_client.HELPER_PATH` and polkit
+      `exec.path` contract) with mode 0755 and owner `root/root`, `/usr/bin/appector` and the
+      polkit policy have the expected modes/owner, no entry is group- or world-writable, no
+      `__pycache__`/`.pyc` ships, and the packaged helper and policy are byte-identical to
+      `helper/`. CI runs it after `dpkg-deb --info` and shellchecks it. `tests/test_packaging.py`
+      pins the policy's action IDs to `helper.ALLOWED_ACTIONS`, their `exec.path`/`argv1`, and
+      that no action allows passwordless use. Verified locally against a real build
+      (`appector_0.3.1_all.deb`) and against a deliberately 0777 helper.
+      Not covered: a real `dpkg -i`/polkit prompt; that stays with the VM job.
 - [x] Keep CI practices: pinned Actions by SHA, APT repo consumption checks, provenance.
       Verified unchanged: every `uses:` in `ci.yml`, `release.yml` and `apt-repository.yml` is a
       40-hex SHA; CI runs `scripts/check-apt-repository.sh`, which builds a signed copy, runs the

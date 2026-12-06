@@ -57,10 +57,12 @@ jobs:
           # well-formedness check; it still catches malformed XML.
           xmllint --noout helper/com.appector.appector.policy
 
-      - name: Check packaging shell script
+      - name: Check packaging shell scripts
         run: |
           sh -n scripts/build-deb.sh
           shellcheck scripts/build-deb.sh
+          sh -n scripts/verify-deb-package.sh
+          shellcheck scripts/verify-deb-package.sh
 
       - name: Check APT repository shell scripts
         run: |
@@ -85,6 +87,7 @@ jobs:
           package=$(find dist -maxdepth 1 -name '*.deb' -print -quit)
           test -n "$package"
           dpkg-deb --info "$package"
+          sh ./scripts/verify-deb-package.sh "$package"
           lintian --pedantic "$package"
           desktop-file-validate build/appector_*/usr/share/applications/com.appector.appector.desktop
 
