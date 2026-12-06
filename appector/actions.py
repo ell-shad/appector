@@ -1,12 +1,11 @@
-import hashlib
+import logging
 import os
 import re
 import shlex
 import shutil
 import stat
 import subprocess
-import tempfile
-from email.parser import Parser
+import time
 from pathlib import Path
 
 from ._proc import (
@@ -16,7 +15,7 @@ from ._proc import (
 )
 from . import helper_client
 from .helper_client import HelperUnavailable
-from .paths import appimage_dir, cache_dir, legacy_appimage_dir
+from .paths import appimage_dir, legacy_appimage_dir
 from .plans import (
     Plan,
     check_apt_removal_plan,
@@ -51,12 +50,11 @@ from .managers.flatpak import (  # noqa: F401
     install_flatpak_source,
     get_flatpak_unused_preview,
     execute_flatpak_unused_cleanup,
-    install_flatpak_ref_batch,
 )
 from .managers.flatpak import (  # noqa: F401
     _flatpak_install_command,
     _flatpak_is_installed,
-    _flatpak_output_is_already_installed,
+    flatpakref_installed,
     _format_flatpak_batch_summary,
     _install_flatpak_location,
 )
@@ -65,17 +63,31 @@ from .managers.flatpak import (  # noqa: F401
     FLATHUB_REMOTE_NAME,
     FLATPAKREF_REVIEW_FIELDS,
 )
+from .managers.appimage import (  # noqa: F401
+    APPIMAGE_HEADER_SIZE,
+    APPIMAGE_TYPE_MAGIC,
+    _validate_appimage_header,
+    appimage_missing_fuse_hint,
+    install_appimage,
+    install_appimage_batch,
+)
+from .managers.deb import (  # noqa: F401
+    DebInstallReview,
+    review_deb_batch,
+    install_deb_batch,
+)
 from .residual import (
     CONFFILE_LINE_RE,
     _purge_backup_note,
 )
 
+logger = logging.getLogger(__name__)
+
+
 def app_key(app) -> str:
     manager = str(getattr(app, "manager", "") or "").strip()
     package_id = str(getattr(app, "package_id", "") or "").strip()
-    installation = str(getattr(app, "installation", "") or "").strip()
-    if manager == "Flatpak":
-        return f"{manager}::{package_id}::{installation}"
+
     return f"{manager}::{package_id}"
 
 
@@ -96,7 +108,12 @@ def get_removal_preview(app) -> str:
         return f"snap remove {package_id}"
 
     if manager == "APT":
-        return f"Remove via Appector's privileged helper (pkexec): apt-get remove {package_id}"
+        # F-09: the preview names the path that actually runs (the helper
+        # after a polkit prompt), not a `sudo` command the user never types.
+        return (
+            f"apt-get remove {package_id} "
+            "(administrator prompt via Appector's polkit helper)"
+        )
 
     if manager == "AppImage":
         if getattr(app, "removal_paths", None):
@@ -158,21 +175,6 @@ def _regular_file_sizes(paths):
     return total if found else None
 
 
-def _flatpak_scope_arg(app) -> str:
-    """F-04: the scope comes from the explicit ``installation`` field.
-
-    Inferring the scope from a substring of ``details`` guessed wrong for
-    any installation whose name merely contains (or lacks) "user". Named
-    installations map to flatpak's ``--installation=NAME``.
-    """
-    installation = str(getattr(app, "installation", "") or "").strip()
-    if installation == "user":
-        return "--user"
-    if installation in {"", "system"}:
-        return "--system"
-    return f"--installation={installation}"
-
-
 def get_removal_size_estimate(
     apps,
     apt_package_ids=None,
@@ -216,10 +218,20 @@ def get_removal_size_estimate(
             except (OSError, subprocess.TimeoutExpired):
                 pass
         elif manager == "Flatpak":
-            scope = _flatpak_scope_arg(app)
+            installation = str(getattr(app, "installation", "") or "").strip()
+            if installation:
+                scope = [
+                    "--user" if installation.lower() == "user"
+                    else f"--installation={installation}"
+                ]
+            else:
+                # Only when the scanner recorded no installation: the old
+                # substring guess over the details text.
+                details = str(getattr(app, "details", "") or "").lower()
+                scope = ["--user"] if "user" in details else ["--system"]
             try:
                 result = subprocess.run(
-                    ["flatpak", "info", "--show-size", scope, package_id],
+                    ["flatpak", "info", "--show-size", *scope, package_id],
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
@@ -328,307 +340,140 @@ def get_removal_size_estimate(
 # Basic command execution helpers
 # ------------------------------------------------------------
 
-def _maybe_delete_source_file(path, delete_source, message):
-    if not delete_source:
-        return message
 
-    source_path = Path(path).expanduser()
-    gio_command = shutil.which("gio")
-    if not gio_command:
-        warning = (
-            "Could not move installation file to Trash because the gio command "
-            "is unavailable; the source file was kept."
-        )
-        _log_action(f"INSTALL_SOURCE_TRASH_FAILED path={source_path} reason=gio-unavailable")
-        return f"{message}\n\n{warning}" if message else warning
 
+
+
+APT_LISTS_DIR = Path("/var/lib/apt/lists")
+APT_LISTS_STALE_DAYS = 7
+
+
+def apt_lists_age_days(lists_dir=None) -> float | None:
+    """Age in days of the newest APT list file, or None when unknown."""
+    root = Path(lists_dir) if lists_dir is not None else APT_LISTS_DIR
     try:
-        result = subprocess.run(
-            [gio_command, "trash", str(source_path.absolute())],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            env={**os.environ, "LC_ALL": "C"},
+        newest = max(
+            (entry.stat().st_mtime for entry in root.iterdir() if entry.is_file()),
+            default=None,
         )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        warning = (
-            f"Could not move installation file to Trash {source_path}; "
-            f"the source file was kept: {error}"
-        )
-        _log_action(f"INSTALL_SOURCE_TRASH_FAILED path={source_path} error={error}")
-        return f"{message}\n\n{warning}" if message else warning
-
-    if result.returncode != 0:
-        detail = result.stderr.strip() or result.stdout.strip() or "gio trash failed."
-        warning = (
-            f"Could not move installation file to Trash {source_path}; "
-            f"the source file was kept: {detail}"
-        )
-        _log_action(f"INSTALL_SOURCE_TRASH_FAILED path={source_path} error={detail}")
-        return f"{message}\n\n{warning}" if message else warning
-
-    _log_action(f"INSTALL_SOURCE_TRASH_SUCCESS path={source_path}")
-    notice = "Moved installation file to Trash after successful installation."
-    return f"{message}\n\n{notice}" if message else notice
+    except OSError:
+        return None
+    if newest is None:
+        return None
+    return max(0.0, (time.time() - newest) / 86400.0)
 
 
-def _desktop_entry_value(value):
-    escaped = (
-        str(value)
-        .replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("`", "\\`")
-        .replace("$", "\\$")
-        .replace("%", "%%")
-    )
-    return f'"{escaped}"'
+# APT prints one of these when another manager (unattended-upgrades, a
+# package manager, a manual apt run) holds the lists or dpkg lock.
+APT_LOCK_MARKERS = (
+    "could not get lock",
+    "could not open lock file",
+    "unable to acquire the dpkg",
+    "is another process using it",
+)
 
 
-# AppImage type magic (F9): bytes 8-11 hold the ASCII type marker; the
-# older code only checked the ELF magic, so any ELF executable renamed to
-# .AppImage was accepted and installed as a launcher.
-APPIMAGE_HEADER_SIZE = 512
-APPIMAGE_TYPE_MAGIC = {
-    b"\x01": "AppImage type 1",
-    b"\x02": "AppImage type 2",
+# UX-1: process names that mean another package manager is working.
+# /proc/<pid>/comm truncates names to 15 characters.
+APT_LOCK_PROCESS_NAMES = {
+    "apt": "APT",
+    "apt-get": "APT",
+    "aptitude": "APT",
+    "dpkg": "dpkg",
+    "unattended-upgr": "unattended-upgrades",
 }
 
 
-def _validate_appimage_header(header: bytes):
-    """(ok, reason) for the first bytes of an AppImage file."""
-    if len(header) < 12 or header[:4] != b"\x7fELF":
-        return False, "File is not a valid ELF AppImage"
-    marker = header[8:9]
-    if marker not in APPIMAGE_TYPE_MAGIC:
-        return (
-            False,
-            "File is an ELF binary but not a type 1 or type 2 AppImage",
-        )
-    return True, ""
+def _proc_comm(pid):
+    """Read one process's short name (world-readable, needs no root)."""
+    try:
+        with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace") as handle:
+            return handle.read().strip()
+    except OSError:
+        return ""
 
 
-def appimage_missing_fuse_hint() -> str:
-    """F9: how to run an AppImage when libfuse is unavailable."""
+def running_package_manager():
+    """UX-1: best-effort pre-auth probe for a busy APT/dpkg front end.
+
+    Scanning ``/proc/<pid>/comm`` needs no root and no lock-file access, so
+    it can run before polkit appears. Advisory only: a manager that starts
+    after the probe is still caught by the post-auth lock check.
+    """
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return None
+    own = os.getpid()
+    for name in entries:
+        if not name.isdigit() or int(name) == own:
+            continue
+        label = APT_LOCK_PROCESS_NAMES.get(_proc_comm(name))
+        if label:
+            return label
+    return None
+
+
+def apt_lock_busy_message(label):
+    """The one wording used before and after authentication (UX-1)."""
     return (
-        "If the app fails to launch with a FUSE error, either install "
-        "libfuse2 or run it with --appimage-extract-and-run."
+        f"Another package manager is running right now ({label}). "
+        "Nothing was changed. Wait for it to finish, then retry."
     )
 
 
-def _install_appimage(path, delete_source=False):
-    """Install one AppImage; returns (status, message) (F-08).
+def _apt_lock_is_held(message):
+    lowered = (message or "").lower()
+    return any(marker in lowered for marker in APT_LOCK_MARKERS)
 
-    status is "installed", "already-installed" or "failed" so callers
-    classify the outcome structurally instead of parsing the message.
+
+def _refresh_apt_lists():
+    """Ask the privileged helper to refresh the APT package lists.
+
+    Returns ``(refreshed, note)``. Without a usable helper the note is
+    empty: the age warning below is the fallback and already says what to
+    run. A helper that ran but failed is reported, because the check would
+    otherwise leave the user guessing why the lists are still old.
     """
-    source = Path(path).expanduser()
-    if source.suffix.lower() != ".appimage":
-        return "failed", f"Not an AppImage file: {source}"
-    if not source.is_file():
-        return "failed", f"AppImage file not found: {source}"
-
+    busy = running_package_manager()
+    if busy:
+        # Never ask polkit to authenticate an operation that is already
+        # known to fail on the lock (UX-1).
+        return False, apt_lock_busy_message(busy)
     try:
-        with source.open("rb") as appimage_file:
-            header = appimage_file.read(APPIMAGE_HEADER_SIZE)
-            _ok, reason = _validate_appimage_header(header)
-            if not _ok:
-                return "failed", f"{reason}: {source.name}"
-            # F9: the identity is the *content* hash — two different
-            # AppImages that share a file name are different installs.
-            digest_source = hashlib.sha256()
-            appimage_file.seek(0)
-            for chunk in iter(lambda: appimage_file.read(1024 * 1024), b""):
-                digest_source.update(chunk)
-            content_hash = digest_source.hexdigest()
-    except OSError as error:
-        return "failed", f"Could not read AppImage {source}: {error}"
-
-    slug = re.sub(r"[^A-Za-z0-9_-]+", "-", source.stem).strip("-") or "appimage"
-    app_dir = appimage_dir()
-    desktop_dir = Path.home() / ".local/share/applications"
-    try:
-        resolved_source = source.resolve(strict=True)
-        if any(
-            resolved_source.is_relative_to(root.resolve())
-            for root in (app_dir, legacy_appimage_dir())
-            if root.exists()
-        ):
-            for existing_desktop in desktop_dir.glob("app-manager-appimage-*.desktop"):
-                try:
-                    existing_content = existing_desktop.read_text(encoding="utf-8")
-                except OSError:
-                    continue
-                if (
-                    "X-AppManager-Installed-AppImage=true" in existing_content
-                    and f"X-AppManager-AppImage-Path={resolved_source}" in existing_content
-                ):
-                    return "already-installed", f"Already installed: {source.stem}"
-    except OSError as error:
-        return "failed", f"Could not resolve AppImage file {source}: {error}"
-
-    if "\n" in str(app_dir) or "\n" in str(desktop_dir):
-        return "failed", "AppImage installation paths cannot contain newline characters."
-
-    digest = content_hash[:10]
-    installed_image = app_dir / f"{slug}-{digest}.AppImage"
-    desktop_file = desktop_dir / f"app-manager-appimage-{slug}-{digest}.desktop"
-
-    if desktop_file.exists() or installed_image.exists():
-        try:
-            content = desktop_file.read_text(encoding="utf-8")
-        except OSError as error:
-            return "failed", f"An AppImage installation already exists but could not be read: {error}"
-        if (
-            "X-AppManager-Installed-AppImage=true" in content
-            and f"X-AppManager-AppImage-Path={installed_image}" in content
-            and installed_image.is_file()
-        ):
-            return "already-installed", f"Already installed: {source.stem}"
-        return "failed", f"An AppImage installation already exists at {installed_image}."
-
-    try:
-        app_dir.mkdir(parents=True, exist_ok=True)
-        desktop_dir.mkdir(parents=True, exist_ok=True)
-        # F9: install atomically — a half-written AppImage must never be
-        # left behind (or launched) if the copy fails midway.
-        temp_image = app_dir / f".{installed_image.name}.part"
-        try:
-            copy_digest = hashlib.sha256()
-            with source.open("rb") as source_file, temp_image.open("wb") as target:
-                for chunk in iter(lambda: source_file.read(1024 * 1024), b""):
-                    copy_digest.update(chunk)
-                    target.write(chunk)
-                target.flush()
-                os.fsync(target.fileno())
-            if copy_digest.hexdigest() != content_hash:
-                # F9: hash while copying, so the installed bytes always
-                # match the digest embedded in the file and launcher names
-                # (the source could change between the two passes).
-                temp_image.unlink(missing_ok=True)
-                return "failed", (
-                    f"The AppImage changed while it was being installed: "
-                    f"{source.name}. Install it again."
-                )
-            os.replace(temp_image, installed_image)
-        except OSError:
-            temp_image.unlink(missing_ok=True)
-            raise
-        installed_image.chmod(0o755)
-
-        display_name = "".join(
-            character
-            for character in source.stem.replace("_", " ").replace("-", " ").strip()
-            if character >= " " and character != "\x7f"
+        result = helper_client.apt_update()
+    except HelperUnavailable:
+        return False, ""
+    except helper_client.HelperProtocolError as error:
+        first_line = next(
+            (line.strip() for line in str(error).splitlines() if line.strip()),
+            str(error),
         )
-        display_name = display_name or "AppImage"
-        desktop_content = "\n".join(
-            [
-                "[Desktop Entry]",
-                "Type=Application",
-                f"Name={display_name}",
-                f"Exec={_desktop_entry_value(str(installed_image))}",
-                "Icon=application-x-executable",
-                "Terminal=false",
-                "Categories=Utility;",
-                "X-AppManager-Installed-AppImage=true",
-                f"X-AppManager-AppImage-Path={installed_image}",
-                f"X-AppManager-Source-URI={resolved_source.as_uri()}",
-                "",
-            ]
-        )
-        temp_desktop = desktop_dir / f".{desktop_file.name}.part"
-        try:
-            with temp_desktop.open("w", encoding="utf-8") as launcher_file:
-                launcher_file.write(desktop_content)
-                launcher_file.flush()
-                os.fsync(launcher_file.fileno())
-            os.replace(temp_desktop, desktop_file)
-        except OSError:
-            temp_desktop.unlink(missing_ok=True)
-            raise
-        desktop_file.chmod(0o644)
-    except OSError as error:
-        try:
-            installed_image.unlink(missing_ok=True)
-            desktop_file.unlink(missing_ok=True)
-        except OSError:
-            pass
-        return "failed", f"Could not install AppImage {source.name}: {error}"
-
-    message = (
-        f"Installed {display_name} for the current user.\n"
-        f"AppImage copy: {installed_image}\n"
-        f"Launcher: {desktop_file}\n"
-        "The launcher uses a generic icon and a name derived from the file name.\n"
-        f"{appimage_missing_fuse_hint()}"
+        return False, f"Refreshing the APT package lists reported a failure: {first_line}"
+    if result.ok:
+        return True, ""
+    first_line = next(
+        (line.strip() for line in result.message.splitlines() if line.strip()),
+        "apt-get update failed.",
     )
-    _log_action(f"APPIMAGE_INSTALL_SUCCESS source={source} installed={installed_image}")
-    if delete_source:
-        message = _maybe_delete_source_file(source, True, message)
-    return "installed", message
-
-
-def install_appimage(path, delete_source=False):
-    """Copy an AppImage into the per-user app directory and add a launcher.
-
-    Returns ``(ok, message, status)`` where status is one of "installed",
-    "already-installed" or "failed" (F-08): batch callers key on the status
-    instead of matching a message prefix.
-    """
-    status, message = _install_appimage(path, delete_source=delete_source)
-    return status != "failed", message, status
-
-
-def install_appimage_batch(paths, output_callback=None, delete_source=False):
-    """Install multiple AppImages one at a time and report each result."""
-    installed = []
-    already_installed = []
-    failures = []
-    source_file_results = []
-
-    for index, path in enumerate(paths, start=1):
-        name = Path(path).name
-        if output_callback:
-            output_callback(f"[{index}/{len(paths)}] Installing {name}…")
-        _success, message, status = install_appimage(
-            path, delete_source=delete_source
+    if "unknown action" in result.message.lower():
+        return False, (
+            "The installed Appector helper does not support refreshing the "
+            "APT package lists; upgrade the Appector package to use fresh "
+            "update data."
         )
-        if status == "already-installed":
-            already_installed.append(name)
-            result = "ALREADY INSTALLED"
-        elif status == "installed":
-            installed.append(name)
-            result = "INSTALLED"
-            if delete_source:
-                for line in message.splitlines():
-                    if (
-                        "Moved installation file to Trash" in line
-                        or "Could not move installation file to Trash" in line
-                    ):
-                        source_file_results.append(f"{name}: {line}")
-                        break
-        else:
-            first_line = message.splitlines()[0] if message else "Installation failed"
-            failures.append(f"{name}: {first_line}")
-            result = "FAILED"
-        if output_callback:
-            output_callback(f"[{index}/{len(paths)}] {result} {name}")
-
-    lines = [
-        f"Installed ({len(installed)}): " + (", ".join(installed) if installed else "none"),
-        f"Already installed ({len(already_installed)}): "
-        + (", ".join(already_installed) if already_installed else "none"),
-        f"Failed ({len(failures)}): " + ("; ".join(failures) if failures else "none"),
-    ]
-    summary = "\n".join(lines)
-    if source_file_results:
-        summary += "\n\nSource file cleanup:\n" + "\n".join(source_file_results[:20])
-    return not failures, summary, len(installed) + len(already_installed)
+    if _apt_lock_is_held(result.message):
+        return False, apt_lock_busy_message("the APT lists lock is held")
+    return False, f"Refreshing the APT package lists reported a failure: {first_line}"
 
 
-def check_available_updates():
-    """Return structured update listings from APT, Flatpak, and Snap."""
+def check_available_updates(interactive=True):
+    """Return structured update listings from APT, Flatpak, and Snap.
+
+    ``interactive=False`` is for checks the user did not ask for: it never
+    asks polkit for root, so a background check can never pop an
+    authentication prompt. It keeps the stale-lists warning instead.
+    """
     updates = []
     errors = []
     notes = []
@@ -637,13 +482,28 @@ def check_available_updates():
 
     apt_command = shutil.which("apt")
     if apt_command:
-        # Refreshing package lists requires root and cannot be done safely
-        # from this read-only update check. Never pretend the existing cache
-        # is fresh.
-        notes.append(
-            "The APT package lists were not refreshed; refresh with "
-            "`sudo apt update` before relying on this list."
-        )
+        # F-03: `apt-get update` writes /var/lib/apt/lists, which only root
+        # can do, so an unprivileged attempt always failed and appended a
+        # warning to every check. Refresh through the privileged helper
+        # only when the cached lists are measurably old, and keep the age
+        # warning as the fallback when no refresh happened.
+        age = apt_lists_age_days()
+        if interactive and (age is None or age >= APT_LISTS_STALE_DAYS):
+            _refreshed, refresh_note = _refresh_apt_lists()
+            if refresh_note:
+                notes.append(refresh_note)
+            # Measure again even after a reported failure: apt-get can
+            # refresh some sources and still exit non-zero, and the warning
+            # below would then be wrong.
+            age = apt_lists_age_days()
+        if age is not None and age >= APT_LISTS_STALE_DAYS:
+            notes.append(
+                "The APT package lists were last refreshed "
+                f"{age:.0f} days ago; authorize a package-list refresh "
+                "for a current upgrade list."
+            )
+        # Needrestart (if installed) reports which services need a
+        # restart after the coming upgrades; surfaced as a note.
         try:
             needrestart = shutil.which("needrestart")
             if needrestart:
@@ -652,17 +512,17 @@ def check_available_updates():
                     timeout=90,
                     env_overrides={"LC_ALL": "C", "NEEDRESTART_MODE": "l"},
                 )
-                # Every hint is surfaced, not just the first one: a stale
-                # "reboot required" flag must not hide behind one service
-                # line (F-09).
                 hints = [
                     line.strip()
                     for line in nr_output.splitlines()
                     if line.startswith(("NEEDRESTART-SVC", "NEEDRESTART-KSTA"))
                 ]
-                notes.extend(f"needrestart: {hint}" for hint in hints)
-        except Exception:
-            pass
+                # Surface every distinct hint: stopping at the first one hid
+                # affected services behind it (F-09).
+                for hint in dict.fromkeys(hints):
+                    notes.append(f"needrestart: {hint}")
+        except OSError as error:
+            logger.warning("Could not read needrestart hints: %s", error)
         returncode, output = _run_command_raw(
             [apt_command, "list", "--upgradable"],
             timeout=90,
@@ -728,16 +588,15 @@ def check_available_updates():
                 successful_checks += 1
                 before_count = len(updates)
                 for line in result.stdout.splitlines():
-                    # Requested --columns=application,version,branch,origin:
-                    # split into at most four fields so an origin whose label
-                    # contains a space stays one value, and accept only a
-                    # row that carries at least the application plus one more
-                    # column — a truncated or stray line is skipped instead
-                    # of being read as an update (F-09).
-                    columns = line.split(None, 3)
-                    if len(columns) < 2:
-                        continue
-                    if columns[0].lower() in {
+                    # `flatpak --columns=` output is tab-separated; splitting
+                    # on whitespace shifted fields when a version or remote
+                    # name contained a space (F12 follow-up).
+                    columns = [part.strip() for part in line.split("\t")]
+                    # `--columns=application,version,branch,origin` always
+                    # emits four tab-separated fields; anything shorter is a
+                    # header or a status line such as "No updates." and must
+                    # not become an update entry (F-09).
+                    if len(columns) < 4 or columns[0].lower() in {
                         "application", "name", "id",
                     }:
                         continue
@@ -792,11 +651,10 @@ def check_available_updates():
     else:
         notes.append("Snap is not available on this system.")
 
-    notes.extend((
-        "APT results use the package lists currently cached on this system.",
+    notes.append(
         "AppImages and manual installations are not checked; they do not share a "
-        "standard update source or command.",
-    ))
+        "standard update source or command."
+    )
     # F12: a pending reboot requirement belongs in the update report.
     if Path("/var/run/reboot-required").exists():
         reboot_note = "A system restart is required to complete recent updates."
@@ -898,7 +756,13 @@ def prepare_available_updates(updates):
     return plans, errors
 
 
-def execute_available_updates(updates, output_callback=None):
+CANCELLED_MESSAGE = "Cancelled."
+# An item the batch never began: distinct from one whose group started and
+# was stopped, so a summary can report not-started work honestly.
+NOT_STARTED_MESSAGE = "Not started (cancelled)."
+
+
+def execute_available_updates(updates, output_callback=None, cancel=None):
     """Install selected updates using each package manager's native updater.
 
     S4: the APT group is re-simulated immediately before running and must
@@ -942,6 +806,9 @@ def execute_available_updates(updates, output_callback=None):
         ),
     ):
         package_ids = sorted(package_ids)
+        if cancel is not None and cancel.is_set():
+            failures.append(f"{manager}: cancelled before this group ran.")
+            continue
         if manager == "APT":
             command = shutil.which("apt-get")
             if not command:
@@ -1013,6 +880,9 @@ def execute_available_updates(updates, output_callback=None):
             except (HelperUnavailable, OSError) as error:
                 failures.append(f"{title}: {error}")
                 continue
+            if result.cancelled:
+                failures.append(f"{title}: Cancelled.")
+                continue
             success, output = result.ok, result.message
         else:
             success, output = _run_command_stream(cmd, output_callback)
@@ -1027,715 +897,100 @@ def execute_available_updates(updates, output_callback=None):
 
 
 # ------------------------------------------------------------
-# Batch .deb installation
+# Batch .flatpakref installation
 # ------------------------------------------------------------
 
-class DebInstallReview:
-    def __init__(
-        self,
-        temporary_directory,
-        original_paths,
-        staged_paths,
-        hashes,
-        simulation,
-        summary,
-        package_records=None,
-    ):
-        self._temporary_directory = temporary_directory
-        self.original_paths = original_paths
-        self.staged_paths = staged_paths
-        self.hashes = hashes
-        self.simulation = simulation
-        self.summary = summary
-        # F13/U10: structured per-package facts (fields, maintainer
-        # scripts, setuid files, /etc and /etc/apt paths, systemd units)
-        # consumed by the structured review dialog.
-        self.package_records = list(package_records or [])
-        self._closed = False
-
-    @property
-    def all_warnings(self):
-        """Flattened security warnings across every staged package."""
-        warnings = []
-        for record in self.package_records:
-            for warning in record.get("warnings", []):
-                warnings.append(f"{record.get('name', '?')}: {warning}")
-        return warnings
-
-    def close(self):
-        if self._closed:
-            return
-        self._temporary_directory.cleanup()
-        self._closed = True
-
-    def ensure_staged(self):
-        """Re-create any staged copy that disappeared before installation.
-
-        The review exists to bind the install to exact reviewed bytes. That
-        guarantee survives a vanished staging file as long as the *original*
-        file still hashes to the reviewed value, so the copy is simply made
-        again from those bytes. If the original changed, the review is no
-        longer valid and installation is refused rather than silently
-        proceeding with different content.
-        """
-        missing = [
-            index
-            for index, path in enumerate(self.staged_paths)
-            if not Path(path).is_file()
-        ]
-        if not missing:
-            return
-
-        for index in missing:
-            original = self.original_paths[index]
-            expected = self.hashes[index]
-            digest = hashlib.sha256()
-            try:
-                source_fd = os.open(
-                    original, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                )
-                with os.fdopen(source_fd, "rb") as source:
-                    if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-                        raise OSError("The selected file is no longer a regular file.")
-                    for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                        digest.update(chunk)
-            except OSError as error:
-                raise OSError(
-                    f"The reviewed copy of {Path(original).name} is gone and the "
-                    f"original could not be re-read ({error}). Review the file "
-                    "again."
-                ) from error
-
-            if digest.hexdigest() != expected:
-                raise OSError(
-                    f"The reviewed copy of {Path(original).name} is gone and the "
-                    "original file has changed since the review. Review the "
-                    "file again."
-                )
-
-            destination = Path(self.staged_paths[index])
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-            if hasattr(os, "O_NOFOLLOW"):
-                flags |= os.O_NOFOLLOW
-            destination_fd = os.open(destination, flags, 0o400)
-            try:
-                copy_fd = os.open(
-                    original, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-                )
-                with os.fdopen(copy_fd, "rb") as source, os.fdopen(
-                    destination_fd, "wb"
-                ) as output:
-                    destination_fd = None
-                    for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                        output.write(chunk)
-            finally:
-                if destination_fd is not None:
-                    os.close(destination_fd)
-
-        _log_action(
-            f"DEB_REVIEW_RESTAGED count={len(missing)}"
-        )
-
-    def trash_unchanged_sources(self):
-        results = []
-        for path, expected_hash in zip(self.original_paths, self.hashes, strict=True):
-            digest = hashlib.sha256()
-            try:
-                source_fd = os.open(
-                    path,
-                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
-                )
-                with os.fdopen(source_fd, "rb") as source:
-                    if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-                        raise OSError("The selected file is no longer a regular file.")
-                    for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                        digest.update(chunk)
-            except OSError as error:
-                results.append(
-                    f"Source file kept because it could not be safely checked: "
-                    f"{path} ({error})"
-                )
-                continue
-
-            if digest.hexdigest() != expected_hash:
-                results.append(
-                    f"Source file kept because it changed after review: {path}"
-                )
-                continue
-
-            result = _maybe_delete_source_file(path, True, "")
-            if "Moved installation file to Trash" in result:
-                results.append(f"Moved to Trash: {Path(path).name}")
-            else:
-                results.append(f"{Path(path).name}: {result}")
-        return "\n".join(results)
-
-
-def _deb_review_scratch_dir():
-    """Private scratch space for staged .deb reviews.
-
-    Deliberately not /tmp: system-wide tmpfiles cleaners can remove a staging
-    directory between the review dialog and the install, which turned a valid
-    review into a spurious "no such file" failure. The per-user cache is only
-    ever touched by this user.
-
-    Uses :func:`appector.paths.cache_dir` so XDG_CACHE_HOME is honoured and
-    the legacy cache directory is only reused while it still exists.
-    """
-    root = cache_dir() / "deb-review"
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    home = Path.home().resolve()
-    if root.is_symlink() or not root.resolve().is_relative_to(home):
-        raise OSError(
-            f"Package-review scratch directory is outside the home folder: {root}"
-        )
-    os.chmod(root, 0o700)
-    return root
-
-
-
-# ---------------------------------------------------------------------------
-# Structured review facts (F13/U10)
-# ---------------------------------------------------------------------------
-
-# Members of a .deb's control archive that run with root privileges or
-# otherwise change system behaviour beyond unpacking files.
-MAINTAINER_SCRIPT_NAMES = (
-    "preinst", "postinst", "prerm", "postrm", "config", "triggers",
-)
-
-_REVIEW_CONTENTS_TIMEOUT = 60
-
-
-def _dpkg_deb_control_members(dpkg_deb, path, timeout=_REVIEW_CONTENTS_TIMEOUT):
-    """Names of the control-archive members (./postinst, ./conffiles, ...)."""
-    import subprocess as _subprocess
-
-    try:
-        control_tar = _subprocess.run(
-            [dpkg_deb, "--ctrl-tarfile", str(path)],
-            capture_output=True,
-            timeout=timeout,
-            env={**os.environ, "LC_ALL": "C"},
-        )
-    except (OSError, _subprocess.TimeoutExpired):
-        return []
-    if control_tar.returncode != 0:
-        return []
-    try:
-        listing = _subprocess.run(
-            ["tar", "-t"],
-            input=control_tar.stdout,
-            capture_output=True,
-            timeout=timeout,
-            env={**os.environ, "LC_ALL": "C"},
-        )
-    except (OSError, _subprocess.TimeoutExpired):
-        return []
-    if listing.returncode != 0:
-        return []
-    members = []
-    for line in listing.stdout.decode("utf-8", errors="replace").splitlines():
-        name = line.strip().lstrip("./").strip()
-        if name:
-            members.append(name)
-    return members
-
-
-def _dpkg_deb_contents(dpkg_deb, path, timeout=_REVIEW_CONTENTS_TIMEOUT):
-    """(mode, path) pairs of the data archive, from `dpkg-deb --contents`."""
-    try:
-        result = subprocess.run(
-            [dpkg_deb, "--contents", str(path)],
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=timeout,
-            env={**os.environ, "LC_ALL": "C"},
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return []
-    if result.returncode != 0:
-        return []
-    entries = []
-    # Lines look like:
-    # -rwsr-xr-x root/root 123 2024-01-01 00:00 ./usr/bin/tool
-    for line in result.stdout.splitlines():
-        parts = line.split(None, 5)
-        if len(parts) < 6 or not line.startswith("-"):
-            continue
-        mode = parts[0]
-        entry_path = parts[5].strip()
-        if entry_path.startswith("./"):
-            entry_path = entry_path[2:]
-        entries.append((mode, entry_path))
-    return entries
-
-
-def _security_findings(modes_and_paths):
-    """Security-relevant facts about a package's data files (F13)."""
-    setuid_files = []
-    etc_files = []
-    apt_config_files = []
-    systemd_units = []
-    for mode, entry_path in modes_and_paths:
-        if entry_path.endswith("/"):
-            continue
-        permissions = mode[1:10]
-        if "s" in permissions or "S" in permissions:
-            setuid_files.append(entry_path)
-        if entry_path.startswith("etc/") and not entry_path.endswith("/"):
-            etc_files.append(entry_path)
-            if entry_path.startswith("etc/apt/"):
-                apt_config_files.append(entry_path)
-        if entry_path.startswith("lib/systemd/system/") or entry_path.startswith(
-            "usr/lib/systemd/system/"
-        ):
-            systemd_units.append(entry_path)
-
-    warnings = []
-    if setuid_files:
-        warnings.append(
-            "Installs setuid/setgid programs (run with elevated privileges "
-            "regardless of who starts them): " + ", ".join(setuid_files[:10])
-        )
-    if apt_config_files:
-        warnings.append(
-            "Adds files under /etc/apt (package sources, preferences or "
-            "authentication could be altered): " + ", ".join(apt_config_files[:10])
-        )
-    if etc_files and len(etc_files) > 10:
-        warnings.append(
-            f"Adds {len(etc_files)} configuration files under /etc."
-        )
-    if systemd_units:
-        warnings.append(
-            "Installs systemd units (background services or timers will be "
-            "registered): " + ", ".join(systemd_units[:10])
-        )
-    return {
-        "setuid_files": setuid_files,
-        "etc_files": etc_files,
-        "apt_config_files": apt_config_files,
-        "systemd_units": systemd_units,
-        "warnings": warnings,
-    }
-
-
-def review_deb_batch(paths):
-    """Stage local packages, inspect metadata and simulate their APT transaction."""
-    if not paths:
-        return None, "No .deb files selected."
-
-    originals = []
-    seen = set()
-    for path in paths:
-        source = Path(path).expanduser()
-        if source.suffix.lower() != ".deb":
-            return None, f"Selected file is not a .deb package: {path}"
-        source = source.absolute()
-        if str(source) not in seen:
-            seen.add(str(source))
-            originals.append(source)
-
-    if not originals:
-        return None, "No valid .deb files selected."
-
-    dpkg_deb = shutil.which("dpkg-deb")
-    dpkg = shutil.which("dpkg")
-    apt_get = shutil.which("apt-get")
-    if not dpkg_deb or not dpkg or not apt_get:
-        return None, "dpkg-deb, dpkg, and apt-get are required to review local packages."
-
-    try:
-        temporary_directory = tempfile.TemporaryDirectory(
-            prefix="appector-deb-review-",
-            dir=_deb_review_scratch_dir(),
-        )
-    except OSError as error:
-        return None, f"Could not create private package-review storage: {error}"
-    staged_paths = []
-    hashes = []
-    package_summaries = []
-    package_records = []
-
-    def fail(message):
-        temporary_directory.cleanup()
-        return None, message
-
-    architecture_status, host_architecture = _run_command_raw(
-        [dpkg, "--print-architecture"],
-        timeout=30,
-        env_overrides={"LC_ALL": "C"},
-    )
-    if architecture_status != 0 or not host_architecture:
-        return fail(f"Could not determine the system architecture: {host_architecture}")
-    host_architecture = host_architecture.splitlines()[0].strip()
-
-    for index, source in enumerate(originals):
-        source_fd = None
-        staged_fd = None
-        try:
-            source_fd = os.open(
-                source,
-                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
-            )
-            staged_path = Path(temporary_directory.name) / f"{index:04d}-{source.name}"
-            staged_fd = os.open(
-                staged_path,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                0o600,
-            )
-            digest = hashlib.sha256()
-            with os.fdopen(source_fd, "rb") as source_file:
-                source_fd = None
-                with os.fdopen(staged_fd, "wb") as staged_file:
-                    staged_fd = None
-                    source_mode = os.fstat(source_file.fileno()).st_mode
-                    if not stat.S_ISREG(source_mode):
-                        return fail(f"Selected package is not a regular file: {source}")
-                    for chunk in iter(lambda: source_file.read(1024 * 1024), b""):
-                        digest.update(chunk)
-                        staged_file.write(chunk)
-        except OSError as error:
-            for descriptor in (source_fd, staged_fd):
-                if descriptor is not None:
-                    try:
-                        os.close(descriptor)
-                    except OSError:
-                        pass
-            return fail(f"Could not safely copy selected package {source}: {error}")
-
-        metadata_status, control = _run_command_raw(
-            [dpkg_deb, "--field", str(staged_path)],
-            timeout=60,
-            env_overrides={"LC_ALL": "C"},
-        )
-        if metadata_status != 0:
-            return fail(f"Could not read Debian package metadata for {source.name}:\n{control}")
-
-        metadata = Parser().parsestr(control)
-        package_name = metadata.get("Package", "").strip()
-        version = metadata.get("Version", "").strip()
-        architecture = metadata.get("Architecture", "").strip()
-        if not package_name or not version or not architecture:
-            return fail(
-                f"Package metadata is missing Package, Version, or Architecture: "
-                f"{source.name}"
-            )
-        if architecture not in {"all", host_architecture}:
-            return fail(
-                f"{source.name} is for architecture {architecture}, but this "
-                f"system is {host_architecture}."
-            )
-
-        staged_paths.append(staged_path)
-        hashes.append(digest.hexdigest())
-        control_members = _dpkg_deb_control_members(dpkg_deb, staged_path)
-        maintainer_scripts = sorted(
-            name for name in control_members
-            if name in MAINTAINER_SCRIPT_NAMES or name.startswith("triggers")
-        )
-        conffiles = []
-        if "conffiles" in control_members:
-            try:
-                conf_status, conf_listing = _run_command_raw(
-                    [dpkg_deb, "--info", str(staged_path), "conffiles"],
-                    timeout=30,
-                    env_overrides={"LC_ALL": "C"},
-                )
-                if conf_status == 0:
-                    conffiles = [
-                        line.strip().lstrip("/")
-                        for line in conf_listing.splitlines()
-                        if line.strip() and not line.startswith(" ")
-                    ]
-            except OSError:
-                conffiles = []
-        findings = _security_findings(
-            _dpkg_deb_contents(dpkg_deb, staged_path)
-        )
-        fields = (
-            ("Package", package_name),
-            ("Version", version),
-            ("Architecture", architecture),
-            ("Maintainer", metadata.get("Maintainer", "Not specified").strip()),
-            ("Depends", metadata.get("Depends", "Not specified").strip()),
-            ("Pre-Depends", metadata.get("Pre-Depends", "Not specified").strip()),
-            ("Recommends", metadata.get("Recommends", "Not specified").strip()),
-        )
-        package_summary = "\n".join(f"{label}: {value}" for label, value in fields)
-        description = metadata.get("Description", "").strip().splitlines()
-        if description:
-            package_summary += "\nDescription: " + description[0][:400]
-        try:
-            staged_size = staged_path.stat().st_size
-        except OSError as error:
-            return fail(f"Could not inspect staged package {source.name}: {error}")
-        package_summary += (
-            f"\nFile size: {staged_size} bytes"
-            f"\nSHA-256: {digest.hexdigest()}"
-        )
-        record = {
-            "filename": source.name,
-            "name": package_name,
-            "version": version,
-            "architecture": architecture,
-            "maintainer": metadata.get("Maintainer", "Not specified").strip(),
-            "description": (description[0] if description else ""),
-            "depends": metadata.get("Depends", "").strip(),
-            "pre_depends": metadata.get("Pre-Depends", "").strip(),
-            "recommends": metadata.get("Recommends", "").strip(),
-            "size": staged_size,
-            "sha256": digest.hexdigest(),
-            "maintainer_scripts": maintainer_scripts,
-            "conffiles": conffiles,
-            **findings,
-        }
-        if maintainer_scripts:
-            record["warnings"].insert(
-                0,
-                "Contains maintainer scripts that run as root during install or "
-                "removal: " + ", ".join(maintainer_scripts),
-            )
-        package_records.append(record)
-        package_summaries.append(package_summary)
-        try:
-            os.chmod(staged_path, 0o400)
-        except OSError as error:
-            return fail(
-                f"Could not protect staged package {source.name} from normal "
-                f"writes: {error}"
-            )
-
-    simulation_status, simulation = _run_command_raw(
-        [
-            apt_get,
-            "--simulate",
-            "install",
-            *(str(path) for path in staged_paths),
-        ],
-        timeout=120,
-        env_overrides={"LC_ALL": "C"},
-    )
-    if simulation_status != 0:
-        return fail(
-            "APT could not produce a transaction preview. Installation is blocked "
-            "until a preview can be shown:\n" + simulation
-        )
-
-    summary = (
-        "\n\n".join(package_summaries)
-        + "\n\nAPT transaction simulation (no changes made):\n"
-        + (simulation[:12000] or "APT reported no transaction details.")
-    )
-    if len(simulation) > 12000:
-        summary += "\n\n[APT output truncated for display.]"
-
-    return (
-        DebInstallReview(
-            temporary_directory,
-            [str(path) for path in originals],
-            staged_paths,
-            hashes,
-            simulation,
-            summary,
-            package_records,
-        ),
-        "",
-    )
-
-
-def install_deb_batch(
+def install_flatpak_ref_batch(
     paths,
+    user_install: bool = True,
     output_callback=None,
-    delete_source=False,
-    review=None,
+    delete_source: bool = False,
+    reviewed_fields_by_path=None,
+    staged_by_path=None,
 ):
     """
-    Installs multiple local .deb files using one apt-get transaction.
+    Installs multiple .flatpakref files sequentially.
 
     Returns:
         success: bool
         message: str
+        number of resolved files (installed or already installed): int
     """
 
     if not paths:
-        return False, "No .deb files selected."
+        return True, "Installed (0): none\nAlready installed (0): none\nFailed (0): none", 0
 
-    if review is None:
-        return False, "A package metadata and transaction review is required."
+    total = len(paths)
+    installed = []
+    already_installed = []
+    failures = []
+    success_count = 0
+    source_file_results = []
 
-    staged_paths = [Path(path).absolute() for path in paths]
-    if staged_paths != [Path(path).absolute() for path in review.staged_paths]:
-        return False, "Selected Debian packages no longer match the reviewed files."
-
-    # The staging area can be swept away between the review dialog and this
-    # call. Re-create it from the reviewed bytes rather than failing with a
-    # bare "no such file"; this refuses if the original has changed, so the
-    # review's guarantee is unchanged.
-    try:
-        review.ensure_staged()
-    except OSError as error:
-        return False, (
-            "The reviewed copy of the selected package is no longer "
-            f"available. No package was installed.\n\n{error}"
-        )
-
-    for path, expected_hash in zip(staged_paths, review.hashes, strict=True):
-        digest = hashlib.sha256()
-        package_fd = None
-        try:
-            package_fd = os.open(
-                path,
-                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
-            )
-            with os.fdopen(package_fd, "rb") as package_file:
-                package_fd = None
-                if not stat.S_ISREG(os.fstat(package_file.fileno()).st_mode):
-                    return False, (
-                        f"Reviewed package is no longer a regular file: "
-                        f"{path.name}."
-                    )
-                for chunk in iter(lambda: package_file.read(1024 * 1024), b""):
-                    digest.update(chunk)
-        except OSError as error:
-            return False, f"Could not verify reviewed package {path.name}: {error}"
-        finally:
-            if package_fd is not None:
-                os.close(package_fd)
-        if digest.hexdigest() != expected_hash:
-            return False, (
-                f"Reviewed package changed before installation: {path.name}. "
-                "Review the package again."
-            )
-
-    deb_paths = []
-    invalid_paths = []
-    seen = set()
-
-    for path in paths:
+    for index, path in enumerate(paths, start=1):
         p = Path(path).expanduser()
+        name = p.name
 
-        if not p.is_file() or p.suffix.lower() != ".deb":
-            invalid_paths.append(str(path))
-            continue
+        if output_callback:
+            output_callback(f"[{index}/{total}] Installing {name}…")
 
-        if p in seen:
-            continue
+        absolute_key = str(Path(p).expanduser().absolute())
+        reviewed = (reviewed_fields_by_path or {}).get(absolute_key)
+        was_installed = flatpakref_installed(p, user_install, reviewed)
 
-        seen.add(p)
-        deb_paths.append(p)
-
-    if invalid_paths:
-        return False, (
-            "The following selected files are not valid .deb packages:\n\n"
-            + "\n".join(invalid_paths)
+        success, message = install_flatpak_ref_file(
+            str(p),
+            user_install,
+            output_callback,
+            delete_source,
+            reviewed_fields=reviewed,
+            staged=(staged_by_path or {}).get(absolute_key),
         )
 
-    if not deb_paths:
-        return False, "No valid .deb files selected."
+        if success:
+            success_count += 1
+            if was_installed:
+                already_installed.append(name)
+                result = "ALREADY INSTALLED"
+            else:
+                installed.append(name)
+                result = "INSTALLED"
+            if delete_source and message:
+                for line in message.splitlines():
+                    if (
+                        "Moved installation file to Trash" in line
+                        or "Could not move installation file to Trash" in line
+                    ):
+                        source_file_results.append(f"{name}: {line}")
+                        break
+        else:
+            first_line = (message or "").splitlines()[0] if message else "Installation failed"
+            failures.append(f"{name}: {first_line}")
+            result = "FAILED"
 
-    apt_get_command = shutil.which("apt-get") or "/usr/bin/apt-get"
-    simulation_status, simulation = _run_command_raw(
-        [
-            apt_get_command,
-            "--simulate",
-            "install",
-            "--",
-            *(str(path) for path in deb_paths),
-        ],
-        timeout=120,
-        env_overrides={"LC_ALL": "C"},
-    )
-    if simulation_status != 0:
-        return False, (
-            "APT could not re-check the transaction after confirmation. "
-            "No package was installed:\n" + simulation
-        )
-    if simulation != review.simulation:
-        return False, (
-            "The APT transaction changed after you reviewed it. No package was "
-            "installed; select the files again to review the updated plan."
-        )
+        if output_callback:
+            output_callback(f"[{index}/{total}] {result} {name}")
 
-    # Re-hash after the second simulation: the staged files could have been
-    # swapped between the first hash check and the simulation above. Checking
-    # again here closes the window before the privileged install runs.
-    for path, expected_hash in zip(staged_paths, review.hashes, strict=True):
-        digest = hashlib.sha256()
-        package_fd = None
-        try:
-            package_fd = os.open(
-                path,
-                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
-            )
-            with os.fdopen(package_fd, "rb") as package_file:
-                package_fd = None
-                if not stat.S_ISREG(os.fstat(package_file.fileno()).st_mode):
-                    return False, (
-                        "Reviewed package is no longer a regular file: "
-                        f"{path.name}."
-                    )
-                for chunk in iter(lambda: package_file.read(1024 * 1024), b""):
-                    digest.update(chunk)
-        except OSError as error:
-            return False, f"Could not verify reviewed package {path.name}: {error}"
-        finally:
-            if package_fd is not None:
-                os.close(package_fd)
-        if digest.hexdigest() != expected_hash:
-            return False, (
-                f"Reviewed package changed before installation: {path.name}. "
-                "Review the package again."
-            )
+    summary = _format_flatpak_batch_summary(installed, already_installed, failures)
 
-    # S1: the privileged install runs through the helper, which copies
-    # each reviewed file into root-owned staging *while hashing it* and
-    # installs only the copies — root never opens a user-writable path
-    # after verification.
-    helper_files = [
-        {"path": str(path), "sha256": expected_hash}
-        for path, expected_hash in zip(staged_paths, review.hashes, strict=True)
-    ]
+    if source_file_results:
+        summary += "\n\nSource file cleanup:\n" + "\n".join(source_file_results[:20])
 
-    _log_action(
-        "DEB_BATCH_INSTALL_START helper=install-deb "
-        f"files={len(helper_files)}"
-    )
-
-    try:
-        result = helper_client.install_deb(helper_files, output_callback)
-    except HelperUnavailable as error:
-        return False, f"{error}"
-    except OSError as error:
-        return False, f"Could not start the privileged installer: {error}"
-
-    success = result.ok
-    message = result.message or ("Installed." if success else "Installation failed.")
-
-    if success:
-        if delete_source:
-            results = review.trash_unchanged_sources()
-            if results:
-                message += "\n\n" + results
-
-        _log_action(f"DEB_BATCH_INSTALL_SUCCESS count={len(deb_paths)}")
-    else:
-        _log_action(f"DEB_BATCH_INSTALL_FAILED error={message}")
-
-    return success, message
-
-
+    return not failures, summary, success_count
 # ------------------------------------------------------------
 # Single non-APT removal
 # ------------------------------------------------------------
 
-def execute_removal(app):
+def execute_removal(app, cancel=None):
     """
     Used mostly for AppImage removal and some non-batch cases.
+
+    ``cancel`` is checked before each file is unlinked; a stopped removal
+    reports the files it already removed instead of claiming success.
     """
+
+    def cancelled():
+        return cancel is not None and cancel.is_set()
 
     key = app_key(app)
     manager = getattr(app, "manager", "")
@@ -1822,6 +1077,18 @@ def execute_removal(app):
             removed = []
             try:
                 for path in validated_paths:
+                    if cancelled():
+                        message = (
+                            "Cancelled before every file was removed.\n\n"
+                            "Removed files:\n" + "\n".join(removed)
+                            if removed
+                            else "Cancelled."
+                        )
+                        _log_action(
+                            f"REMOVE_CANCELLED {key} manager=AppImage "
+                            f"removed={len(removed)}"
+                        )
+                        return False, message
                     path.unlink()
                     removed.append(str(path))
             except OSError as error:
@@ -1861,6 +1128,10 @@ def execute_removal(app):
             _log_action(f"REMOVE_FAILED {key} manager=AppImage reason=file-not-found")
             return False, message
 
+        if cancelled():
+            _log_action(f"REMOVE_CANCELLED {key} manager=AppImage removed=0")
+            return False, "Cancelled."
+
         cmd_preview = f"rm {shlex.quote(str(path))}"
         _log_action(f"REMOVE_START {key} manager=AppImage cmd={cmd_preview}")
 
@@ -1869,10 +1140,68 @@ def execute_removal(app):
             message = f"Deleted:\n{path}"
             _log_action(f"REMOVE_SUCCESS {key} manager=AppImage")
             return True, message
-        except Exception as e:
+        except OSError as e:
             message = str(e)
             _log_action(f"REMOVE_FAILED {key} manager=AppImage error={message}")
             return False, message
+
+    if manager == "Flatpak":
+        # Fresh-eyes review: the single-item path now actually invokes
+        # flatpak, so it needs the same reference validation as the batch
+        # path instead of trusting the scanner's package_id.
+        if not _is_safe_package_id(package_id):
+            _log_action(
+                f"REMOVE_BLOCKED {key} manager=Flatpak reason=unsafe-package-id"
+            )
+            return False, "Unsafe or invalid Flatpak package ID."
+        if cancelled():
+            _log_action(f"REMOVE_CANCELLED {key} manager=Flatpak removed=0")
+            return False, "Cancelled."
+        installation = str(getattr(app, "installation", "") or "").strip()
+        if installation.lower() in {"", "user"}:
+            executable = shutil.which("flatpak")
+            if not executable:
+                return False, "flatpak command not found."
+            _log_action(f"REMOVE_START {key} manager=Flatpak scope=user")
+            try:
+                returncode, output = _run_command_raw(
+                    [executable, "uninstall", "-y", "--user", "--", package_id],
+                    timeout=300,
+                    cancel=cancel,
+                )
+            except OSError as error:
+                _log_action(f"REMOVE_FAILED {key} manager=Flatpak error={error}")
+                return False, str(error)
+            if returncode == 130 and "Command was cancelled." in output:
+                _log_action(f"REMOVE_CANCELLED {key} manager=Flatpak")
+                return False, "Cancelled."
+            if returncode == 0:
+                _log_action(f"REMOVE_SUCCESS {key} manager=Flatpak scope=user")
+                return True, output or "Removed."
+            _log_action(f"REMOVE_FAILED {key} manager=Flatpak")
+            return False, output or "Flatpak removal failed."
+
+        # A system installation is removed through the named helper action,
+        # which re-validates the reference as root.
+        try:
+            result = helper_client.remove_flatpak_system(
+                [package_id],
+                installation=installation,
+                output_callback=None,
+                cancel=cancel,
+            )
+        except HelperUnavailable as error:
+            return False, str(error)
+        except OSError as error:
+            return False, f"Could not start the privileged helper: {error}"
+        if getattr(result, "cancelled", False):
+            _log_action(f"REMOVE_CANCELLED {key} manager=Flatpak scope=system")
+            return False, result.message or "Cancelled."
+        if result.ok:
+            _log_action(f"REMOVE_SUCCESS {key} manager=Flatpak scope=system")
+            return True, result.message or "Removed."
+        _log_action(f"REMOVE_FAILED {key} manager=Flatpak scope=system")
+        return False, result.message or "Flatpak removal failed."
 
     if manager == "Manual":
         paths = _manual_removal_paths(app)
@@ -1931,6 +1260,23 @@ def execute_removal(app):
             removed = []
             failures = []
             for value in validated_paths:
+                if cancelled():
+                    if not removed and not failures:
+                        message = "Cancelled."
+                    else:
+                        sections = [
+                            "Cancelled before every file was removed."
+                        ]
+                        if removed:
+                            sections.append("Removed:\n" + "\n".join(removed))
+                        if failures:
+                            sections.append("Failed:\n" + "\n".join(failures))
+                        message = "\n\n".join(sections)
+                    _log_action(
+                        f"REMOVE_CANCELLED {key} manager=Manual "
+                        f"removed={len(removed)}"
+                    )
+                    return False, message
                 try:
                     Path(value).unlink()
                     removed.append(value)
@@ -2229,7 +1575,7 @@ def prepare_apt_removal(app, purge=False):
     return True, message, plan, "\n".join(warnings)
 
 
-def execute_apt_removal(app, purge=False, plan=None):
+def execute_apt_removal(app, purge=False, plan=None, cancel=None):
     """Execute an APT removal that the user confirmed via `prepare_apt_removal`.
 
     S4: the confirmed :class:`Plan` is mandatory. The removal is re-simulated
@@ -2265,6 +1611,13 @@ def execute_apt_removal(app, purge=False, plan=None):
         _log_action(f"APT_REMOVE_BLOCKED {key} reason=plan-mismatch")
         return False, plan_message
 
+    # UX-1: do not authenticate a removal that is already known to fail on
+    # the lock; the probe is advisory and the helper still re-checks.
+    busy = running_package_manager()
+    if busy:
+        _log_action(f"APT_REMOVE_BLOCKED {key} reason=package-manager-busy")
+        return False, apt_lock_busy_message(busy)
+
     # S6: the removal runs through the privileged helper, which
     # re-validates the plan and the policy as root. A purge's conffile
     # backup is made there too, as root (S9).
@@ -2276,6 +1629,7 @@ def execute_apt_removal(app, purge=False, plan=None):
             plan=plan,
             purge=purge,
             output_callback=None,
+            cancel=cancel,
         )
     except HelperUnavailable as error:
         return False, f"{error}"
@@ -2296,6 +1650,8 @@ def execute_apt_removal(app, purge=False, plan=None):
         if backup_note:
             message = f"{message}\n\n{backup_note}"
     else:
+        if _apt_lock_is_held(message):
+            message = apt_lock_busy_message("the dpkg lock was held")
         _log_action(f"APT_REMOVE_FAILED {key} error={message}")
         if backup_note:
             message = f"{message}\n\n{backup_note}"
@@ -2528,7 +1884,7 @@ def prepare_apt_batch_preview(apps, purge=False):
 # ------------------------------------------------------------
 
 def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=None,
-                          cancel_token=None):
+                          cancel=None):
 
     """
     Batch removal designed to reduce repeated privilege prompts.
@@ -2554,6 +1910,17 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
     apps = list(apps)
 
     results_by_key = {}
+
+    def cancel_requested():
+        return cancel is not None and cancel.is_set()
+
+    def mark_not_started(app):
+        results_by_key[result_key(app)] = (False, NOT_STARTED_MESSAGE)
+
+    def result_key(app):
+        """F-02: one result per installation, not only per package ID."""
+        installation = str(getattr(app, "installation", "") or "").strip()
+        return (app_key(app), installation)
 
     manual_apps = []
     appimages = []
@@ -2593,15 +1960,6 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
     # runs (every APT item blocked, for example).
     progress_state = {"current": 0, "total": 0}
 
-    def _is_cancelled():
-        """Return True if the caller has signalled cancellation."""
-        return cancel_token is not None and cancel_token.cancelled
-
-    # The cancel_event is passed to helper_client so it can kill the
-    # helper's process group directly.  We derive it from the token so
-    # the same threading.Event is reused (CancelToken.event).
-    _cancel_event = cancel_token.event if cancel_token is not None else None
-
     def report(message, reserve=False):
         if reserve:
             progress_state["total"] += 1
@@ -2617,41 +1975,48 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
             )
 
     for app in manual_apps:
-        if _is_cancelled():
-            break
+        if cancel_requested():
+            mark_not_started(app)
+            continue
         name = getattr(app, "name", "Manual app")
         report(f"Removing {name}…")
         success, message = execute_removal(app)
-        results_by_key[app_key(app)] = (success, message)
+        results_by_key[result_key(app)] = (success, message)
 
     # ------------------------------------------------------------
     # AppImage removals
     # ------------------------------------------------------------
     for app in appimages:
-        if _is_cancelled():
-            break
+        if cancel_requested():
+            mark_not_started(app)
+            continue
         name = getattr(app, "name", "AppImage")
         report(f"Removing {name}…")
 
         success, message = execute_removal(app)
-        results_by_key[app_key(app)] = (success, message)
+        results_by_key[result_key(app)] = (success, message)
 
     # ------------------------------------------------------------
     # User Flatpak removals (no privilege, one command per app)
     # ------------------------------------------------------------
-    if user_flatpaks and not _is_cancelled():
+    if user_flatpaks:
         report(f"Removing {len(user_flatpaks)} Flatpak app(s)…")
 
         for app in user_flatpaks:
+            if cancel_requested():
+                mark_not_started(app)
+                continue
             package_id = getattr(app, "package_id", "") or ""
+            # F-01: mirror the system branch's safety gate. The user-scope
+            # branch previously trusted the preview entirely.
             if is_blocked(app):
-                results_by_key[app_key(app)] = (
+                results_by_key[result_key(app)] = (
                     False,
                     "Blocked by safety policy.",
                 )
                 continue
             if not _is_safe_package_id(package_id):
-                results_by_key[app_key(app)] = (
+                results_by_key[result_key(app)] = (
                     False,
                     "Unsafe or invalid Flatpak package ID.",
                 )
@@ -2670,7 +2035,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
             ]
             returncode, output = _run_command_raw(cmd, timeout=300)
             success = returncode == 0
-            results_by_key[app_key(app)] = (
+            results_by_key[result_key(app)] = (
                 success,
                 output if success else (
                     output or "Flatpak removal failed."
@@ -2683,6 +2048,11 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
     apt_valid_apps = []
     apt_ids = []
 
+    if apts and cancel_requested():
+        for app in apts:
+            mark_not_started(app)
+        apts = []
+
     if apts:
         report("Checking APT dependencies…", reserve=True)
 
@@ -2690,14 +2060,14 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
             package_id = getattr(app, "package_id", "") or ""
 
             if is_blocked(app):
-                results_by_key[app_key(app)] = (
+                results_by_key[result_key(app)] = (
                     False,
                     "Blocked by safety policy.",
                 )
                 continue
 
             if not _is_safe_package_id(package_id):
-                results_by_key[app_key(app)] = (
+                results_by_key[result_key(app)] = (
                     False,
                     "Unsafe or invalid APT package ID.",
                 )
@@ -2711,7 +2081,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
 
             if not sim_success:
                 for app in apt_valid_apps:
-                    results_by_key[app_key(app)] = (
+                    results_by_key[result_key(app)] = (
                         False,
                         sim_output if sim_output else "APT simulation failed.",
                     )
@@ -2727,7 +2097,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
 
                 if not plan_ok:
                     for app in apt_valid_apps:
-                        results_by_key[app_key(app)] = (False, plan_message)
+                        results_by_key[result_key(app)] = (False, plan_message)
 
                     apt_valid_apps = []
                     apt_ids = []
@@ -2747,7 +2117,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
 
     if snaps and not snap_exe:
         for app in snaps:
-            results_by_key[app_key(app)] = (
+            results_by_key[result_key(app)] = (
                 False,
                 "snap command not found.",
             )
@@ -2757,14 +2127,14 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
             package_id = getattr(app, "package_id", "") or ""
 
             if not _is_safe_package_id(package_id):
-                results_by_key[app_key(app)] = (
+                results_by_key[result_key(app)] = (
                     False,
                     "Unsafe or invalid Snap package ID.",
                 )
                 continue
 
             if is_blocked(app):
-                results_by_key[app_key(app)] = (
+                results_by_key[result_key(app)] = (
                     False,
                     "Blocked by safety policy.",
                 )
@@ -2776,7 +2146,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
 
     if system_flatpaks and not flatpak_exe:
         for app in system_flatpaks:
-            results_by_key[app_key(app)] = (
+            results_by_key[result_key(app)] = (
                 False,
                 "flatpak command not found.",
             )
@@ -2786,14 +2156,14 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
             package_id = getattr(app, "package_id", "") or ""
 
             if not _is_safe_package_id(package_id):
-                results_by_key[app_key(app)] = (
+                results_by_key[result_key(app)] = (
                     False,
                     "Unsafe or invalid Flatpak package ID.",
                 )
                 continue
 
             if is_blocked(app):
-                results_by_key[app_key(app)] = (
+                results_by_key[result_key(app)] = (
                     False,
                     "Blocked by safety policy.",
                 )
@@ -2805,7 +2175,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
 
     if apt_valid_apps and not apt_get_exe:
         for app in apt_valid_apps:
-            results_by_key[app_key(app)] = (
+            results_by_key[result_key(app)] = (
                 False,
                 "apt-get command not found.",
             )
@@ -2820,7 +2190,11 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
                 ("APT", getattr(app, "package_id", "") or "")
             )
 
-    if (snap_ids or system_flatpak_ids or apt_ids) and not _is_cancelled():
+    if cancel_requested():
+        for app in privileged_apps:
+            mark_not_started(app)
+
+    if snap_ids or system_flatpak_ids or apt_ids:
         report("Removing apps with administrator privileges…", reserve=True)
 
         # S9: the conffile backup for a batch purge is made inside the
@@ -2832,32 +2206,36 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
         # gone. Failures are isolated per group.
         def fail_group(apps, message):
             for app in apps:
-                results_by_key[app_key(app)] = (False, message)
+                results_by_key[result_key(app)] = (False, message)
 
-        if snap_ids:
+        if snap_ids and not cancel_requested():
             try:
                 result = helper_client.remove_snap(
-                    snap_ids, output_callback=None, cancel=_cancel_event
+                    snap_ids, output_callback=None, cancel=cancel
                 )
                 snap_message = result.message or (
                     "Removed." if result.ok else "Snap removal failed."
                 )
                 for app in snaps:
-                    if app_key(app) not in results_by_key:
-                        results_by_key[app_key(app)] = (result.ok, snap_message)
+                    if result_key(app) not in results_by_key:
+                        cancelled = getattr(result, "cancelled", False)
+                        results_by_key[result_key(app)] = (
+                            False if cancelled else result.ok,
+                            CANCELLED_MESSAGE if cancelled else snap_message,
+                        )
             except (HelperUnavailable, OSError) as error:
                 fail_group(
-                    [app for app in snaps if app_key(app) not in results_by_key],
+                    [app for app in snaps if result_key(app) not in results_by_key],
                     str(error),
                 )
 
-        if system_flatpak_ids:
+        if system_flatpak_ids and not cancel_requested():
             # Group by installation: refs live in specific system
             # installations, and collapsing mixed selections onto the
             # default one would uninstall from the wrong place (or fail).
             flatpak_groups = {}
             for app in system_flatpaks:
-                if app_key(app) in results_by_key:
+                if result_key(app) in results_by_key:
                     continue  # already blocked or failed individually
                 installation = str(
                     getattr(app, "installation", "") or ""
@@ -2872,20 +2250,26 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
                         group_ids,
                         installation=installation or None,
                         output_callback=None,
-                        cancel=_cancel_event,
+                        cancel=cancel,
                     )
                     flatpak_message = result.message or (
                         "Removed." if result.ok else "Flatpak removal failed."
                     )
+                    cancelled = getattr(result, "cancelled", False)
                     for app in group_apps:
-                        results_by_key[app_key(app)] = (
-                            result.ok,
-                            flatpak_message,
+                        results_by_key[result_key(app)] = (
+                            False if cancelled else result.ok,
+                            CANCELLED_MESSAGE if cancelled else flatpak_message,
                         )
                 except (HelperUnavailable, OSError) as error:
                     fail_group(group_apps, str(error))
 
-        if apt_ids and apt_plan is None:
+        busy = running_package_manager() if apt_ids else None
+        if apt_ids and cancel_requested():
+            fail_group(apt_valid_apps, NOT_STARTED_MESSAGE)
+        elif apt_ids and busy:
+            fail_group(apt_valid_apps, apt_lock_busy_message(busy))
+        elif apt_ids and apt_plan is None:
             # Never fabricate a plan from the live simulation: consent must
             # bind to the preview the user actually confirmed (S4). The
             # gate above usually catches this earlier.
@@ -2897,59 +2281,77 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
                     plan=apt_plan,
                     purge=purge,
                     output_callback=None,
-                    cancel=_cancel_event,
+                    cancel=cancel,
                 )
-                apt_message = result.message or (
-                    "Removed." if result.ok else "APT removal failed."
-                )
-                events_note = ""
-                for event in result.events:
-                    if event.get("type") == "backup":
-                        events_note = _purge_backup_note(
-                            event.get("path"), int(event.get("files", 0) or 0)
-                        )
-                if events_note:
-                    apt_message = f"{apt_message}\n\n{events_note}"
-                for app in apt_valid_apps:
-                    if app_key(app) not in results_by_key:
-                        results_by_key[app_key(app)] = (result.ok, apt_message)
+                if getattr(result, "cancelled", False):
+                    fail_group(apt_valid_apps, CANCELLED_MESSAGE)
+                else:
+                    apt_message = result.message or (
+                        "Removed." if result.ok else "APT removal failed."
+                    )
+                    if not result.ok and _apt_lock_is_held(apt_message):
+                        apt_message = apt_lock_busy_message("the dpkg lock was held")
+                    events_note = ""
+                    for event in result.events:
+                        if event.get("type") == "backup":
+                            events_note = _purge_backup_note(
+                                event.get("path"), int(event.get("files", 0) or 0)
+                            )
+                    if events_note:
+                        apt_message = f"{apt_message}\n\n{events_note}"
+                    for app in apt_valid_apps:
+                        if result_key(app) not in results_by_key:
+                            results_by_key[result_key(app)] = (result.ok, apt_message)
             except (HelperUnavailable, OSError) as error:
                 fail_group(
                     [app for app in apt_valid_apps
-                     if app_key(app) not in results_by_key],
+                     if result_key(app) not in results_by_key],
                     str(error),
                 )
 
+    # Fresh-eyes fix: a cancel that arrives mid-group can leave a later
+    # group unvisited, and an app with no result would otherwise be
+    # reported as a failure. Anything that never got a result was never
+    # started, so say that.
+    if cancel_requested():
+        for app in apps:
+            if result_key(app) not in results_by_key:
+                mark_not_started(app)
+
     # ------------------------------------------------------------
-    # Preserve original order; mark not-started items when cancelled
+    # Preserve original order
     # ------------------------------------------------------------
-    was_cancelled = _is_cancelled()
     results = []
 
     for app in apps:
-        key = app_key(app)
-        if key in results_by_key:
-            success, message = results_by_key[key]
-        elif was_cancelled:
-            success, message = False, "Not started (cancelled)."
-        else:
-            success, message = False, "No removal result."
+        key = result_key(app)
+
+        success, message = results_by_key.get(
+            key,
+            (False, "No removal result."),
+        )
 
         results.append((app, success, message))
 
     success_count = sum(1 for _, success, _ in results if success)
-    not_started = sum(
-        1 for _, _, msg in results if msg == "Not started (cancelled)."
+    not_started_count = sum(
+        1
+        for _, success, message in results
+        if not success and (message or "").startswith(NOT_STARTED_MESSAGE)
     )
-    failed_count = len(results) - success_count - not_started
+    cancelled_count = sum(
+        1
+        for _, success, message in results
+        if not success and (message or "").startswith(CANCELLED_MESSAGE)
+    )
+    failed_count = len(results) - success_count - cancelled_count - not_started_count
 
-    if was_cancelled:
+    summary = f"{success_count} removed, {failed_count} failed."
+    if cancelled_count or not_started_count:
         summary = (
             f"{success_count} removed, {failed_count} failed, "
-            f"{not_started} not started (cancelled)."
+            f"{cancelled_count} cancelled, {not_started_count} not started."
         )
-    else:
-        summary = f"{success_count} removed, {failed_count} failed."
 
     _log_action(f"BATCH_REMOVAL_FINISHED {summary}")
 
@@ -3009,11 +2411,12 @@ def get_apt_autoremove_preview():
         )
         return True, packages, space_freed, output, plan
 
-    except Exception as e:
+    except OSError as e:
+        logger.warning("apt-get autoremove simulation failed: %s", e)
         return False, [], "", str(e), None
 
 
-def execute_apt_autoremove(output_callback=None, plan=None):
+def execute_apt_autoremove(output_callback=None, plan=None, cancel=None):
     """
     Executes apt-get autoremove with pkexec.
 
@@ -3046,12 +2449,16 @@ def execute_apt_autoremove(output_callback=None, plan=None):
     _log_action("APT_AUTOREMOVE_START helper=apt-autoremove")
     try:
         result = helper_client.apt_autoremove(
-            plan, output_callback=output_callback
+            plan, output_callback=output_callback, cancel=cancel
         )
     except HelperUnavailable as error:
         return False, f"{error}"
     except OSError as error:
         return False, f"Could not start the privileged helper: {error}"
+    if result.cancelled:
+        _log_action("APT_AUTOREMOVE_CANCELLED")
+        return False, result.message or "Cancelled."
+
     success = result.ok
     message = result.message or ("Autoremove finished." if success else "Autoremove failed.")
     if success:

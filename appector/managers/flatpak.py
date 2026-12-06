@@ -8,12 +8,15 @@ callers; new Flatpak code belongs here.
 
 from __future__ import annotations
 
+import hashlib
+import logging
 import os
 import re
 import shlex
 import shutil
-from functools import lru_cache
 import subprocess
+import tempfile
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -21,6 +24,7 @@ from urllib.parse import urlsplit
 # actions.py; importing them here would create a cycle (actions imports
 # this module for the re-exports), so they are resolved lazily at the
 # call sites that need them.
+from .. import helper_client
 from .._proc import _log_action, _run_command_stream
 from ..paths import state_dir  # noqa: F401  (kept for callers patching paths)
 
@@ -32,10 +36,20 @@ FLATPAK_PROMPT_RE = re.compile(
 FLATHUB_REMOTE_NAME = "flathub"
 FLATHUB_REMOTE_URL = "https://dl.flathub.org/repo/"
 
+# G-01: the install dialog asks whether Flathub exists on every keystroke,
+# and each answer used to spawn `flatpak remotes`. A short cache keeps typing
+# off the subprocess path; adding the remote invalidates it.
+_FLATHUB_REMOTE_CACHE_TTL = 30.0
+_flathub_remote_cache: dict[bool, tuple[float, bool]] = {}
+
+
+def invalidate_flathub_remote_cache() -> None:
+    _flathub_remote_cache.clear()
+
 
 def _maybe_delete_source_file(path, delete_source, message):
     """Lazy re-export to avoid a circular import with actions."""
-    from ..actions import _maybe_delete_source_file as _impl
+    from .shared import _maybe_delete_source_file as _impl
 
     return _impl(path, delete_source, message)
 
@@ -97,17 +111,31 @@ def get_flatpak_remotes(user_install: bool = True):
         return []
 
 
-@lru_cache(maxsize=4)
 def flathub_remote_exists(user_install: bool = True) -> bool:
     """
     Checks whether the Flathub remote exists in the selected scope.
+
+    The answer is cached briefly (G-01): the caller is a per-keystroke dialog
+    update, so it must not run a subprocess every time.
     """
 
+    key = bool(user_install)
+    now = time.monotonic()
+    cached = _flathub_remote_cache.get(key)
+    if cached is not None and now - cached[0] < _FLATHUB_REMOTE_CACHE_TTL:
+        return cached[1]
+
     try:
-        remotes = get_flatpak_remotes(user_install)
-        return FLATHUB_REMOTE_NAME in remotes
-    except Exception:
-        return False
+        exists = FLATHUB_REMOTE_NAME in get_flatpak_remotes(key)
+    except (OSError, ValueError) as error:
+        # Unknown state is reported as "not added" so the dialog offers the
+        # add button; the log keeps the reason for the failure.
+        logging.getLogger(__name__).warning(
+            "Could not read the Flatpak remotes: %s", error
+        )
+        exists = False
+    _flathub_remote_cache[key] = (now, exists)
+    return exists
 
 
 def add_flathub_remote(user_install: bool = True):
@@ -156,7 +184,7 @@ def add_flathub_remote(user_install: bool = True):
 
     if success:
         _log_action(f"FLATHUB_ADD_SUCCESS scope={scope}")
-        flathub_remote_exists.cache_clear()
+        invalidate_flathub_remote_cache()
     else:
         _log_action(f"FLATHUB_ADD_FAILED scope={scope} error={message}")
 
@@ -214,15 +242,20 @@ def _flatpak_install_command(
     return cmd, None
 
 
-def _flatpak_is_installed(app_id: str, user_install: bool) -> bool:
-    """Locale-independent installed pre-check via `flatpak info` (F11)."""
+def _flatpak_is_installed(app_id: str, user_install: bool, runtime: bool = False) -> bool:
+    """Locale-independent installed pre-check via `flatpak info` (F11, F-08).
+
+    This is the only authority for "already installed": success is the
+    command's exit code, never the wording of install output.
+    """
     flatpak_command = shutil.which("flatpak")
     if not flatpak_command:
         return False
     scope = "--user" if user_install else "--system"
+    kind = "--runtime" if runtime else "--app"
     try:
         result = subprocess.run(
-            [flatpak_command, "info", "--app", scope, app_id],
+            [flatpak_command, "info", kind, scope, app_id],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -270,19 +303,11 @@ def install_flatpak_app_id(app_id: str, user_install: bool = True, output_callba
 
     _log_action(f"FLATPAK_INSTALL_START cmd={shlex.join(cmd)}")
 
-    def filtered_output(line):
-        if output_callback and "already installed" not in line.lower():
-            output_callback(line)
-
-    success, message = _run_command_stream(cmd, filtered_output if output_callback else None)
-
-    if not success and _flatpak_is_installed(app_id, user_install):
-        # F-08: the verdict comes from `flatpak info`'s exit code, not from
-        # wording in the install output. This only fires when the app is
-        # verifiably present now (e.g. it was installed between our pre-check
-        # and this run); a genuine failure stays a failure.
-        _log_action(f"FLATPAK_INSTALL_ALREADY_INSTALLED app_id={app_id}")
-        return True, f"Already installed: {app_id}"
+    # F-08: the exit code decides. A non-zero run stays a failure even when
+    # its output mentions "already installed"; the pre-check above is what
+    # recognizes an existing install. That keeps the result independent of
+    # flatpak's (localized) wording.
+    success, message = _run_command_stream(cmd, output_callback)
 
     if success:
         _log_action(f"FLATPAK_INSTALL_SUCCESS app_id={app_id}")
@@ -300,10 +325,6 @@ def install_flatpak_app_id(app_id: str, user_install: bool = True, output_callba
         _log_action(f"FLATPAK_INSTALL_FAILED app_id={app_id} error={message}")
 
     return success, message
-
-
-def _flatpak_output_is_already_installed(message: str):
-    return "already installed" in (message or "").lower()
 
 
 def parse_flatpak_app_inputs(text: str):
@@ -349,6 +370,7 @@ def install_flatpak_app_id_batch(app_ids, user_install: bool = True, output_call
         if output_callback:
             output_callback(f"[{index}/{total}] Installing {app_id}…")
 
+        was_installed = _flatpak_is_installed(app_id, user_install)
         success, message = install_flatpak_app_id(
             app_id,
             user_install,
@@ -357,7 +379,7 @@ def install_flatpak_app_id_batch(app_ids, user_install: bool = True, output_call
 
         if success:
             success_count += 1
-            if _flatpak_output_is_already_installed(message):
+            if was_installed:
                 already_installed.append(app_id)
                 result = "ALREADY INSTALLED"
             else:
@@ -378,74 +400,6 @@ def install_flatpak_app_id_batch(app_ids, user_install: bool = True, output_call
         failures,
     )
 
-    return not failures, summary, success_count
-
-
-def install_flatpak_ref_batch(
-    paths,
-    user_install: bool = True,
-    output_callback=None,
-    delete_source: bool = False,
-    reviewed_fields_by_path=None,
-):
-    """Install multiple reviewed .flatpakref files sequentially."""
-    if not paths:
-        return True, "Installed (0): none\nAlready installed (0): none\nFailed (0): none", 0
-
-    total = len(paths)
-    installed = []
-    already_installed = []
-    failures = []
-    success_count = 0
-    source_file_results = []
-
-    for index, path in enumerate(paths, start=1):
-        path_obj = Path(path).expanduser()
-        name = path_obj.name
-        if output_callback:
-            output_callback(f"[{index}/{total}] Installing {name}…")
-
-        success, message = install_flatpak_ref_file(
-            str(path_obj),
-            user_install,
-            output_callback,
-            delete_source,
-            reviewed_fields=(reviewed_fields_by_path or {}).get(
-                str(path_obj.expanduser().absolute())
-            ),
-        )
-
-        if success:
-            success_count += 1
-            if _flatpak_output_is_already_installed(message):
-                already_installed.append(name)
-                result = "ALREADY INSTALLED"
-            else:
-                installed.append(name)
-                result = "INSTALLED"
-            if delete_source and message:
-                for line in message.splitlines():
-                    if (
-                        "Moved installation file to Trash" in line
-                        or "Could not move installation file to Trash" in line
-                    ):
-                        source_file_results.append(f"{name}: {line}")
-                        break
-        else:
-            first_line = (message or "").splitlines()[0] if message else "Installation failed"
-            failures.append(f"{name}: {first_line}")
-            result = "FAILED"
-
-        if output_callback:
-            output_callback(f"[{index}/{total}] {result} {name}")
-
-    summary = _format_flatpak_batch_summary(
-        installed,
-        already_installed,
-        failures,
-    )
-    if source_file_results:
-        summary += "\n\nSource file cleanup:\n" + "\n".join(source_file_results[:20])
     return not failures, summary, success_count
 
 
@@ -513,6 +467,7 @@ FLATPAKREF_REVIEW_FIELDS = (
     ("Url", "Repository URL"),
     ("SuggestRemoteName", "Suggested remote name"),
     ("RuntimeRepo", "Runtime repository"),
+    ("GPGKey", "GPG key"),
     ("IsRuntime", "Is a runtime"),
 )
 
@@ -537,33 +492,139 @@ def parse_flatpakref_file(path):
     return fields
 
 
-def flatpakref_https_ok(fields) -> bool:
-    """S3/FLATPAK-1: Url and RuntimeRepo must be valid https:// endpoints.
+def _flatpakref_ref_identity(fields):
+    """The app ID and app/runtime kind a ref file declares (F-08)."""
+    app_id = str(fields.get("name", "") or "").strip()
+    runtime = str(fields.get("isruntime", "") or "").strip().lower() in {
+        "true",
+        "yes",
+        "1",
+    }
+    return app_id, runtime
 
-    Rejects:
-    - any non-https scheme (http://, ftp://, file://, etc.)
-    - URLs with embedded credentials (user:pass@host)
-    - malformed or empty URLs for declared keys
+
+def flatpakref_installed(path, user_install: bool, reviewed_fields=None) -> bool:
+    """Whether a .flatpakref's app or runtime is already installed (F-08).
+
+    Batches use this instead of parsing install output, so the summary's
+    "already installed" list follows the same exit-code check that the
+    install path uses.
     """
-    from urllib.parse import urlparse
+    fields = reviewed_fields or parse_flatpakref_file(path)
+    app_id, runtime = _flatpakref_ref_identity(fields)
+    if not app_id:
+        return False
+    return _flatpak_is_installed(app_id, user_install, runtime)
 
+
+def flatpakref_https_ok(fields) -> bool:
+    """S3: repositories declared by a ref file must use https://."""
     for key in ("url", "runtimerepo"):
+        value = str(fields.get(key, "") or "").strip()
+        if value and value.lower().startswith("http://"):
+            return False
+    return True
+
+
+def _flatpakref_endpoint_problem(fields):
+    """FLATPAK-1: allowlist the endpoints a ref file may declare.
+
+    Only ``https`` URLs are accepted; anything else (file, ftp, ssh, a
+    scheme-less string), embedded credentials, or a URL without a host is
+    refused before the file reaches flatpak. ``GPGKey`` is checked too when
+    it is a URL.
+    """
+    for key in ("url", "runtimerepo", "gpgkey"):
         value = str(fields.get(key, "") or "").strip()
         if not value:
             continue
+        parts = urlsplit(value)
+        scheme = parts.scheme.lower()
+        if scheme != "https":
+            label = scheme or "no scheme"
+            return (
+                f"The {key.capitalize()} endpoint uses {label}; only HTTPS "
+                "endpoints are accepted."
+            )
+        if parts.username or parts.password:
+            return (
+                f"The {key.capitalize()} endpoint embeds credentials, which "
+                "a reviewed reference file must not carry."
+            )
+        if not parts.hostname:
+            return f"The {key.capitalize()} endpoint has no host name."
+    return None
+
+
+def _copy_with_digest(source, destination):
+    """Copy one file and return the SHA-256 of the bytes actually copied."""
+    digest = hashlib.sha256()
+    with open(source, "rb") as source_file, open(destination, "xb") as output:
+        while True:
+            chunk = source_file.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+            output.write(chunk)
+    os.chmod(destination, 0o600)
+    return digest.hexdigest()
+
+
+class FlatpakRefReview:
+    """FLATPAK-1: reviewed .flatpakref bytes, staged before confirmation.
+
+    Each file is copied once, while hashing, into a private 0700 directory
+    that lives until the install finishes. The install consumes the staged
+    copy (system scope sends its digest to the helper), so replacing the
+    original after review cannot change the installed payload.
+    """
+
+    def __init__(self, paths):
+        self._temporary = tempfile.TemporaryDirectory(
+            prefix="appector-flatpakref-"
+        )
+        os.chmod(self._temporary.name, 0o700)
+        self.entries = {}
+        self.fields_by_path = {}
+        self.texts = []
         try:
-            parsed = urlparse(value)
-        except ValueError:
-            return False
-        if parsed.scheme.lower() != "https":
-            return False
-        # Reject embedded credentials (netloc contains @).
-        if "@" in parsed.netloc:
-            return False
-        # Reject empty host.
-        if not parsed.hostname:
-            return False
-    return True
+            self._stage_all(paths)
+        except Exception:
+            self.close()
+            raise
+
+    def _stage_all(self, paths):
+        for raw_path in paths:
+            original = Path(raw_path).expanduser().absolute()
+            fields = parse_flatpakref_file(original)
+            if not fields:
+                raise ValueError(
+                    f"Could not read the Flatpak reference file: {original}"
+                )
+            problem = _flatpakref_endpoint_problem(fields)
+            if problem:
+                raise ValueError(f"{original.name}: {problem}")
+            staged = Path(self._temporary.name) / (
+                f"{len(self.entries):04d}-{original.name}"
+            )
+            digest = _copy_with_digest(original, staged)
+            staged_fields = parse_flatpakref_file(staged)
+            if staged_fields != fields:
+                raise ValueError(
+                    "The .flatpakref file changed while it was being "
+                    f"reviewed: {original.name}. Review it again."
+                )
+            key = str(original)
+            self.entries[key] = {
+                "staged": str(staged),
+                "sha256": digest,
+                "fields": staged_fields,
+            }
+            self.fields_by_path[key] = staged_fields
+            self.texts.append(flatpakref_review_text(staged))
+
+    def close(self):
+        self._temporary.cleanup()
 
 
 def flatpakref_review_text(path) -> str:
@@ -589,8 +650,10 @@ def flatpakref_review_text(path) -> str:
         else "Embedded GPG key: no"
     )
 
-    url = fields.get("url", "")
-    if url.lower().startswith("http://"):
+    endpoint_problem = _flatpakref_endpoint_problem(fields)
+    if endpoint_problem:
+        lines.append(f"WARNING: {endpoint_problem} Appector refuses to install it.")
+    elif fields.get("url", "").lower().startswith("http://"):
         lines.append(
             "WARNING: the repository URL uses plain HTTP and could be "
             "altered in transit. Appector refuses to install it."
@@ -639,26 +702,50 @@ def install_flatpak_ref_file(
     output_callback=None,
     delete_source: bool = False,
     reviewed_fields=None,
+    staged=None,
 ):
     """
-    Install a local .flatpakref file (S3).
+    Install a local .flatpakref file (S3, FLATPAK-1).
 
-    The file must have been shown to the user first; when ``reviewed_fields``
-    is provided (the parsed keys captured by the review dialog) the file is
-    re-parsed before install and any change refuses the install. The
-    Url=-fallback install was removed: Url= is an OSTree repository URL, not
-    an installable reference, so the fallback only fetched a
-    file-controlled URL for no benefit.
+    ``staged`` is the entry captured by :class:`FlatpakRefReview`: the copy
+    made before the user confirmed, plus its SHA-256. Installing consumes
+    that copy, so the file at ``path`` can be replaced afterwards without
+    changing what is installed. Without ``staged`` the file is copied and
+    hashed here, immediately before install, which still removes the window
+    between validation and flatpak reading the file.
     """
 
     ref_path = Path(path).expanduser().absolute()
 
-    if not ref_path.is_file():
-        return False, "Selected .flatpakref file not found."
+    if staged:
+        staged_path = Path(staged["staged"])
+        fields = staged.get("fields") or parse_flatpakref_file(staged_path)
+        digest = staged.get("sha256", "")
+    else:
+        if not ref_path.is_file():
+            return False, "Selected .flatpakref file not found."
+        fields = parse_flatpakref_file(ref_path)
+        staged_path = None
+        digest = ""
 
-    fields = parse_flatpakref_file(ref_path)
     if not fields:
         return False, f"Could not read the Flatpak reference file: {ref_path}"
+
+    problem = _flatpakref_endpoint_problem(fields)
+    if problem:
+        _log_action(f"FLATPAK_REF_INSTALL_BLOCKED reason=endpoint path={ref_path}")
+        return False, (
+            "The .flatpakref file declares an endpoint Appector does not "
+            f"accept. {problem} Review the file again."
+        )
+
+    if not flatpakref_https_ok(fields):
+        _log_action(f"FLATPAK_REF_INSTALL_BLOCKED reason=plain-http path={ref_path}")
+        return False, (
+            "The .flatpakref file declares a repository over plain HTTP. "
+            "Its contents (including the GPG key) could be altered in "
+            "transit, so Appector only installs references over HTTPS."
+        )
 
     if reviewed_fields is not None and fields != reviewed_fields:
         _log_action(f"FLATPAK_REF_INSTALL_BLOCKED reason=file-changed path={ref_path}")
@@ -667,70 +754,62 @@ def install_flatpak_ref_file(
             "installation was run; review the file again."
         )
 
-    if not flatpakref_https_ok(fields):
-        _log_action(f"FLATPAK_REF_INSTALL_BLOCKED reason=plain-http path={ref_path}")
-        return False, (
-            "The .flatpakref file declares a repository URL that is not a "
-            "valid https:// endpoint (must use HTTPS with no embedded "
-            "credentials). Appector only installs references over HTTPS."
-        )
+    def finish(success, message):
+        if success and digest:
+            message = _maybe_delete_source_file(ref_path, delete_source, message)
+        return success, message
 
-    # FLATPAK-1: stage the reviewed file bytes into a private temp location.
-    # The install uses the staged copy so a file swapped after review cannot
-    # change what gets installed (closes the TOCTOU gap).
-    import hashlib as _hashlib
-    import shutil as _shutil
-    import tempfile as _tempfile
+    # F-08: a ref file names its ref, so the installed state is checked with
+    # `flatpak info` before anything runs. Exit codes then decide the rest;
+    # install output is never parsed for "already installed".
+    ref_app_id, ref_is_runtime = _flatpakref_ref_identity(fields)
+    if ref_app_id and _flatpak_is_installed(ref_app_id, user_install, ref_is_runtime):
+        _log_action(f"FLATPAK_REF_ALREADY_INSTALLED app_id={ref_app_id}")
+        return finish(True, f"Already installed: {ref_app_id}")
 
-    try:
-        ref_bytes = ref_path.read_bytes()
-    except OSError as error:
-        return False, f"Could not read the Flatpak reference file: {error}"
-
-    staged_dir = _tempfile.mkdtemp(prefix="appector-flatpakref-")
-    staged_path = Path(staged_dir) / ref_path.name
-    try:
-        staged_path.write_bytes(ref_bytes)
-        staged_path.chmod(0o600)
-    except OSError as error:
-        _shutil.rmtree(staged_dir, ignore_errors=True)
-        return False, f"Could not stage the Flatpak reference file: {error}"
-
-    _log_action(
-        f"FLATPAK_REF_STAGED path={ref_path} "
-        f"sha256={_hashlib.sha256(ref_bytes).hexdigest()[:16]}…"
-    )
-
-    def filtered_output(line):
-        if output_callback and "already installed" not in line.lower():
-            output_callback(line)
-
-    try:
-        success, message = _install_flatpak_location(
-            str(staged_path),  # FLATPAK-1: install the staged bytes, not the original
-            user_install,
-            filtered_output if output_callback else None,
-        )
-    finally:
-        _shutil.rmtree(staged_dir, ignore_errors=True)
-
-    if success:
-        message = _maybe_delete_source_file(ref_path, delete_source, message)
-        return True, message
-
-    # F-08: after a non-zero exit, the verdict comes from `flatpak info`'s
-    # exit code for the ref's own name — never from the install output's
-    # wording. Without a name to check, the failure stands.
-    ref_name = str(fields.get("name", "") or "").strip()
-    if ref_name and re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", ref_name):
-        if _flatpak_is_installed(ref_name, user_install):
-            _log_action(f"FLATPAK_REF_ALREADY_INSTALLED path={ref_path}")
-            message = _maybe_delete_source_file(
-                ref_path, delete_source, f"Already installed: {ref_path.stem}"
+    if staged_path is None:
+        with tempfile.TemporaryDirectory(prefix="appector-flatpakref-") as tmp:
+            staged_path = Path(tmp) / ref_path.name
+            digest = _copy_with_digest(ref_path, staged_path)
+            if parse_flatpakref_file(staged_path) != fields:
+                _log_action(
+                    f"FLATPAK_REF_INSTALL_BLOCKED reason=changed-during-copy "
+                    f"path={ref_path}"
+                )
+                return False, (
+                    "The .flatpakref file changed while it was being copied. "
+                    "No installation was run; review the file again."
+                )
+            if not user_install:
+                return finish(*_install_staged_system(staged_path, digest, output_callback))
+            success, message = _install_flatpak_location(
+                str(staged_path), True, output_callback
             )
-            return True, message
+            return finish(success, message)
 
-    return False, message
+    if not user_install:
+        success, message = _install_staged_system(
+            staged_path, digest, output_callback
+        )
+        return finish(success, message)
+
+    success, message = _install_flatpak_location(
+        str(staged_path), True, output_callback
+    )
+    return finish(success, message)
+
+
+def _install_staged_system(staged_path, digest, output_callback=None):
+    """Install a staged .flatpakref as root through the helper (FLATPAK-1)."""
+    if not digest:
+        return False, "The reviewed Flatpak reference has no digest; review it again."
+    try:
+        result = helper_client.install_flatpak_ref(
+            staged_path, digest, output_callback
+        )
+    except (helper_client.HelperUnavailable, helper_client.HelperProtocolError) as error:
+        return False, str(error)
+    return result.ok, result.message
 
 
 def install_flatpak_source(

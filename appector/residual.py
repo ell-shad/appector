@@ -27,6 +27,7 @@ Appector never restores automatically.
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shlex
@@ -40,7 +41,7 @@ from uuid import uuid4
 from . import helper_client
 from .helper_client import HelperUnavailable
 from ._proc import _log_action, _run_command_raw
-from .paths import is_acceptable_private_dir, state_dir
+from .paths import is_acceptable_private_dir, state_dir, write_private_json
 from .plans import Plan
 from .policy import (
     _base_package_name,
@@ -63,21 +64,19 @@ RESIDUAL_MAX_BACKUP_BYTES = 100 * 1024 * 1024
 RESIDUAL_PURGE_BACKUP_KEEP = 10
 
 # dpkg conffile lines look like "<absolute path> <md5>" with an optional
-# trailing marker such as "obsolete".
+# trailing marker such as "obsolete". The path is read up to the trailing
+# 32-hex digest token, so paths containing spaces parse correctly (F-07).
 #
 # This pattern is used two ways: per-line with `re.match` inside
 # `_dpkg_conffile_entries`, and over the whole multi-line dpkg-query output
-# with `finditer` for size estimation. Details that matter for the second use:
+# with `finditer` for size estimation. Two details matter for the second use:
 #   * `re.MULTILINE` so `^` matches at the start of every conffile line rather
 #     than only the first line of the output.
 #   * `[ \t]` instead of `\s` in the separators so the optional trailing group
-#     can never swallow the newline plus following records.
-#   * The path group is greedy: the record is keyed on the *trailing* 32-hex
-#     digest token, so a path containing spaces (F7) parses correctly instead
-#     of aborting the batch — the digest is the last hex token before the
-#     optional marker.
+#     can never swallow the newline plus following records; `.` does not match
+#     a newline, so the path and marker stay on their own line.
 CONFFILE_LINE_RE = re.compile(
-    r"^[ \t]*(/\S.*)[ \t]+([0-9a-f]{32})(?:[ \t]+.*)?$",
+    r"^[ \t]*(/.+?)[ \t]+([0-9a-f]{32})(?:[ \t]+.*)?$",
     re.MULTILINE,
 )
 
@@ -244,29 +243,7 @@ def _same_package_instance(requested, simulated):
     return not requested_arch or not simulated_arch
 
 
-def _write_json_private(path, data):
-    encoded = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    descriptor = os.open(path, flags, 0o600)
-    try:
-        with os.fdopen(descriptor, "wb") as output:
-            output.write(encoded)
-            output.write(b"\n")
-    except Exception:
-        try:
-            os.close(descriptor)
-        except OSError:
-            pass
-        raise
 
-
-def _write_json_private_update(path, data):
-    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
-    _write_json_private(temporary, data)
-    os.replace(temporary, path)
-    os.chmod(path, 0o600)
 
 
 def _ensure_backup_parents(directory: Path, files_dir: Path):
@@ -363,7 +340,7 @@ def _backup_residual_conffiles(package_ids, skip_unreadable=False):
         ),
     }
     manifest_path = backup_dir / "manifest.json"
-    _write_json_private(manifest_path, manifest)
+    write_private_json(manifest_path, manifest)
     records_by_path = {}
     total_backed_up_bytes = 0
     backed_up_files = 0
@@ -520,14 +497,14 @@ def _backup_residual_conffiles(package_ids, skip_unreadable=False):
                     if record.get("type") == "file":
                         total_backed_up_bytes += int(record.get("size", 0) or 0)
                 manifest["files"].append(record)
-                _write_json_private_update(manifest_path, manifest)
+                write_private_json(manifest_path, manifest)
 
         manifest["status"] = "complete"
-        _write_json_private_update(manifest_path, manifest)
+        write_private_json(manifest_path, manifest)
     except Exception as error:
         manifest["error"] = str(error)
         try:
-            _write_json_private_update(manifest_path, manifest)
+            write_private_json(manifest_path, manifest)
         except OSError:
             pass
         raise OSError(
@@ -888,8 +865,12 @@ def purge_leftover_configs(
                 f"Pruned {removed} older purge backup(s); newest "
                 f"{RESIDUAL_PURGE_BACKUP_KEEP} retained."
             )
-    except Exception:
-        pass
+    except OSError as error:
+        # Pruning is housekeeping; the purge itself already succeeded, so a
+        # failure is logged rather than turned into a purge error.
+        logging.getLogger(__name__).warning(
+            "Could not prune older purge backups: %s", error
+        )
 
     if success:
         _log_action("LEFTOVER_PURGE_SUCCESS")

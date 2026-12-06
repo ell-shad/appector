@@ -20,7 +20,6 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Adw, GLib, Gtk
 
-from .._proc import _log_action
 from .tasks import CancelToken
 
 _MAX_LINES = 4000
@@ -45,11 +44,15 @@ class TaskProgressDialog(Adw.Dialog):
         self._pending_lines = []
         self._flush_source = None
         self._finished = False
+        self._cancel_requested = False
         self._pulse_source = None
 
         self.set_content_width(640)
         self.set_content_height(380)
-        self.set_can_close(True)
+        # CANCEL-1 (decision 2026-12-06): a running task cannot be closed
+        # away. Close becomes available only in a terminal state, after the
+        # worker has reported what happened.
+        self.set_can_close(False)
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         box.set_margin_top(16)
@@ -93,15 +96,7 @@ class TaskProgressDialog(Adw.Dialog):
         self._close_button.connect("clicked", lambda *_: self.close())
         self._close_button.set_visible(False)
 
-        # UX-1: shown after a transient failure (e.g. an APT lock held by
-        # another package manager) so the same operation can be re-run
-        # without rebuilding the whole flow.
-        self._retry_button = Gtk.Button(label="Retry")
-        self._retry_button.add_css_class("suggested-action")
-        self._retry_button.set_visible(False)
-
         buttons.append(self._cancel_button)
-        buttons.append(self._retry_button)
         buttons.append(self._close_button)
 
         box.append(self._status_label)
@@ -112,7 +107,7 @@ class TaskProgressDialog(Adw.Dialog):
 
         self._pulse_source = GLib.timeout_add(120, self._on_pulse)
         self._flush_source = GLib.timeout_add(_FLUSH_INTERVAL_MS, self._on_flush)
-        # Whatever closes the dialog (Close button, ESC, close_window(),
+        # Whatever closes the dialog (Close button, ESC, close(),
         # the parent tearing down), the timer sources must stop with it —
         # otherwise they keep firing forever on a dead dialog.
         self.connect("closed", self._on_closed)
@@ -130,15 +125,15 @@ class TaskProgressDialog(Adw.Dialog):
         return not self._finished
 
     def _on_cancel_clicked(self, _button):
+        if self._finished or self._cancel_requested:
+            return
+        self._cancel_requested = True
+        self._cancel_button.set_sensitive(False)
+        # The dialog stays open on "Cancelling…" until the worker reports a
+        # terminal state; it must never say "Cancelled" while apt is running.
+        self.set_status("Cancelling…")
         if self._cancel_token is not None:
             self._cancel_token.cancel()
-        # CANCEL-1: show "Cancelling…" and disable the Cancel button, but do
-        # NOT call _finish_ui yet — the worker is still running.  The dialog
-        # stays open until the worker reports a terminal state via
-        # finish_success / finish_failure / finish_results, so the user can
-        # never close a dialog that still has a live subprocess behind it.
-        self.set_status("Cancelling…")
-        self._cancel_button.set_sensitive(False)
 
     # -- Public API --------------------------------------------------------
 
@@ -182,14 +177,14 @@ class TaskProgressDialog(Adw.Dialog):
         return False
 
     def _on_closed(self, _dialog):
-        # CANCEL-1: if the user closes the dialog while work is in progress
-        # (via window close, ESC, etc.), trigger cancellation so no task
-        # silently keeps running behind a dismissed window.
-        if not self._finished and self._cancel_token is not None:
-            self._cancel_token.cancel()
+        if not self._finished:
+            # Something closed the dialog despite can_close(False); stop the
+            # work rather than leave it running unseen.
+            if self._cancel_token is not None:
+                self._cancel_token.cancel()
         self._finish_ui()
 
-    def _finish_ui(self, cancelled=False, success=True):
+    def _finish_ui(self, cancelled=False, success=True, partial=False):
         if self._finished:
             return
         self._finished = True
@@ -201,10 +196,11 @@ class TaskProgressDialog(Adw.Dialog):
             self._flush_source = None
         self._cancel_button.set_visible(False)
         self._close_button.set_visible(True)
+        self.set_can_close(True)
         self._details_expander.set_expanded(True)
         if cancelled:
             self._progress_bar.set_fraction(0.0)
-            self.set_status("Cancelled.")
+            self.set_status("Stopped (partial)." if partial else "Cancelled.")
         else:
             self._progress_bar.set_fraction(1.0 if success else 0.0)
 
@@ -215,14 +211,8 @@ class TaskProgressDialog(Adw.Dialog):
         self.set_status(str(message))
         return False
 
-    def finish_failure(self, error_or_message, retry=None):
-        """Complete the dialog on failure; always leaves Close usable.
-
-        ``retry`` (UX-1) is an optional zero-argument callback shown as a
-        Retry button between the details and Close — used when the failure
-        is transient, e.g. an APT/dpkg lock held by another package
-        manager. The callback is invoked after this dialog closes.
-        """
+    def finish_failure(self, error_or_message):
+        """Complete the dialog on failure; always leaves Close usable."""
         self.flush_output()
         self._finish_ui(success=False)
         message = (
@@ -235,22 +225,21 @@ class TaskProgressDialog(Adw.Dialog):
         self.set_status("Failed.")
         self.append_output(message)
         self.flush_output()
-        if retry is not None:
-            self._retry_button.set_visible(True)
-            self._retry_button.connect(
-                "clicked", lambda *_: self._on_retry_clicked(retry)
-            )
         return False
 
-    def _on_retry_clicked(self, retry):
-        # Close first so the caller's new flow never overlaps this dialog.
-        self.close()
-        try:
-            retry()
-        except Exception as error:
-            # The retry callback owns its own error reporting; log here so
-            # a synchronous failure before the flow starts is not silent.
-            _log_action(f"RETRY_FAILED error={error}")
+    def finish_cancelled(self, message="Cancelled.", partial=False):
+        """Finish after a confirmed cancellation (worker reported terminal).
+
+        ``partial`` marks a run where some work completed or failed before
+        the stop took effect; the status then says "Stopped", never
+        "Cancelled", so a partial batch is not mislabelled.
+        """
+        self.flush_output()
+        self._finish_ui(cancelled=True, partial=partial)
+        if message:
+            self.append_output(message)
+            self.flush_output()
+        return False
 
     def finish_results(self, message):
         """Complete with a results summary shown in the details view."""
@@ -260,28 +249,3 @@ class TaskProgressDialog(Adw.Dialog):
         self.append_output(message)
         self.flush_output()
         return False
-
-    # -- compatibility shims for the replaced progress windows -------------
-
-    def start_indeterminate(self, message):
-        """Compat: the dialog always shows an indeterminate pulse."""
-        self.set_status(message)
-
-    def start_pulse(self):
-        """Compat: the dialog pulses itself until finished."""
-
-    def stop_pulse(self):
-        """Compat: `_finish_ui` already stops the pulse."""
-
-    def close_window(self):
-        """Compat: close after finishing the UI (stops both timers)."""
-        self.flush_output()
-        self._finish_ui()
-        self.close()
-
-    def finish_update_results(self, message, success):
-        """Compat for the old updates flow."""
-        if success:
-            self.finish_results(message)
-        else:
-            self.finish_failure(message)

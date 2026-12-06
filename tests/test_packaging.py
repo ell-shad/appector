@@ -1,0 +1,84 @@
+"""The polkit policy and the helper must agree on what can be authorized."""
+
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+from appector import helper
+from appector.helper_client import HELPER_PATH
+
+POLICY_PATH = (
+    Path(__file__).resolve().parent.parent
+    / "helper"
+    / "com.appector.appector.policy"
+)
+HELPER_SOURCE = Path(__file__).resolve().parent.parent / "helper" / "appector-helper"
+
+EXEC_PATH_KEY = "org.freedesktop.policykit.exec.path"
+ARGV1_KEY = "org.freedesktop.policykit.exec.argv1"
+
+
+def _policy():
+    # S314: the policy is a reviewed file in this repository, not input from
+    # a request or a package; no external entities are resolved by ElementTree.
+    return ET.parse(POLICY_PATH).getroot()  # noqa: S314
+
+
+def _annotations(action):
+    return {
+        annotation.get("key"): (annotation.text or "").strip()
+        for annotation in action.findall("annotate")
+    }
+
+
+class PolkitPolicyTests(unittest.TestCase):
+    def test_every_helper_action_has_a_policy_action(self):
+        ids = {
+            action.get("id").removeprefix("com.appector.appector.")
+            for action in _policy().findall("action")
+        }
+        self.assertEqual(ids, set(helper.ALLOWED_ACTIONS))
+
+    def test_actions_execute_the_installed_helper(self):
+        for action in _policy().findall("action"):
+            annotations = _annotations(action)
+            self.assertEqual(
+                annotations.get(EXEC_PATH_KEY),
+                str(HELPER_PATH),
+                action.get("id"),
+            )
+            self.assertEqual(
+                annotations.get(ARGV1_KEY),
+                action.get("id").removeprefix("com.appector.appector."),
+                action.get("id"),
+            )
+
+    def test_no_action_is_authorized_without_authentication(self):
+        for action in _policy().findall("action"):
+            defaults = action.find("defaults")
+            self.assertIsNotNone(defaults, action.get("id"))
+            for key in ("allow_any", "allow_inactive", "allow_active"):
+                value = (defaults.findtext(key, default="") or "").strip()
+                self.assertNotEqual(value, "yes", f"{action.get('id')} {key}")
+                self.assertTrue(value, f"{action.get('id')} {key} is empty")
+
+    def test_actions_have_a_message(self):
+        for action in _policy().findall("action"):
+            self.assertTrue(
+                (action.findtext("message", default="") or "").strip(),
+                action.get("id"),
+            )
+
+
+class InstalledHelperTests(unittest.TestCase):
+    def test_helper_source_runs_the_system_interpreter(self):
+        first_line = HELPER_SOURCE.read_text(encoding="utf-8").splitlines()[0]
+        self.assertEqual(first_line, "#!/usr/bin/python3")
+
+    def test_helper_path_is_absolute_and_outside_home(self):
+        self.assertTrue(HELPER_PATH.is_absolute())
+        self.assertEqual(str(HELPER_PATH), "/usr/lib/appector/appector-helper")
+
+
+if __name__ == "__main__":
+    unittest.main()

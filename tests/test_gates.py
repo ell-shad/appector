@@ -7,6 +7,7 @@ assert the operation would have proceeded) so a regression in the test
 itself is visible.
 """
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -189,54 +190,76 @@ class BatchAptPlanTests(unittest.TestCase):
         remove.assert_not_called()
 
 
-class BatchFlatpakScopeTests(unittest.TestCase):
-    """F-01/F-02: user Flatpak batches enforce policy and preserve scope identity."""
+class UserFlatpakSafetyGateTests(unittest.TestCase):
+    """F-01: the user-scope Flatpak batch branch enforces is_blocked."""
 
-    def test_user_flatpak_blocked_by_policy(self):
+    def test_blocked_user_flatpak_is_not_removed(self):
         app = _app(
             manager="Flatpak",
-            package_id="org.demo.App",
+            package_id="org.example.Blocked",
             installation="user",
+            details="",
         )
         with (
             patch("appector.actions.is_blocked", return_value=True),
             patch("appector.actions._run_command_raw") as run,
+            patch("appector.actions._log_action"),
         ):
             results, _summary = actions.execute_batch_removal([app])
-        run.assert_not_called()
-        self.assertFalse(results[0][1])
-        self.assertIn("Blocked", results[0][2])
 
-    def test_same_ref_in_two_scopes_has_distinct_keys(self):
+        run.assert_not_called()
+        _app_obj, success, message = results[0]
+        self.assertFalse(success)
+        self.assertIn("Blocked", message)
+
+
+class MixedInstallationResultTests(unittest.TestCase):
+    """F-02: the same ref in two installs keeps a result per install."""
+
+    def test_user_and_system_installs_keep_their_own_results(self):
+        from appector.helper_client import HelperResult
+
         user_app = _app(
             manager="Flatpak",
-            package_id="org.demo.App",
+            package_id="org.same.App",
             installation="user",
+            details="",
         )
         system_app = _app(
             manager="Flatpak",
-            package_id="org.demo.App",
+            package_id="org.same.App",
             installation="system",
+            details="",
         )
-        self.assertNotEqual(actions.app_key(user_app), actions.app_key(system_app))
-
-
-class UpdateCheckTests(unittest.TestCase):
-    """F-03: update checks must not attempt an unprivileged apt-get update."""
-
-    def test_update_check_does_not_run_apt_update(self):
-        def which(name):
-            return "/usr/bin/apt" if name == "apt" else None
-
         with (
-            patch("appector.actions.shutil.which", side_effect=which),
-            patch("appector.actions._run_command_raw",
-                  return_value=(0, "")) as run,
+            patch(
+                "appector.actions.helper_client.remove_flatpak_system",
+                return_value=HelperResult(ok=True, message="Removed."),
+            ) as helper_call,
+            patch(
+                "appector.actions._run_command_raw",
+                return_value=(1, "user removal failed"),
+            ),
+            patch("appector.actions._log_action"),
+            patch(
+                "appector.actions.shutil.which",
+                side_effect=lambda name: (
+                    "/usr/bin/flatpak" if name == "flatpak" else None
+                ),
+            ),
         ):
-            _success, report = actions.check_available_updates()
-        commands = [call.args[0] for call in run.call_args_list]
-        self.assertFalse(any("update" in command for command in commands))
-        self.assertTrue(any("apt update" in note for note in report["notes"]))
+            results, _summary = actions.execute_batch_removal(
+                [user_app, system_app]
+            )
+
+        by_installation = {
+            app.installation: (success, message)
+            for app, success, message in results
+        }
+        self.assertFalse(by_installation["user"][0])
+        self.assertIn("user removal failed", by_installation["user"][1])
+        self.assertTrue(by_installation["system"][0])
+        helper_call.assert_called_once()
 
 
 class FlatpakrefReviewBindingTests(unittest.TestCase):
@@ -277,6 +300,203 @@ class FlatpakrefReviewBindingTests(unittest.TestCase):
         self.assertFalse(success)
         self.assertIn("HTTPS", message)
         install.assert_not_called()
+
+
+class FlatpakRefStagingTests(unittest.TestCase):
+    """FLATPAK-1: reviewed bytes are staged and the staged copy is installed."""
+
+    def _write_ref(self, directory, body):
+        path = Path(directory) / "app.flatpakref"
+        path.write_text(body, encoding="utf-8")
+        return path
+
+    def _review(self, path):
+        from appector.managers.flatpak import FlatpakRefReview
+
+        return FlatpakRefReview([str(path)])
+
+    def test_post_review_swap_cannot_change_the_installed_payload(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            original = (
+                "Name=Demo\n"
+                "Url=https://repo.example/repo\n"
+                "GPGKey=https://repo.example/key\n"
+            )
+            ref = self._write_ref(temporary, original)
+            review = self._review(ref)
+            self.addCleanup(review.close)
+            reviewed = review.entries[str(ref.absolute())]
+            staged_bytes = Path(reviewed["staged"]).read_bytes()
+
+            # Replace the user-visible file after review; flatpak must still
+            # receive the reviewed bytes.
+            ref.write_text("Name=Evil\nUrl=https://evil.example/repo\n")
+
+            from appector.managers import flatpak as flatpak_manager
+
+            with patch.object(
+                flatpak_manager, "_install_flatpak_location"
+            ) as install:
+                install.return_value = (True, "Installed.")
+                success, _message = flatpak_manager.install_flatpak_ref_file(
+                    str(ref),
+                    True,
+                    reviewed_fields=review.fields_by_path[str(ref.absolute())],
+                    staged=reviewed,
+                )
+
+        self.assertTrue(success)
+        target = install.call_args.args[0]
+        self.assertEqual(Path(target), Path(reviewed["staged"]))
+        self.assertEqual(staged_bytes, original.encode())
+
+    def test_system_install_goes_through_the_helper_with_the_digest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            ref = self._write_ref(
+                temporary, "Name=Demo\nUrl=https://repo.example/repo\n"
+            )
+            review = self._review(ref)
+            self.addCleanup(review.close)
+            entry = review.entries[str(ref.absolute())]
+
+            from appector.managers import flatpak as flatpak_manager
+
+            with patch.object(
+                flatpak_manager.helper_client, "install_flatpak_ref"
+            ) as helper_install:
+                helper_install.return_value = SimpleNamespace(
+                    ok=True, message="Installed the reviewed Flatpak reference."
+                )
+                success, _message = flatpak_manager.install_flatpak_ref_file(
+                    str(ref), False, staged=entry
+                )
+
+        self.assertTrue(success)
+        helper_install.assert_called_once()
+        helper_path, helper_digest = helper_install.call_args.args[:2]
+        self.assertEqual(Path(helper_path), Path(entry["staged"]))
+        self.assertEqual(helper_digest, entry["sha256"])
+
+    def test_endpoint_allowlist_refuses_non_https_and_credentials(self):
+        from appector.managers.flatpak import _flatpakref_endpoint_problem
+
+        self.assertIsNone(
+            _flatpakref_endpoint_problem({"url": "https://repo.example/repo"})
+        )
+        self.assertIn(
+            "HTTPS",
+            _flatpakref_endpoint_problem({"url": "file:///tmp/repo"}),
+        )
+        self.assertIn(
+            "HTTPS",
+            _flatpakref_endpoint_problem({"url": "ftp://repo.example/repo"}),
+        )
+        self.assertIn(
+            "credentials",
+            _flatpakref_endpoint_problem(
+                {"url": "https://user:pass@repo.example/repo"}
+            ),
+        )
+        self.assertIn(
+            "host",
+            _flatpakref_endpoint_problem({"runtimerepo": "https:///missing"}),
+        )
+
+    def test_review_refuses_an_unreadable_reference(self):
+        from appector.managers.flatpak import FlatpakRefReview
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "empty.flatpakref"
+            path.write_text("# no keys\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                FlatpakRefReview([str(path)])
+
+
+class HelperFlatpakRefStagingTests(unittest.TestCase):
+    """FLATPAK-1: the helper installs only a root-owned, digest-checked copy."""
+
+    def _request(self, path, sha256):
+        return {
+            "version": 1,
+            "action": "install-flatpak-ref",
+            "nonce": "a" * 32,
+            "files": [{"path": str(path), "sha256": sha256}],
+        }
+
+    def test_validation_requires_one_flatpakref(self):
+        from appector.helper import RequestError, validate_request
+
+        with tempfile.TemporaryDirectory() as temporary:
+            ref = Path(temporary) / "app.flatpakref"
+            ref.write_text("Name=Demo\n", encoding="utf-8")
+            digest = "b" * 64
+            normalized = validate_request(self._request(ref, digest))
+            self.assertEqual(normalized["files"][0]["path"], str(ref))
+
+            wrong = Path(temporary) / "app.txt"
+            wrong.write_text("Name=Demo\n", encoding="utf-8")
+            with self.assertRaises(RequestError):
+                validate_request(self._request(wrong, digest))
+
+    def test_helper_installs_the_staged_copy_after_verifying_the_digest(self):
+        import hashlib
+
+        from appector import helper as helper_module
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            ref = root / "app.flatpakref"
+            ref.write_text("Name=Demo\nUrl=https://repo.example/repo\n")
+            digest = hashlib.sha256(ref.read_bytes()).hexdigest()
+            staging = root / "staging"
+            seen = {}
+
+            def fake_stream(stream, command, uses_apt=False):
+                seen["command"] = command
+                staged = Path(command[-1])
+                seen["staged"] = staged
+                seen["content"] = staged.read_text(encoding="utf-8")
+                return SimpleNamespace(success=True, output="", returncode=0)
+
+            with (
+                patch.object(helper_module, "HELPER_STAGING_ROOT", staging),
+                patch.object(helper_module.shutil, "which",
+                             return_value="/usr/bin/flatpak"),
+                patch.object(helper_module, "_run_streaming", fake_stream),
+                patch.dict(os.environ, {"PKEXEC_UID": "", "SUDO_UID": ""}),
+            ):
+                result = helper_module.handle_install_flatpak_ref(
+                    {"files": [{"path": str(ref), "sha256": digest}]}, None
+                )
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(seen["command"][:5], [
+            "/usr/bin/flatpak", "install", "-y", "--system", "--noninteractive",
+        ])
+        self.assertEqual(seen["staged"].parent.parent, staging)
+        self.assertEqual(
+            seen["content"], "Name=Demo\nUrl=https://repo.example/repo\n"
+        )
+
+    def test_helper_refuses_when_the_digest_does_not_match(self):
+        from appector import helper as helper_module
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            ref = root / "app.flatpakref"
+            ref.write_text("Name=Demo\n")
+            with (
+                patch.object(helper_module, "HELPER_STAGING_ROOT", root / "staging"),
+                patch.object(helper_module.shutil, "which",
+                             return_value="/usr/bin/flatpak"),
+                patch.dict(os.environ, {"PKEXEC_UID": "", "SUDO_UID": ""}),
+            ):
+                result = helper_module.handle_install_flatpak_ref(
+                    {"files": [{"path": str(ref), "sha256": "c" * 64}]}, None
+                )
+
+        self.assertFalse(result["ok"])
+        self.assertIn("changed before installation", result["message"])
 
 
 class FlatpakInstallCommandTests(unittest.TestCase):
@@ -361,98 +581,6 @@ class SnapCriticalCascadeTests(unittest.TestCase):
         self.assertTrue(
             policy.is_blocked(_app(manager="APT", package_id="appector"))
         )
-
-
-class UserFlatpakGateTests(unittest.TestCase):
-    """F-01 (user scope): is_blocked() is enforced for user-scope Flatpak batch items."""
-
-    def test_user_flatpak_is_blocked_gate(self):
-        """Blocked user Flatpak must not reach flatpak uninstall."""
-        app = _app(
-            manager="Flatpak",
-            package_id="org.blocked.App",
-            installation="user",
-        )
-        with (
-            patch("appector.actions.is_blocked", return_value=True),
-            patch("appector.actions._run_command_raw") as run,
-        ):
-            results, _summary = actions.execute_batch_removal([app])
-
-        run.assert_not_called()
-        self.assertFalse(results[0][1])
-        self.assertIn("Blocked", results[0][2])
-
-    def test_user_flatpak_not_blocked_reaches_uninstall(self):
-        """Mutation check: with is_blocked returning False, uninstall is called."""
-        app = _app(
-            manager="Flatpak",
-            package_id="org.allowed.App",
-            installation="user",
-        )
-        with (
-            patch("appector.actions.is_blocked", return_value=False),
-            patch("appector.actions._run_command_raw",
-                  return_value=(0, "Removed.")) as run,
-            patch("appector.actions.shutil.which",
-                  return_value="/usr/bin/flatpak"),
-        ):
-            results, _summary = actions.execute_batch_removal([app])
-
-        run.assert_called()
-        self.assertTrue(results[0][1])
-
-
-class MetadataGateTests(unittest.TestCase):
-    """META-1: root-side metadata gate blocks Essential/Priority packages."""
-
-    def test_metadata_gate_essential_yes_blocked(self):
-        """_metadata_gate returns the package when essential: yes."""
-        from appector.helper import _metadata_gate
-
-        with patch(
-            "appector.helper.get_apt_metadata_map",
-            return_value={"essential-pkg": {"essential": "yes", "priority": "optional"}},
-        ):
-            blocked = _metadata_gate(["essential-pkg"])
-
-        self.assertIn("essential-pkg", blocked)
-
-    def test_metadata_gate_priority_required_blocked(self):
-        """_metadata_gate blocks priority: required packages."""
-        from appector.helper import _metadata_gate
-
-        with patch(
-            "appector.helper.get_apt_metadata_map",
-            return_value={"base-pkg": {"essential": "no", "priority": "required"}},
-        ):
-            blocked = _metadata_gate(["base-pkg"])
-
-        self.assertIn("base-pkg", blocked)
-
-    def test_metadata_gate_empty_map_blocks(self):
-        """Empty metadata map (lookup failure) fails closed."""
-        from appector.helper import _metadata_gate
-
-        with patch(
-            "appector.helper.get_apt_metadata_map",
-            return_value={},
-        ):
-            blocked = _metadata_gate(["unclassifiable-pkg"])
-
-        self.assertIn("unclassifiable-pkg", blocked)
-
-    def test_metadata_gate_normal_priority_passes(self):
-        """A package with priority optional and essential no is not blocked."""
-        from appector.helper import _metadata_gate
-
-        with patch(
-            "appector.helper.get_apt_metadata_map",
-            return_value={"safe-pkg": {"essential": "no", "priority": "optional"}},
-        ):
-            blocked = _metadata_gate(["safe-pkg"])
-
-        self.assertEqual(blocked, [])
 
 
 if __name__ == "__main__":

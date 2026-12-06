@@ -15,15 +15,6 @@ terminated as a whole process group (S7).
 
 import threading
 import traceback
-from dataclasses import dataclass
-
-
-@dataclass(frozen=True)
-class OpResult:
-    status: str
-    message: str = ""
-    details: object = None
-    exit_code: int | None = None
 
 
 def _log_traceback(name, error):
