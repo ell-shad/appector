@@ -209,7 +209,12 @@ Turn three reviews into one tracked backlog; no product code changes.
 - [x] **Enforce in the privileged helper**: re-query and validate metadata immediately before
       mutation; keep static name/prefix denylist as a complement, not a substitute.
 - [x] Fail closed when a metadata query required for a safety decision cannot complete.
-- [ ] Surface *why* a package is normal/high-risk/blocked in preview + confirmation UI.
+- [x] Surface *why* a package is normal/high-risk/blocked in preview + confirmation UI.
+      `policy.removal_risk_rows()` now carries the policy's `(name, risk, reason)` per selected
+      item; the details view already rendered the reason, and the batch confirmation dialog now
+      renders it under each elevated badge (blocked / high / medium / low) and states how many
+      items have no elevated risk instead of silently omitting them. The dialog change is
+      compile/lint-checked only (no GTK here); the row data is test-pinned.
 - [x] Helper tests: `Essential: yes` and `Priority: required/important` packages refused even
       when deliberately absent from static lists.
 - **Exit:** root-side metadata gate blocks test packages; lookup failure never silently
@@ -435,7 +440,11 @@ Release gate Phase 8 DOC-1 + acceptance checklist (below)
 
 **APT metadata safety**
 - [x] Batched metadata query keyed by `name:architecture`.
-- [ ] Preview/details explain metadata-derived risk.
+- [x] Preview/details explain metadata-derived risk.
+      The details risk card shows the policy reason for both name-based and dpkg-metadata
+      decisions, and the confirmation dialog now shows the same reason for each elevated item;
+      `tests/test_risk_rows.py` pins that a metadata-only block keeps its "essential" reason.
+      Not visually verified in this environment.
 - [x] Privileged helper independently validates current metadata immediately before a removal or
       autoremove (upgrades are deliberately exempt: updating core packages is routine).
 - [x] Metadata lookup failure blocks the dependent decision (fail closed).

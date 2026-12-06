@@ -34,6 +34,11 @@ therefore cannot see pre-releases.
 
 ### Changed
 
+- The batch confirmation dialog now explains each risk instead of only
+  badging it: every blocked, high, medium or low item shows the policy's
+  reason underneath, and the dialog says how many selected items have no
+  elevated risk instead of dropping them silently. The rows come from the
+  new GTK-free `policy.removal_risk_rows()`.
 - Internal: removed code that nothing referenced — an unused shell-join helper,
   an unused export summary and regular-file check, an unused package-owner
   wrapper, an unused field-code pattern, a `Plan` identity helper, a

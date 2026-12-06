@@ -49,7 +49,12 @@ from .managers.flatpak import (
 from ._proc import _log_action, state_dir
 from .paths import write_private_json
 from .apt_metadata import enrich_apps_with_apt_metadata
-from .policy import can_remove, get_removal_risk, is_blocked, is_critical_apt_package_name
+from .policy import (
+    can_remove,
+    is_blocked,
+    is_critical_apt_package_name,
+    removal_risk_rows,
+)
 from .residual import (
     get_purge_backup_summaries,
     get_residual_conffile_details,
@@ -5389,15 +5394,9 @@ class MainWindow(Adw.ApplicationWindow):
                     paths = paths.splitlines()
                 files_to_delete.extend(str(p) for p in paths)
 
-        risk_rows = []
-        for app in removable:
-            try:
-                risk, _reason = get_removal_risk(
-                    app, metadata=getattr(app, "apt_metadata", None)
-                )
-            except Exception:
-                risk = "normal"
-            risk_rows.append((getattr(app, "name", "?"), risk))
+        # The policy's reason travels with each row, so the confirmation can
+        # explain a risk instead of only badging it.
+        risk_rows = removal_risk_rows(removable)
 
         notes = []
         if any(getattr(app, "manager", "") == "APT" for app in removable):
