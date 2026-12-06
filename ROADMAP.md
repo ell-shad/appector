@@ -371,12 +371,12 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       The `vm-integration` job in `ci.yml` now runs in a throwaway `ubuntu:24.04` container: it
       builds the `.deb`, verifies and installs it with `apt-get`, checks the installed helper,
       policy and launcher, then runs `tests/test_vm_integration.py` with
-      `APPECTOR_VM_INTEGRATION=1`. That module drives the installed client against the real
-      helper (`apt-get update`), and cancels a real removal of a fixture package whose `prerm`
-      sleeps: it proves apt (not dpkg) receives SIGTERM, the maintainer script finishes, the
-      helper reports `cancelled`, and `dpkg --audit` is clean. The module skips on every other
-      machine. Still open: a real polkit prompt, residual purge, multiarch, and Snap/Flatpak
-      scope, and the job has not run in Actions yet.
+      `APPECTOR_VM_INTEGRATION=1`. That module drives the installed client through the real
+      helper and cancels a real removal of a fixture package whose `prerm` sleeps: it proves apt
+      (not dpkg) receives SIGTERM, the maintainer script finishes, the helper reports
+      `cancelled`, and `dpkg --audit` is clean. The module skips on every other machine. Still
+      open: a real polkit prompt, residual purge, multiarch, and Snap/Flatpak scope, and the job
+      has not run in Actions yet.
 - [x] Package-install test validating helper ownership, permissions, installed path, polkit
       action IDs.
       `scripts/verify-deb-package.sh` checks the built `.deb` as an installation would: the helper

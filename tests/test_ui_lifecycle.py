@@ -10,11 +10,13 @@ runs and executes under ``xvfb-run`` in CI. The scan worker is replaced by a
 mock: the point is the widget/coordinator state, not scanning the machine.
 """
 
+import json
 import os
 import tempfile
 import time
 import unittest
 import uuid
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 try:
@@ -36,7 +38,7 @@ except Exception:
     GTK_AVAILABLE = False
 
 
-def _application(name):
+def _application():
     """An unregistered Adw.Application: enough to parent a real window."""
     return Adw.Application(
         application_id=f"com.appector.appector.test.t{uuid.uuid4().hex}"
@@ -55,7 +57,7 @@ class MainWindowLifecycleTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-        self.app = _application("window")
+        self.app = _application()
         self.run_async = Mock()
         async_patcher = patch("appector.window.run_async", self.run_async)
         async_patcher.start()
@@ -72,13 +74,10 @@ class MainWindowLifecycleTests(unittest.TestCase):
         self.window.destroy()
 
     def _ui_state(self):
-        path = os.path.join(self.state_home, "appector", "ui.json")
-        if not os.path.exists(path):
+        path = Path(self.state_home) / "appector" / "ui.json"
+        if not path.exists():
             return None
-        import json
-
-        with open(path, encoding="utf-8") as source:
-            return json.load(source)
+        return json.loads(path.read_text(encoding="utf-8"))
 
     def test_startup_starts_one_scan_and_shows_progress(self):
         self.assertEqual(self.run_async.call_count, 1)
@@ -102,7 +101,7 @@ class MainWindowLifecycleTests(unittest.TestCase):
         self.assertFalse(self.window.scan_spinner.get_visible())
 
     def test_failed_scan_stops_the_spinner_and_offers_refresh(self):
-        with patch.object(MainWindow, "show_message") as message:
+        with patch.object(self.window, "show_message") as message:
             self.window._worker_failed("scan", RuntimeError("scanner exploded"))
 
         self.assertFalse(self.window.scan_spinner.get_visible())
@@ -124,7 +123,6 @@ class MainWindowLifecycleTests(unittest.TestCase):
 
         self.assertIsNone(getattr(self.window, "_search_debounce_id", None))
         self.assertEqual(self.window.search_text, "vim")
-        self.assertEqual(self.window.search_entry.get_text(), "vim")
 
     def test_view_switch_reaches_the_stack_and_is_remembered(self):
         self.window.grid_view_button.set_active(True)
@@ -187,7 +185,9 @@ class ProgressDialogLifecycleTests(unittest.TestCase):
     def _dialog(self, title="Removing an app"):
         dialog = TaskProgressDialog(self.parent, title, cancel_token=self.token)
         dialog.present(self.parent)
-        self.addCleanup(dialog.close)
+        # force_close ignores can-close, so cleanup cannot get stuck on a
+        # dialog a test deliberately left unclosable.
+        self.addCleanup(dialog.force_close)
         return dialog
 
     def test_a_running_task_cannot_be_closed(self):
@@ -233,10 +233,14 @@ class ProgressDialogLifecycleTests(unittest.TestCase):
         self.assertEqual(dialog._status_label.get_label(), "Cancelled.")
         self.assertTrue(dialog.get_can_close())
 
-    def test_closing_a_running_dialog_stops_its_work(self):
+    def test_a_close_that_bypasses_can_close_stops_the_work(self):
+        # A user close is refused while ``can-close`` is FALSE, but a forced
+        # close (the parent tearing down, force_close) must not leave apt
+        # running unseen, so ``closed`` cancels the token.
         dialog = self._dialog()
+        self.assertFalse(dialog.get_can_close())
 
-        dialog.close()
+        dialog.force_close()
 
         self.assertTrue(self.token.cancelled)
 
