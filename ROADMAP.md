@@ -351,8 +351,14 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       Decision (2026-12-05): within one manager both display name and executable must match;
       across managers only the display name is compared, and only across different managers.
 - [x] **F-07** — parse conffile lines on the trailing 32-hex digest token; tolerate spaces in paths.
-- [ ] **F-08** — exit codes authoritative; `flatpak info` pre-check for already-installed;
+- [x] **F-08** — exit codes authoritative; `flatpak info` pre-check for already-installed;
       structured status from `install_appimage`.
+      A non-zero `flatpak install` is now a failure even when its output says "already
+      installed" (the output-sniffing helper is gone). Already-installed apps are recognized by
+      `flatpak info` before anything runs — app IDs, `.flatpakref` files (by their `Name`, with
+      `--runtime` for runtimes) and the ref batch summary. `install_appimage` returns
+      `AppImageInstallResult(status, message)` with `installed` / `already-installed` / `failed`,
+      and the batch uses `status` instead of a message prefix.
 
 ### Phase 8 — Product polish & release hygiene *(XS–S; DOC-1 blocks the next stable release)*
 

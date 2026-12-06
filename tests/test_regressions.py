@@ -681,9 +681,10 @@ class F9AppImageInstallTests(unittest.TestCase):
             fake = root / "NotAnApp.AppImage"
             fake.write_bytes(b"\x7fELF" + b"\x00" * 200)
             with patch.object(Path, "home", return_value=root):
-                success, message = actions.install_appimage(str(fake))
-        self.assertFalse(success)
-        self.assertIn("not a type 1 or type 2 AppImage", message)
+                result = actions.install_appimage(str(fake))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.status, "failed")
+        self.assertIn("not a type 1 or type 2 AppImage", result.message)
 
     def test_install_uses_content_hash_identity(self):
         """F9: two different AppImages with the same name are distinct."""
@@ -695,14 +696,16 @@ class F9AppImageInstallTests(unittest.TestCase):
             root = Path(temporary)
             first = self._source(root, name="Demo.AppImage")
             with patch.object(Path, "home", return_value=root):
-                success, message = actions.install_appimage(str(first))
-                self.assertTrue(success, message)
+                first_result = actions.install_appimage(str(first))
+                self.assertTrue(first_result.ok, first_result.message)
+                self.assertEqual(first_result.status, "installed")
 
                 # Same file name, different content.
                 second = self._source(root, name="Demo.AppImage")
                 second.write_bytes(second.read_bytes() + b"-v2")
-                success, message = actions.install_appimage(str(second))
-                self.assertTrue(success, message)
+                second_result = actions.install_appimage(str(second))
+                self.assertTrue(second_result.ok, second_result.message)
+                self.assertEqual(second_result.status, "installed")
 
                 from appector.paths import appimage_dir
 
@@ -724,8 +727,8 @@ class F9AppImageInstallTests(unittest.TestCase):
                     side_effect=OSError("disk full mid-copy"),
                 ),
             ):
-                success, _message = actions.install_appimage(str(source))
-            self.assertFalse(success)
+                result = actions.install_appimage(str(source))
+            self.assertEqual(result.status, "failed")
             from appector.paths import appimage_dir
 
             parts = list(appimage_dir().glob(".*.part"))

@@ -242,15 +242,20 @@ def _flatpak_install_command(
     return cmd, None
 
 
-def _flatpak_is_installed(app_id: str, user_install: bool) -> bool:
-    """Locale-independent installed pre-check via `flatpak info` (F11)."""
+def _flatpak_is_installed(app_id: str, user_install: bool, runtime: bool = False) -> bool:
+    """Locale-independent installed pre-check via `flatpak info` (F11, F-08).
+
+    This is the only authority for "already installed": success is the
+    command's exit code, never the wording of install output.
+    """
     flatpak_command = shutil.which("flatpak")
     if not flatpak_command:
         return False
     scope = "--user" if user_install else "--system"
+    kind = "--runtime" if runtime else "--app"
     try:
         result = subprocess.run(
-            [flatpak_command, "info", "--app", scope, app_id],
+            [flatpak_command, "info", kind, scope, app_id],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -298,15 +303,11 @@ def install_flatpak_app_id(app_id: str, user_install: bool = True, output_callba
 
     _log_action(f"FLATPAK_INSTALL_START cmd={shlex.join(cmd)}")
 
-    def filtered_output(line):
-        if output_callback and "already installed" not in line.lower():
-            output_callback(line)
-
-    success, message = _run_command_stream(cmd, filtered_output if output_callback else None)
-
-    if not success and _flatpak_output_is_already_installed(message):
-        _log_action(f"FLATPAK_INSTALL_ALREADY_INSTALLED app_id={app_id}")
-        return True, f"Already installed: {app_id}"
+    # F-08: the exit code decides. A non-zero run stays a failure even when
+    # its output mentions "already installed"; the pre-check above is what
+    # recognizes an existing install. That keeps the result independent of
+    # flatpak's (localized) wording.
+    success, message = _run_command_stream(cmd, output_callback)
 
     if success:
         _log_action(f"FLATPAK_INSTALL_SUCCESS app_id={app_id}")
@@ -324,10 +325,6 @@ def install_flatpak_app_id(app_id: str, user_install: bool = True, output_callba
         _log_action(f"FLATPAK_INSTALL_FAILED app_id={app_id} error={message}")
 
     return success, message
-
-
-def _flatpak_output_is_already_installed(message: str):
-    return "already installed" in (message or "").lower()
 
 
 def parse_flatpak_app_inputs(text: str):
@@ -373,6 +370,7 @@ def install_flatpak_app_id_batch(app_ids, user_install: bool = True, output_call
         if output_callback:
             output_callback(f"[{index}/{total}] Installing {app_id}…")
 
+        was_installed = _flatpak_is_installed(app_id, user_install)
         success, message = install_flatpak_app_id(
             app_id,
             user_install,
@@ -381,7 +379,7 @@ def install_flatpak_app_id_batch(app_ids, user_install: bool = True, output_call
 
         if success:
             success_count += 1
-            if _flatpak_output_is_already_installed(message):
+            if was_installed:
                 already_installed.append(app_id)
                 result = "ALREADY INSTALLED"
             else:
@@ -492,6 +490,31 @@ def parse_flatpakref_file(path):
     except OSError:
         pass
     return fields
+
+
+def _flatpakref_ref_identity(fields):
+    """The app ID and app/runtime kind a ref file declares (F-08)."""
+    app_id = str(fields.get("name", "") or "").strip()
+    runtime = str(fields.get("isruntime", "") or "").strip().lower() in {
+        "true",
+        "yes",
+        "1",
+    }
+    return app_id, runtime
+
+
+def flatpakref_installed(path, user_install: bool, reviewed_fields=None) -> bool:
+    """Whether a .flatpakref's app or runtime is already installed (F-08).
+
+    Batches use this instead of parsing install output, so the summary's
+    "already installed" list follows the same exit-code check that the
+    install path uses.
+    """
+    fields = reviewed_fields or parse_flatpakref_file(path)
+    app_id, runtime = _flatpakref_ref_identity(fields)
+    if not app_id:
+        return False
+    return _flatpak_is_installed(app_id, user_install, runtime)
 
 
 def flatpakref_https_ok(fields) -> bool:
@@ -731,14 +754,18 @@ def install_flatpak_ref_file(
             "installation was run; review the file again."
         )
 
-    def filtered_output(line):
-        if output_callback and "already installed" not in line.lower():
-            output_callback(line)
-
     def finish(success, message):
         if success and digest:
             message = _maybe_delete_source_file(ref_path, delete_source, message)
         return success, message
+
+    # F-08: a ref file names its ref, so the installed state is checked with
+    # `flatpak info` before anything runs. Exit codes then decide the rest;
+    # install output is never parsed for "already installed".
+    ref_app_id, ref_is_runtime = _flatpakref_ref_identity(fields)
+    if ref_app_id and _flatpak_is_installed(ref_app_id, user_install, ref_is_runtime):
+        _log_action(f"FLATPAK_REF_ALREADY_INSTALLED app_id={ref_app_id}")
+        return finish(True, f"Already installed: {ref_app_id}")
 
     if staged_path is None:
         with tempfile.TemporaryDirectory(prefix="appector-flatpakref-") as tmp:
@@ -754,32 +781,22 @@ def install_flatpak_ref_file(
                     "No installation was run; review the file again."
                 )
             if not user_install:
-                return finish(*_install_staged_system(staged_path, digest, filtered_output))
+                return finish(*_install_staged_system(staged_path, digest, output_callback))
             success, message = _install_flatpak_location(
-                str(staged_path), True, filtered_output if output_callback else None
+                str(staged_path), True, output_callback
             )
-            if success or _flatpak_output_is_already_installed(message):
-                if _flatpak_output_is_already_installed(message) and not success:
-                    message = f"Already installed: {ref_path.stem}"
-                    _log_action(f"FLATPAK_REF_ALREADY_INSTALLED path={ref_path}")
-                return finish(True, message)
-            return False, message
+            return finish(success, message)
 
     if not user_install:
         success, message = _install_staged_system(
-            staged_path, digest, filtered_output
+            staged_path, digest, output_callback
         )
         return finish(success, message)
 
     success, message = _install_flatpak_location(
-        str(staged_path), True, filtered_output if output_callback else None
+        str(staged_path), True, output_callback
     )
-    if success or _flatpak_output_is_already_installed(message):
-        if _flatpak_output_is_already_installed(message) and not success:
-            message = f"Already installed: {ref_path.stem}"
-            _log_action(f"FLATPAK_REF_ALREADY_INSTALLED path={ref_path}")
-        return finish(True, message)
-    return False, message
+    return finish(success, message)
 
 
 def _install_staged_system(staged_path, digest, output_callback=None):

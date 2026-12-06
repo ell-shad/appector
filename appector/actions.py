@@ -54,7 +54,7 @@ from .managers.flatpak import (  # noqa: F401
 from .managers.flatpak import (  # noqa: F401
     _flatpak_install_command,
     _flatpak_is_installed,
-    _flatpak_output_is_already_installed,
+    flatpakref_installed,
     _format_flatpak_batch_summary,
     _install_flatpak_location,
 )
@@ -922,22 +922,22 @@ def install_flatpak_ref_batch(
         if output_callback:
             output_callback(f"[{index}/{total}] Installing {name}…")
 
+        absolute_key = str(Path(p).expanduser().absolute())
+        reviewed = (reviewed_fields_by_path or {}).get(absolute_key)
+        was_installed = flatpakref_installed(p, user_install, reviewed)
+
         success, message = install_flatpak_ref_file(
             str(p),
             user_install,
             output_callback,
             delete_source,
-            reviewed_fields=(reviewed_fields_by_path or {}).get(
-                str(Path(p).expanduser().absolute())
-            ),
-            staged=(staged_by_path or {}).get(
-                str(Path(p).expanduser().absolute())
-            ),
+            reviewed_fields=reviewed,
+            staged=(staged_by_path or {}).get(absolute_key),
         )
 
         if success:
             success_count += 1
-            if _flatpak_output_is_already_installed(message):
+            if was_installed:
                 already_installed.append(name)
                 result = "ALREADY INSTALLED"
             else:

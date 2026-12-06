@@ -334,10 +334,10 @@ class AppImageCopyIntegrityTests(unittest.TestCase):
                     return_value=home / ".local/share/app-manager/appimages",
                 ),
             ):
-                success, message = actions.install_appimage(source)
+                result = actions.install_appimage(source)
 
-            self.assertFalse(success)
-            self.assertIn("changed while it was being installed", message)
+            self.assertEqual(result.status, "failed")
+            self.assertIn("changed while it was being installed", result.message)
             installed = (
                 list(app_dir.glob("*.AppImage")) if app_dir.exists() else []
             )

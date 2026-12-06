@@ -3,6 +3,7 @@
 import hashlib
 import os
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from .._proc import _log_action
@@ -32,6 +33,28 @@ APPIMAGE_TYPE_MAGIC = {
     b"\x02": "AppImage type 2",
 }
 
+# F-08: the outcome is a value, not a (bool, message) pair callers have to
+# reinterpret by matching text. `status` is authoritative.
+APPIMAGE_STATUS_INSTALLED = "installed"
+APPIMAGE_STATUS_ALREADY_INSTALLED = "already-installed"
+APPIMAGE_STATUS_FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class AppImageInstallResult:
+    """Result of one AppImage install; inspect `status`, never the message."""
+
+    status: str
+    message: str
+
+    @property
+    def ok(self) -> bool:
+        return self.status != APPIMAGE_STATUS_FAILED
+
+    @property
+    def already_installed(self) -> bool:
+        return self.status == APPIMAGE_STATUS_ALREADY_INSTALLED
+
 
 def _validate_appimage_header(header: bytes):
     """(ok, reason) for the first bytes of an AppImage file."""
@@ -58,16 +81,22 @@ def install_appimage(path, delete_source=False):
     """Copy an AppImage into the per-user app directory and add a launcher."""
     source = Path(path).expanduser()
     if source.suffix.lower() != ".appimage":
-        return False, f"Not an AppImage file: {source}"
+        return AppImageInstallResult(
+            APPIMAGE_STATUS_FAILED, f"Not an AppImage file: {source}"
+        )
     if not source.is_file():
-        return False, f"AppImage file not found: {source}"
+        return AppImageInstallResult(
+            APPIMAGE_STATUS_FAILED, f"AppImage file not found: {source}"
+        )
 
     try:
         with source.open("rb") as appimage_file:
             header = appimage_file.read(APPIMAGE_HEADER_SIZE)
             _ok, reason = _validate_appimage_header(header)
             if not _ok:
-                return False, f"{reason}: {source.name}"
+                return AppImageInstallResult(
+                    APPIMAGE_STATUS_FAILED, f"{reason}: {source.name}"
+                )
             # F9: the identity is the *content* hash — two different
             # AppImages that share a file name are different installs.
             digest_source = hashlib.sha256()
@@ -76,7 +105,9 @@ def install_appimage(path, delete_source=False):
                 digest_source.update(chunk)
             content_hash = digest_source.hexdigest()
     except OSError as error:
-        return False, f"Could not read AppImage {source}: {error}"
+        return AppImageInstallResult(
+            APPIMAGE_STATUS_FAILED, f"Could not read AppImage {source}: {error}"
+        )
 
     slug = re.sub(r"[^A-Za-z0-9_-]+", "-", source.stem).strip("-") or "appimage"
     app_dir = appimage_dir()
@@ -97,12 +128,21 @@ def install_appimage(path, delete_source=False):
                     "X-AppManager-Installed-AppImage=true" in existing_content
                     and f"X-AppManager-AppImage-Path={resolved_source}" in existing_content
                 ):
-                    return True, f"Already installed: {source.stem}"
+                    return AppImageInstallResult(
+                        APPIMAGE_STATUS_ALREADY_INSTALLED,
+                        f"Already installed: {source.stem}",
+                    )
     except OSError as error:
-        return False, f"Could not resolve AppImage file {source}: {error}"
+        return AppImageInstallResult(
+            APPIMAGE_STATUS_FAILED,
+            f"Could not resolve AppImage file {source}: {error}",
+        )
 
     if "\n" in str(app_dir) or "\n" in str(desktop_dir):
-        return False, "AppImage installation paths cannot contain newline characters."
+        return AppImageInstallResult(
+            APPIMAGE_STATUS_FAILED,
+            "AppImage installation paths cannot contain newline characters.",
+        )
 
     digest = content_hash[:10]
     installed_image = app_dir / f"{slug}-{digest}.AppImage"
@@ -112,14 +152,24 @@ def install_appimage(path, delete_source=False):
         try:
             content = desktop_file.read_text(encoding="utf-8")
         except OSError as error:
-            return False, f"An AppImage installation already exists but could not be read: {error}"
+            return AppImageInstallResult(
+                APPIMAGE_STATUS_FAILED,
+                "An AppImage installation already exists but could not be "
+                f"read: {error}",
+            )
         if (
             "X-AppManager-Installed-AppImage=true" in content
             and f"X-AppManager-AppImage-Path={installed_image}" in content
             and installed_image.is_file()
         ):
-            return True, f"Already installed: {source.stem}"
-        return False, f"An AppImage installation already exists at {installed_image}."
+            return AppImageInstallResult(
+                APPIMAGE_STATUS_ALREADY_INSTALLED,
+                f"Already installed: {source.stem}",
+            )
+        return AppImageInstallResult(
+            APPIMAGE_STATUS_FAILED,
+            f"An AppImage installation already exists at {installed_image}.",
+        )
 
     try:
         app_dir.mkdir(parents=True, exist_ok=True)
@@ -140,9 +190,10 @@ def install_appimage(path, delete_source=False):
                 # match the digest embedded in the file and launcher names
                 # (the source could change between the two passes).
                 temp_image.unlink(missing_ok=True)
-                return False, (
+                return AppImageInstallResult(
+                    APPIMAGE_STATUS_FAILED,
                     f"The AppImage changed while it was being installed: "
-                    f"{source.name}. Install it again."
+                    f"{source.name}. Install it again.",
                 )
             os.replace(temp_image, installed_image)
         except OSError:
@@ -188,7 +239,9 @@ def install_appimage(path, delete_source=False):
             desktop_file.unlink(missing_ok=True)
         except OSError:
             pass
-        return False, f"Could not install AppImage {source.name}: {error}"
+        return AppImageInstallResult(
+            APPIMAGE_STATUS_FAILED, f"Could not install AppImage {source.name}: {error}"
+        )
 
     message = (
         f"Installed {display_name} for the current user.\n"
@@ -199,7 +252,7 @@ def install_appimage(path, delete_source=False):
     _log_action(f"APPIMAGE_INSTALL_SUCCESS source={source} installed={installed_image}")
     if delete_source:
         message = _maybe_delete_source_file(source, True, message)
-    return True, message
+    return AppImageInstallResult(APPIMAGE_STATUS_INSTALLED, message)
 
 
 def install_appimage_batch(paths, output_callback=None, delete_source=False):
@@ -213,15 +266,15 @@ def install_appimage_batch(paths, output_callback=None, delete_source=False):
         name = Path(path).name
         if output_callback:
             output_callback(f"[{index}/{len(paths)}] Installing {name}…")
-        success, message = install_appimage(path, delete_source=delete_source)
-        if success and message.startswith("Already installed:"):
+        result = install_appimage(path, delete_source=delete_source)
+        if result.status == APPIMAGE_STATUS_ALREADY_INSTALLED:
             already_installed.append(name)
             status = "ALREADY INSTALLED"
-        elif success:
+        elif result.ok:
             installed.append(name)
             status = "INSTALLED"
             if delete_source:
-                for line in message.splitlines():
+                for line in result.message.splitlines():
                     if (
                         "Moved installation file to Trash" in line
                         or "Could not move installation file to Trash" in line
@@ -229,7 +282,11 @@ def install_appimage_batch(paths, output_callback=None, delete_source=False):
                         source_file_results.append(f"{name}: {line}")
                         break
         else:
-            first_line = message.splitlines()[0] if message else "Installation failed"
+            first_line = (
+                result.message.splitlines()[0]
+                if result.message
+                else "Installation failed"
+            )
             failures.append(f"{name}: {first_line}")
             status = "FAILED"
         if output_callback:
