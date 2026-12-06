@@ -45,7 +45,19 @@ ignore = [
 
 [tool.coverage.run]
 source = ["appector"]
-omit = ["appector/window.py", "appector/ui/details_window.py", "appector/app_item.py", "appector/app.py", "appector/main.py"]
+# Modules that cannot be imported in the headless coverage job: they import
+# gi at module level, and CI's setup-python interpreter cannot see the system
+# python3-gi, so every test that touches them skips. Omitting them keeps the
+# percentage honest about the logic modules; the separate `ui-smoke` job
+# builds the real dialogs under Xvfb instead of measuring them.
+# main.py is *not* omitted: it is deliberately GTK-free and its version/
+# root-refusal paths are tested.
+omit = [
+    "appector/window.py",            # MainWindow: GTK widgets and signal wiring
+    "appector/ui/details_window.py", # Adw.Dialog built from live app state
+    "appector/app_item.py",          # GObject wrapper, only imported with GTK
+    "appector/app.py",               # Adw.Application entry point
+]
 
 [tool.coverage.report]
 # The GUI modules need a display; the floor covers the logic modules.

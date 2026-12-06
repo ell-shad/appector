@@ -34,6 +34,11 @@ therefore cannot see pre-releases.
 
 ### Changed
 
+- Internal: CI's coverage gate rose from 42% to 52% (the suite measures 55%
+  on a headless runner). `main.py` is now measured too — it is GTK-free and
+  tested — and the four GUI modules still excluded from the report are
+  documented in `pyproject.toml` with the reason (they import `gi` at module
+  level and are built for real by the `ui-smoke` job under Xvfb).
 - The batch confirmation dialog now explains each risk instead of only
   badging it: every blocked, high, medium or low item shows the policy's
   reason underneath, and the dialog says how many selected items have no

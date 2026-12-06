@@ -320,9 +320,20 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       The remaining broad catches in `window.py` are GTK signal boundaries and cosmetic
       fallbacks (`handler_disconnect`, sorter resets, icon lookups); they stay until A-01 moves
       the controllers out.
-- [ ] **A-02 (ratchet)** — move extracted logic into coverage-eligible modules, remove them from
+- [x] **A-02 (ratchet)** — move extracted logic into coverage-eligible modules, remove them from
       the `omit` list, raise `--fail-under=42` incrementally with each extraction; replace
       AST-parsing GUI tests with executed behaviour tests where feasible.
+      Measured with `coverage run -m unittest discover -s tests` (2026-12-06, 362 tests, 16
+      skipped): **55% total**. The extracted modules are measured and strong — `managers/deb.py`
+      81%, `managers/appimage.py` 76%, `managers/shared.py` 29% (thin Trash helper),
+      `snap_meta.py` 95%, `apt_metadata.py` 95%, `policy.py` 89%, `updater.py` 83%; the low
+      numbers are `scanners.py` 43%, `actions.py` 45% and `managers/flatpak.py` 61%.
+      `main.py` left the `omit` list (75%: it is GTK-free and its version/root-refusal paths are
+      tested). The four remaining omissions (`window.py`, `ui/details_window.py`,
+      `app_item.py`, `app.py`) all import `gi` at module level and are documented in
+      `pyproject.toml`; the `ui-smoke` CI job builds those dialogs under Xvfb instead. Floor
+      raised to `--fail-under=52` (three-point margin). AST-based GUI invariant tests remain
+      alongside `ui-smoke`; executed coverage of the omitted modules is still not measured.
 - **Exit (R2):** MainWindow is a composition root; all existing workflows behaviourally
   equivalent; coverage floor measurably rising.
 
