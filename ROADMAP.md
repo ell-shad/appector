@@ -339,7 +339,12 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       doubles for destructive actions in routine CI.
 - [ ] Package-install test validating helper ownership, permissions, installed path, polkit
       action IDs.
-- [ ] Keep CI practices: pinned Actions by SHA, APT repo consumption checks, provenance.
+- [x] Keep CI practices: pinned Actions by SHA, APT repo consumption checks, provenance.
+      Verified unchanged: every `uses:` in `ci.yml`, `release.yml` and `apt-repository.yml` is a
+      40-hex SHA; CI runs `scripts/check-apt-repository.sh`, which builds a signed copy, runs the
+      publish verify gate and drives a real apt client in an isolated apt root; `release.yml`
+      attests the .deb with `actions/attest-build-provenance`, and the APT job downloads that
+      attested asset rather than rebuilding.
 - **Exit (R2):** key workflows tested including helper and package-manager boundaries.
 
 ### Phase 7 — Functionality correctness backlog *(S, mostly independent)*
