@@ -350,14 +350,33 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       path, a sequence gap, a foreign nonce, a missing nonce and an exit without result.
 - [ ] Xvfb MainWindow lifecycle tests: startup, refresh, scan errors, search/filter, selection,
       view switching.
+      `tests/test_ui_lifecycle.py` now builds the real `MainWindow` under Xvfb and drives startup
+      (one scan, spinner/subtitle, refresh disabled), refresh, a finished and a failed scan,
+      the search debounce, and view switching (stack + saved `ui.json`), plus application
+      activation (one window, held CLI files flushed once). It skips without a display and runs
+      in the `ui-smoke` job. Selection and row-level interactions are still untested, and the
+      suite has not been observed green on a display yet.
 - [ ] Workflow-level tests: refresh → mark → preview → confirm → execute → refresh; install;
       cancellation; batch partial failure; post-operation refresh.
+      `tests/test_ui_lifecycle.py` covers the cancellation dialog's lifecycle (running task
+      cannot be closed, Cancel says "Cancelling…" and waits, a terminal state frees Close,
+      a partial stop reads "Stopped (partial)." and closing a running dialog cancels it). The
+      end-to-end mark/preview/confirm/execute chain is still not executed in a test.
 - [x] Mutation-style tests for the new gates (user-Flatpak `is_blocked`, metadata gate).
       The call-site tests pin both: blocking or gating removal makes them fail, and
       `MetadataGateTests` covers the remove and autoremove call sites, not just the helper.
 - [ ] Disposable **Ubuntu VM** integration job: real .deb install/remove, helper authorization,
       residual purge, multiarch, Snap/Flatpak scope — isolated image + fixture packages; test
       doubles for destructive actions in routine CI.
+      The `vm-integration` job in `ci.yml` now runs in a throwaway `ubuntu:24.04` container: it
+      builds the `.deb`, verifies and installs it with `apt-get`, checks the installed helper,
+      policy and launcher, then runs `tests/test_vm_integration.py` with
+      `APPECTOR_VM_INTEGRATION=1`. That module drives the installed client against the real
+      helper (`apt-get update`), and cancels a real removal of a fixture package whose `prerm`
+      sleeps: it proves apt (not dpkg) receives SIGTERM, the maintainer script finishes, the
+      helper reports `cancelled`, and `dpkg --audit` is clean. The module skips on every other
+      machine. Still open: a real polkit prompt, residual purge, multiarch, and Snap/Flatpak
+      scope, and the job has not run in Actions yet.
 - [x] Package-install test validating helper ownership, permissions, installed path, polkit
       action IDs.
       `scripts/verify-deb-package.sh` checks the built `.deb` as an installation would: the helper
