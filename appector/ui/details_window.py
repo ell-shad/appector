@@ -308,14 +308,23 @@ class DetailsWindow(DetailsCard):
 
         def on_confirm():
             self._removal_in_progress = True
-            # Only the APT flow blocks closing: it has a cancellable progress
-            # dialog. This flow has no Cancel button, so blocking close here
-            # would trap the user with no way to stop or dismiss it.
+            # CANCEL-1: this flow gets the same cancellable dialog as APT
+            # removal, so blocking close never leaves the user with a modal
+            # they can neither stop nor dismiss.
+            self._removal_cancel = CancelToken()
+            self._removal_progress = TaskProgressDialog(
+                self._parent_window,
+                f"Removing {name}",
+                cancel_token=self._removal_cancel,
+            )
+            self._removal_progress.present(self._parent_window)
+            self._removal_progress.set_status(f"Removing {name}…")
+            self.set_can_close(False)
             if self.remove_button:
                 self.remove_button.set_sensitive(False)
             run_async(
                 self.removal_worker,
-                on_error=lambda error: self._recovery(f"{error}"),
+                on_error=self._removal_failed,
                 name="details-removal",
             )
 
@@ -336,8 +345,30 @@ class DetailsWindow(DetailsCard):
         dialog.present(self._parent_window)
 
     def removal_worker(self):
-        success, message = execute_removal(self.app)
-        GLib.idle_add(self.on_removal_finished, success, message)
+        cancel = getattr(self, "_removal_cancel", None)
+        success, message = execute_removal(
+            self.app,
+            cancel=cancel.event if cancel is not None else None,
+        )
+        GLib.idle_add(
+            self.on_removal_finished,
+            success,
+            message,
+            bool(cancel is not None and cancel.cancelled and not success),
+        )
+
+    def _removal_failed(self, error):
+        """A crashed removal worker must finish its dialog and free the card."""
+        progress = getattr(self, "_removal_progress", None)
+        if progress is not None:
+            progress.finish_failure(error)
+            self._removal_progress = None
+        self._removal_in_progress = False
+        self.set_can_close(True)
+        if self.remove_button:
+            self.remove_button.set_sensitive(True)
+        self.show_result(False, f"The removal failed unexpectedly:\n{error}")
+        return False
 
     # ------------------------------------------------------------
     # APT removal flow
@@ -453,6 +484,8 @@ class DetailsWindow(DetailsCard):
         self.set_can_close(True)
 
         progress = getattr(self, "_apt_progress", None)
+        if progress is None:
+            progress = getattr(self, "_removal_progress", None)
         if progress is not None:
             if cancelled:
                 progress.finish_cancelled(message)
@@ -460,6 +493,7 @@ class DetailsWindow(DetailsCard):
                 progress.finish_success(message)
                 progress.close()
                 self._apt_progress = None
+                self._removal_progress = None
             else:
                 progress.finish_failure(message)
 

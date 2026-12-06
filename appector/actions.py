@@ -981,10 +981,16 @@ def install_flatpak_ref_batch(
 # Single non-APT removal
 # ------------------------------------------------------------
 
-def execute_removal(app):
+def execute_removal(app, cancel=None):
     """
     Used mostly for AppImage removal and some non-batch cases.
+
+    ``cancel`` is checked before each file is unlinked; a stopped removal
+    reports the files it already removed instead of claiming success.
     """
+
+    def cancelled():
+        return cancel is not None and cancel.is_set()
 
     key = app_key(app)
     manager = getattr(app, "manager", "")
@@ -1071,6 +1077,18 @@ def execute_removal(app):
             removed = []
             try:
                 for path in validated_paths:
+                    if cancelled():
+                        message = (
+                            "Cancelled before every file was removed.\n\n"
+                            "Removed files:\n" + "\n".join(removed)
+                            if removed
+                            else "Cancelled."
+                        )
+                        _log_action(
+                            f"REMOVE_CANCELLED {key} manager=AppImage "
+                            f"removed={len(removed)}"
+                        )
+                        return False, message
                     path.unlink()
                     removed.append(str(path))
             except OSError as error:
@@ -1110,6 +1128,10 @@ def execute_removal(app):
             _log_action(f"REMOVE_FAILED {key} manager=AppImage reason=file-not-found")
             return False, message
 
+        if cancelled():
+            _log_action(f"REMOVE_CANCELLED {key} manager=AppImage removed=0")
+            return False, "Cancelled."
+
         cmd_preview = f"rm {shlex.quote(str(path))}"
         _log_action(f"REMOVE_START {key} manager=AppImage cmd={cmd_preview}")
 
@@ -1122,6 +1144,56 @@ def execute_removal(app):
             message = str(e)
             _log_action(f"REMOVE_FAILED {key} manager=AppImage error={message}")
             return False, message
+
+    if manager == "Flatpak":
+        if cancelled():
+            _log_action(f"REMOVE_CANCELLED {key} manager=Flatpak removed=0")
+            return False, "Cancelled."
+        installation = str(getattr(app, "installation", "") or "").strip()
+        if installation.lower() in {"", "user"}:
+            executable = shutil.which("flatpak")
+            if not executable:
+                return False, "flatpak command not found."
+            _log_action(f"REMOVE_START {key} manager=Flatpak scope=user")
+            try:
+                returncode, output = _run_command_raw(
+                    [executable, "uninstall", "-y", "--user", "--", package_id],
+                    timeout=300,
+                    cancel=cancel,
+                )
+            except OSError as error:
+                _log_action(f"REMOVE_FAILED {key} manager=Flatpak error={error}")
+                return False, str(error)
+            if returncode == 130 and "Command was cancelled." in output:
+                _log_action(f"REMOVE_CANCELLED {key} manager=Flatpak")
+                return False, "Cancelled."
+            if returncode == 0:
+                _log_action(f"REMOVE_SUCCESS {key} manager=Flatpak scope=user")
+                return True, output or "Removed."
+            _log_action(f"REMOVE_FAILED {key} manager=Flatpak")
+            return False, output or "Flatpak removal failed."
+
+        # A system installation is removed through the named helper action,
+        # which re-validates the reference as root.
+        try:
+            result = helper_client.remove_flatpak_system(
+                [package_id],
+                installation=installation,
+                output_callback=None,
+                cancel=cancel,
+            )
+        except HelperUnavailable as error:
+            return False, str(error)
+        except OSError as error:
+            return False, f"Could not start the privileged helper: {error}"
+        if getattr(result, "cancelled", False):
+            _log_action(f"REMOVE_CANCELLED {key} manager=Flatpak scope=system")
+            return False, result.message or "Cancelled."
+        if result.ok:
+            _log_action(f"REMOVE_SUCCESS {key} manager=Flatpak scope=system")
+            return True, result.message or "Removed."
+        _log_action(f"REMOVE_FAILED {key} manager=Flatpak scope=system")
+        return False, result.message or "Flatpak removal failed."
 
     if manager == "Manual":
         paths = _manual_removal_paths(app)
@@ -1180,6 +1252,18 @@ def execute_removal(app):
             removed = []
             failures = []
             for value in validated_paths:
+                if cancelled():
+                    message = (
+                        "Cancelled before every file was removed.\n\n"
+                        "Removed:\n" + "\n".join(removed)
+                        if removed
+                        else "Cancelled."
+                    )
+                    _log_action(
+                        f"REMOVE_CANCELLED {key} manager=Manual "
+                        f"removed={len(removed)}"
+                    )
+                    return False, message
                 try:
                     Path(value).unlink()
                     removed.append(value)

@@ -494,7 +494,8 @@ def run(
             APT_COMMAND_LOCK.release()
 
 
-def _run_command_raw(cmd, timeout=900, env_overrides=None, uses_apt=None):
+def _run_command_raw(cmd, timeout=900, env_overrides=None, uses_apt=None,
+                     cancel=None):
     """Run a command and return (returncode, combined output).
 
     Kept as a thin compatibility wrapper over :func:`run`; new code should
@@ -505,6 +506,7 @@ def _run_command_raw(cmd, timeout=900, env_overrides=None, uses_apt=None):
         timeout=timeout,
         env_overrides=env_overrides,
         uses_apt=uses_apt,
+        cancel=cancel,
     )
     output = result.output
     if result.returncode:
