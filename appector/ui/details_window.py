@@ -362,6 +362,7 @@ class DetailsWindow(DetailsCard):
         progress = getattr(self, "_removal_progress", None)
         if progress is not None:
             progress.finish_failure(error)
+            progress.close()
             self._removal_progress = None
         self._removal_in_progress = False
         self.set_can_close(True)
@@ -467,6 +468,9 @@ class DetailsWindow(DetailsCard):
         progress = getattr(self, "_apt_progress", None)
         if progress is not None:
             progress.finish_failure(error)
+            # Closed so a retry cannot stack a second finished modal behind
+            # this one.
+            progress.close()
             self._apt_progress = None
         self._removal_in_progress = False
         self.set_can_close(True)
@@ -491,11 +495,13 @@ class DetailsWindow(DetailsCard):
                 progress.finish_cancelled(message)
             elif success:
                 progress.finish_success(message)
-                progress.close()
-                self._apt_progress = None
-                self._removal_progress = None
             else:
                 progress.finish_failure(message)
+            # Every terminal outcome closes the modal: the card shows the
+            # outcome too, and a retry must not stack finished dialogs.
+            progress.close()
+            self._apt_progress = None
+            self._removal_progress = None
 
         if success:
             if self.remove_button:

@@ -441,6 +441,29 @@ class CancellationReviewTests(unittest.TestCase):
         self.assertEqual(message, "Command was cancelled.")
         self.assertIs(run.call_args.kwargs["cancel"], cancel)
 
+    def test_single_flatpak_removal_rejects_an_unsafe_package_id(self):
+        from appector import actions
+
+        app = types.SimpleNamespace(
+            name="Example",
+            manager="Flatpak",
+            package_id="--user org.example.App",
+            installation="user",
+            details="",
+        )
+        with (
+            patch.object(actions, "is_blocked", return_value=False),
+            patch.object(actions, "can_remove", return_value=True),
+            patch.object(actions, "_run_command_raw") as run,
+            patch.object(actions.helper_client, "remove_flatpak_system") as helper,
+        ):
+            success, message = actions.execute_removal(app)
+
+        run.assert_not_called()
+        helper.assert_not_called()
+        self.assertFalse(success)
+        self.assertIn("Unsafe or invalid Flatpak package ID", message)
+
     def test_user_flatpak_removal_is_cancellable(self):
         from appector import actions
 
