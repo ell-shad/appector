@@ -1478,7 +1478,7 @@ def prepare_apt_removal(app, purge=False):
     return True, message, plan, "\n".join(warnings)
 
 
-def execute_apt_removal(app, purge=False, plan=None):
+def execute_apt_removal(app, purge=False, plan=None, cancel=None):
     """Execute an APT removal that the user confirmed via `prepare_apt_removal`.
 
     S4: the confirmed :class:`Plan` is mandatory. The removal is re-simulated
@@ -1532,6 +1532,7 @@ def execute_apt_removal(app, purge=False, plan=None):
             plan=plan,
             purge=purge,
             output_callback=None,
+            cancel=cancel,
         )
     except HelperUnavailable as error:
         return False, f"{error}"
