@@ -27,6 +27,17 @@ class DebianVersionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _is_newer("1.0; touch /tmp/not-run", "0.9")
 
+    def test_in_process_comparator_is_used_when_dpkg_is_unavailable(self):
+        with patch(
+            "appector.updater.subprocess.run",
+            side_effect=[
+                OSError("dpkg missing"),
+                OSError("dpkg missing"),
+                OSError("dpkg missing"),
+            ],
+        ):
+            self.assertTrue(_is_newer("1.10", "1.9"))
+
 
 class ReleaseCheckTests(unittest.TestCase):
     def _response(self, payload):

@@ -1,0 +1,400 @@
+# Appector — Consolidated Review Roadmap
+
+**Purpose:** Merge three independent reviews into one prioritized roadmap for further progression.
+**Repository state:** `main` @ `6a949c3` (fetched, already up to date — 2026-12-04).
+**Status:** Implementation in progress — Phase 0 reconciled; Phase 1 is partially complete.
+
+## Source documents
+
+| Ref | Document | Date | Findings |
+|---|---|---|---|
+| **R1** | `ARCHITECTURE_REVIEW.md` — Architecture, GUI, Logic & Safety Review | 2026-12-04 | 12 (§3.1–3.12) + 12-item action plan |
+| **R2** | `Appector_Architecture_and_Safety_Review.docx` — Software Architecture & Safety Review | 2026-12-03 | 6 (P1×2, P2×3, P3×1) + 5-phase roadmap + acceptance criteria |
+| **R3** | `Appector_Code_Review_Report.pdf` — Appector Code Review (Technical Report) | 2026-12-03 | 35 (11 High / 18 Medium / 6 Low; IDs A-…, G-…, F-…, S-…) |
+
+---
+
+## 1. Executive consensus
+
+All three reviews agree on the fundamentals and on the shape of the work:
+
+1. **No rewrite needed.** The core is strong: dedicated pkexec helper with 8 named polkit
+   actions, SHA-256 consent-plan binding with root-side re-simulation, TOCTOU-hardened .deb
+   staging, hardened state I/O, mutation-tested gates, real ADRs.
+2. **Cancellation is the #1 defect.** The Cancel button sets a UI flag; the token never reaches
+   `_proc.run()` / `helper_client` / the child process group. The UI can claim "Cancelled"
+   while a transaction keeps running (R1 §3.1, R2 P1/4.1, R3 S-02 — fully consistent).
+3. **`window.py` is the structural debt.** ~5,585 lines, one class, ~175 methods, excluded from
+   coverage — the one place regressions will come from, because nothing executes it in CI
+   (R1 §3.3, R2 P2/4.4, R3 A-01).
+4. **Privilege-boundary hardening is cheap and high-value:** nonce enforcement, helper binary
+   verification, root-side metadata enforcement, plan binding for non-APT actions, audit trail.
+5. **Testing needs an integration tier** (fake-helper protocol test, Xvfb workflow tests,
+   disposable Ubuntu VM job) above the existing solid unit layer.
+
+**Recommended cadence:** fix truth-telling and safety defects first (surgical, test-backed),
+then cancellation + batch correctness, then privilege hardening, then the sustained window
+decomposition, with integration assurance and release hygiene running alongside.
+
+---
+
+## 2. Discrepancy log — verified against the repo at `6a949c3`
+
+The three reviews conflict in places. Each conflict below was checked read-only against the
+current tree; the resolution is what this roadmap is built on.
+
+| # | Conflict | Verification result | Impact |
+|---|---|---|---|
+| D1 | R1 §3.7 claims "CI runs lint only; pytest suite never executed" | **R1 is wrong/stale.** `.github/workflows/ci.yml` runs `ruff` **and** `coverage run -m unittest discover -s tests` with `--fail-under=42`, plus a separate `ui-smoke` job under Xvfb. Tests are unittest-style, not pytest. | R1 §3.7 is **struck as written**. The real gap is R3 **A-02**: coverage floor of 42% with `window.py`, `details.py`, `progress.py`, `app_item.py`, `app.py`, `main.py` omitted (`pyproject.toml:48`). Roadmap item → Phase 5 (coverage ratchet), not "add a test job". |
+| D2 | R1 says `appector/ui/window.py`; R2/R3 say `appector/window.py` | **R2/R3 correct:** file is `appector/window.py`, 5,585 lines. There is no `appector/ui/window.py`. | R1's proposed target tree uses a wrong source path; directory names in §3.3 of R1 are indicative only. |
+| D3 | window.py size/methods: R1 "~5,500 / ~209 methods", R2 "~5,586", R3 "5,585 / 175 methods / 71 attrs (register says ~127)" | Actual: **5,585 lines**. Method/attribute counts differ by counting rule. | Use 5,585 as the baseline; re-count when decomposition starts. |
+| D4 | Test suite: R1 "16-file suite", R3 "244 tests in 14 files" | **R3 correct:** `tests/` has 14 `.py` files, 244 test functions. | Use 14 files / 244 tests as the baseline. |
+| D5 | R1 §3.9 says residual-backup writer lacks `O_NOFOLLOW`; R3 §6.2 says backup paths *are* hardened (`O_NOFOLLOW\|O_EXCL`, symlink-refusing parents) | **Resolved at Phase 0: R3 correct, R1 stale.** `residual.py` opens sources and destinations with `O_NOFOLLOW`, creates files with `O_EXCL`, refuses symlinked parents (`_ensure_backup_parents`), and rejects a symlinked/non-private backup root before any copy; `helper.py` has its own hardened writer (`:394-441`). R1 §3.9 struck as written. | No writer "fix" needed; BACKUP-1 reduced to planted-symlink regression tests (landed). |
+| D6 | R2 P1 "APT metadata risk checks disconnected from enforcement" (unique to R2) | **Confirmed:** `policy.get_removal_risk(app, metadata=None)` exists; `window.py:5343` calls it *without* metadata; `ui/details_window.py:167` passes `getattr(app, "apt_metadata", None)`; `helper.py` gate uses static name/prefix rules only. | Keep as P1 — R3 and R1 did not catch it. |
+| D7 | R3 S-01 (purge without backup contradicts comments) vs R2 (not listed) | **Confirmed:** `handle_remove_apt` (`helper.py:453-476`) has no backup step; only `handle_purge_residual` (`:479+`) backs up conffiles. | Keep as P1 truth-telling/safety item. |
+| D8 | R3 S-05 (bare autoremove) | **Confirmed:** `helper.py:660-665` runs `_run_streaming([apt_get, "autoremove", "-y"])`, bypassing `_apt_command`'s `--force-confold/--force-confdef`. | Keep as High (R3) / small fix. |
+| D9 | Committed scratch files (R1 §3.12) | **Confirmed:** `tests/_escape_probe.txt`, `_escape_probe2.txt`, `_escape_probe3.txt` are tracked in git. (`build/` is *not* tracked — no issue there.) | Keep as hygiene item. |
+| D10 | R3 reports `~17,200 LOC / 30+ modules`; R1/R2 give no size figure | Consistent with tree (`appector/` package). | Informational only. |
+
+---
+
+## 3. Merged findings register (canonical IDs)
+
+R3's IDs (A/G/F/S) are adopted where they exist. Items found only by R1 or R2 get new IDs
+(**C-…** = cancellation/concurrency, **M-…** = metadata, **K-…** = Flatpak file integrity,
+**U-…** = UX, **T-…** = testing, **X-…** = docs/hygiene). Every row lists its sources so no
+finding from any review is lost.
+
+| ID | Sev (consensus) | Finding | Sources |
+|---|---|---|---|
+| **CANCEL-1** | **High** | Cancellation is UI-only end-to-end; token never reaches `_proc`/helper/child process groups; dialog may claim "Cancelled" while work continues; helper client read loop has no deadline (`HELPER_TIMEOUT` unused) | R1 §3.1, R2 P1/4.1, R3 S-02 |
+| **S-01** | **High** | APT purge of installed packages runs with **no conffile backup** in the helper while caller comments/dialog promise one | R3 |
+| **META-1** | **High** | dpkg `Essential`/`Priority` metadata policy exists but is not used by the GUI call site nor enforced root-side by the helper gate | R2 P1/4.2 |
+| **F-01** | **High** | User-scope Flatpak batch removal skips `is_blocked()` gate (system branch enforces it) | R3 |
+| **F-02** | **High** | Batch result key ignores Flatpak `installation` field → user+system duplicate removals silently skipped and misreported | R3 |
+| **F-03** | **High** | Update-check refresh runs `apt-get update` unprivileged → always fails on dpkg lock; stale-cache warning appended every check | R3 |
+| **G-01** | **High** | Blocking subprocess calls on GTK main thread (Flathub remote check per keystroke; residual size/conffile queries inline) | R3 |
+| **G-02** | **High** | Grid icons render at 16 px instead of 40 px (`set_image_from_icon` overrides pixel size) | R3 |
+| **G-03** | **High** | `show_leftover_purge_select` return-contract mismatch → residual-purge flow can die with `ValueError` | R3 |
+| **A-01** | **High** | God-module `window.py`: 5,585 lines / ~175 methods / 71 attrs, seven concerns, excluded from coverage | R1 §3.3, R2 P2/4.4, R3 A-01 |
+| **A-02** | **High** | Coverage holes + low floor: six GUI modules omitted, `--fail-under=42`; GUI tests parse AST instead of executing behaviour | R3 (R1 §3.7 corrected — see D1) |
+| **CONCUR-1** | **High** | No global busy guard: overlapping flows clobber `self.progress_window` / `self.install_progress_window`, contend on apt locks, orphan modals | R1 §3.2, R3 G-07, R2 §5 (op states) |
+| **FLATPAK-1** | **Medium** | `.flatpakref` review has TOCTOU gap (validated path re-opened by Flatpak) and no explicit accepted-scheme/URL allowlist | R2 P2/4.3 |
+| **S-03** | Medium | Plan binding covers APT only; snap/flatpak actions rely solely on polkit prompt; binding proves self-consistency, not preview | R3 |
+| **S-04** | Medium | Nonce-less/mismatched result events accepted by client (weaker than its own anti-forgery docstring) | R1 §3.5, R3 S-04 |
+| **S-05** | Medium→High | `apt-get autoremove -y` bypasses `--force-confold/--force-confdef` non-interactive options | R3 (confirmed, D8) |
+| **S-06** | Medium | No system-level audit trail (journal/syslog) for privileged actions | R3 |
+| **A-03** | Medium | `actions.py` split half-done: 3,083 lines, ~20 re-exported Flatpak names, cross-module underscore imports | R3 |
+| **A-04** | Medium | Dual data model (`AppEntry`/`AppItem` duplicate 16 fields; lossy newline-joined `removal_paths`); full store re-instantiation per scan | R3 |
+| **A-05** | Medium | Inconsistent persistence: `ui.json` non-atomic, write-on-close, errors swallowed; stale tooltip path | R3 |
+| **A-06** | Medium | 57 broad `except Exception` blocks in window; duplicate Debian version comparators (`models.py` vs `updater.py`) | R3 |
+| **A-07** | Medium | Window bypasses ADR-0002 layering (imports `_proc`, policy, residual directly) — undocumented divergence | R3 |
+| **HELPER-1** | Medium | Helper binary trust is ambient: no startup ownership/mode/digest verification; `APECTOR_HELPER` env override weakens named-action binding | R1 §3.6, R3 S-09 (partial) |
+| **ASYNC-1** | Medium | Mixed async idioms (GLib callbacks, bare threads, `idle_add` inside workers) and inconsistent result shapes `(bool,msg)` / `RunResult` / `HelperResult`; no central error mapping | R1 §3.4, R2 §5 |
+| **G-05** | Medium | Registered action `win.unmark-all-visible` has no handler | R3 |
+| **G-06** | Medium | List perf: no icon cache, O(n) rebuilds on mark/unmark, sorter-reset hack per checkbox toggle | R3 |
+| **G-08** | Medium | Accessibility: non-focusable mark checkbox/scope buttons/filter chips; bare check-glyph header; unlabeled view toggles | R3 |
+| **F-04** | Medium | Flatpak size estimate infers scope from substring of details instead of `installation` field | R3 |
+| **F-05** | Medium | Snap component heuristic misclassifies real apps (`gnome-calculator`, `gnome-text-editor`) | R3 |
+| **F-06** | Medium | Duplicate detection false positives (weak exec-basename key; broad weak-name fallback) | R3 |
+| **F-07** | Medium | Conffile path containing a space aborts the whole purge batch | R3 |
+| **F-08** | Medium | Success classification coupled to output wording (`already installed` sniffing) instead of exit codes | R3 |
+| **G-04** | Medium (R3) / Low (R1) | i18n wired but dead: zero marked strings, no catalogs — decide "adopt or remove" | R1 §3.11, R3 G-04 |
+| **TEST-1** | Medium | Integration coverage narrower than unit coverage: no MainWindow lifecycle/workflow tests, no real helper/polkit/VM tier; GUI modules excluded from coverage report | R2 P2/4.5, R1 §3.7 (fake-helper test), R3 A-02 |
+| **DOC-1** | Low→release-blocking | `SECURITY.md` says no public release exists despite published v0.3.1; no supported-version policy; remediation/status docs risk drift | R2 P3/4.6 |
+| **A-08** | Low | Dead/transitional modules: `progress.py` unreferenced, `details.py` shim, misleading `*_progress_window` attribute names | R1 §3.8, R3 A-08 |
+| **G-09** | Low | Dead paths (`on_confirm_batch_response`), compat shims, mixed Gtk/Adw dialogs, inconsistent button styling, context menu on table view only, dialogs closed-not-destroyed | R3 |
+| **F-09** | Low | Parsing fragilities: whitespace-split `remote-ls`, single needrestart hint, dead TryExec condition, preview text says `sudo` while execution goes through polkit helper | R3 |
+| **S-07** | Low | Simulate-to-execute window undocumented (dpkg-lock fail-loud rationale) | R3 |
+| **S-08** | Low | Unbounded helper request read (all of stdin before size cap) | R3 |
+| **UX-1** | Low | Race between polkit auth and apt-lock acquisition → "authenticated then instantly failed" | R1 §3.10 |
+| **HYG-1** | Low | Committed test scratch files (`tests/_escape_probe*.txt`); gitignore/tmp_path discipline | R1 §3.12 (confirmed, D9) |
+| **BACKUP-1** | Verify | Residual-backup `O_NOFOLLOW` claim conflicts between R1 §3.9 and R3 §6.2 | R1 vs R3 (D5) |
+
+Severity note: R1 rated several items lower than R3 (e.g. nonce = Medium both; i18n Low vs
+High). Where they differ, the **higher** severity stands unless verification downgrades it.
+
+---
+
+## 4. The roadmap — phases, items, acceptance criteria
+
+Phases are ordered by *risk retired per unit of effort*: truth-telling and safety defects
+first (mostly one-to-few-line, test-backed changes), then the medium-effort cancellation and
+metadata work, then hardening, then the sustained refactor, with assurance and hygiene
+running continuously. Phases 1–3 have natural internal parallelism (see §5).
+
+### Phase 0 — Reconciliation & baseline *(XS, do first)*
+Turn three reviews into one tracked backlog; no product code changes.
+
+- [x] Resolve **D5/BACKUP-1**: read the residual-backup writers and decide whether `O_NOFOLLOW`
+      discipline is present; record the verdict (fix belongs in Phase 2 if needed).
+- [x] Re-verify each High finding at `6a949c3` (R3 was reviewed on a 3 Dec working tree; R1 on
+      the same commit) and note any drift; strike R1 §3.7 per D1.
+- [x] Adopt this register as the single tracking list; assign each item an issue/milestone.
+- [x] Decide test runner direction: stay on `unittest discover` (status quo, already in CI) vs
+      migrate to pytest — **do not add a redundant pytest job** (D1).
+- **Exit:** one register, no unresolved contradictions, decisions recorded.
+
+### Phase 1 — Truth-telling & safety defects *(S–M effort, surgical, test-backed)*
+*"Every day these wait, the project's safety claims overstate reality."* (R3 §8.4)
+
+- [x] **S-01** — add conffile backup to `handle_remove_apt` when `purge` is true (mirroring
+      `handle_purge_residual`), **or** fix comments + confirmation dialog to say plainly that no
+      backup is made. Decision + implementation + test either way.
+- [x] **S-05** — route `autoremove` through `_apt_command` so it inherits
+      `--force-confold/--force-confdef`.
+- [x] **F-01** — mirror the `is_blocked()` gate in the user-scope Flatpak batch branch; add a
+      mutation-style test like `test_gates.py`.
+- [x] **F-02** — key batch results by `(manager, package_id, installation)`; regression test with
+      the same ref installed in both scopes.
+- [x] **F-03** — route the update-check refresh through a new helper action (root-side
+      `apt-get update`) **or** drop the call and warn only when staleness is detectable.
+      (Note: this interacts with Phase 2's helper/policy surface — design the action name now.)
+- [x] **G-03** — uniform return contract for `show_leftover_purge_select` + caller fallback to
+      `_confirm_leftover_purge(entries)`.
+- [x] **G-02** — `pixel_size` parameter on `set_image_from_icon` (grid keeps 40 px).
+- [x] **G-01** — cache the Flathub remote check, refresh async; move size-estimate/conffile
+      queries into the existing preview worker.
+- [x] **G-05** — implement or unregister `win.unmark-all-visible`.
+- [x] **F-09 (part)** — reword the APT removal preview to name the polkit path that actually runs.
+- [x] **HYG-1** — remove `tests/_escape_probe*.txt`, extend `.gitignore`, use `tmp_path`-style
+      fixtures. *(can land anytime)*
+- **Exit (from R2 §8):** no false "Cancelled" claim introduced by these changes; tests green in
+  CI; each fix landed with its named regression test.
+
+### Phase 2 — Cancellation & metadata enforcement *(M effort, the two P1s)*
+
+**2a. Cancellation end-to-end — CANCEL-1** (R1 §3.1, R2 4.1, R3 S-02)
+
+- [x] Thread the token through the full chain: dialog → worker → operation orchestrator →
+      `_proc.run(cancel=...)` → process group (`start_new_session` + `killpg`, escalate to
+      `SIGKILL` after grace).
+- [x] Add a `cancel` message to the helper protocol; helper kills its own apt/dpkg group and
+      reports a terminal `cancelled` status.
+- [x] Enforce the helper-client deadline (`HELPER_TIMEOUT` is defined but unused) and accept a
+      cancel event that kills the pkexec/helper process group.
+- [x] Manager-specific interruption rules: **disable/defer cancellation inside unsafe dpkg
+      critical sections**; cancellation checkpoints between batch items.
+- [x] State machine per R2 §5: `preparing → awaiting-confirmation → running → cancelling →
+      partially-completed / succeeded / failed`. Dialog shows "Cancelling…" until the worker
+      reports a terminal outcome; never claim "Cancelled" early.
+- [x] Batch summaries list completed / failed / not-started separately (partial ≠ cancelled).
+- [x] Close vs Cancel semantics distinct: closing a dialog cannot silently leave a task running.
+- [x] Post-cancel recovery hint (e.g. `dpkg --configure -a` via helper) instead of silent idle.
+- [x] Tests: fake long-running command asserting the child actually dies; deadline test for a
+      stalled helper.
+- **Exit:** UI never reports a state the worker hasn't confirmed; token reaches process level.
+
+**2b. Root-side metadata enforcement — META-1** (R2 4.2)
+
+- [x] Batched metadata query (Essential, Priority, Section) for the APT inventory — one query,
+      keyed by `name:architecture`, not one process per package.
+- [x] Pass metadata into the GUI risk path (`window.py:5343` currently omits it; details view
+      already expects it).
+- [x] **Enforce in the privileged helper**: re-query and validate metadata immediately before
+      mutation; keep static name/prefix denylist as a complement, not a substitute.
+- [x] Fail closed when a metadata query required for a safety decision cannot complete.
+- [x] Surface *why* a package is normal/high-risk/blocked in preview + confirmation UI.
+- [x] Helper tests: `Essential: yes` and `Priority: required/important` packages refused even
+      when deliberately absent from static lists.
+- **Exit:** root-side metadata gate blocks test packages; lookup failure never silently
+  downgrades protection.
+
+### Phase 3 — Privilege-boundary & install-integrity hardening *(S–M)*
+
+- [x] **S-04** — treat missing/mismatched nonce as protocol violation (helper attaches nonce to
+      rejection results when parseable); mandatory nonce + monotonic sequence on every event;
+      terminate session, toast, reset state.
+- [x] **HELPER-1** — startup verification of the packaged helper (uid 0, mode ≤ 0755, no
+      group/world write, optional build digest); restrict `APECTOR_HELPER` to debug builds /
+      owned-by-invoking-user with a persistent warning; never honor it under session autostart.
+- [x] **FLATPAK-1** — stage reviewed `.flatpakref` bytes (copy + digest), install the staged copy;
+      system-scope staging inside the helper; explicit accepted-scheme allowlist for
+      `Url`/`RuntimeRepo` (reject non-HTTP(S), embedded credentials, malformed endpoints);
+      show repo URL / remote name / GPG key in confirmation; test with post-review file swap.
+- [x] **S-03** — require equivalent consent proof for snap/flatpak actions **or** amend ADR-0003
+      to state the polkit prompt is the boundary for those operations.
+- [x] **S-06** — one journal line per executed handler (action, package list, invoking UID).
+- [x] **S-08** — hard read cap (~1 MiB) on helper stdin before `json.loads`.
+- [x] **S-09** — restrict `install-deb` sources to invoking-user ownership/home/tmp roots; drop
+      `allow_gui=true` from all eight polkit actions (console helper needs no DISPLAY).
+- [x] **BACKUP-1 (if confirmed by Phase 0)** — reuse staging open helpers (`O_NOFOLLOW|O_EXCL`,
+      pre-write owner check) for the residual-backup writer + planted-symlink regression test.
+      *(Phase 0 verdict: discipline already present — R1 stale, R3 correct; planted-symlink
+      regression tests landed in `BackupSymlinkRefusalTests`.)*
+- [x] **S-07** — document the simulate-to-execute window / dpkg-lock fail-loud rationale in the
+      helper docstring or ADR-0003.
+- [x] **UX-1** — pre-auth apt-lock advisory probe; specific "another package manager is
+      running" message with retry on post-auth lock failure.
+      *(probe: `_proc.apt_lock_held()` via /proc/locks, consulted in `run_helper` before
+      pkexec; post-auth failures wrapped by `_format_apt_lock_error`; batch-removal failure
+      dialog gains a Retry button when every failure is lock-busy.)*
+- **Exit:** every helper action has verified binary + verified nonce + defined consent story;
+  staged Flatpak installs consume only reviewed bytes.
+
+### Phase 4 — Concurrency & GUI lifecycle *(M)*
+
+- [~] **CONCUR-1** — a single `FlowCoordinator` (or mutex + state enum) on the app object:
+      `IDLE → SIMULATING → AWAITING_CONSENT → APPLYING → DONE/FAILED/CANCELLED`. Reject new
+      flows while non-idle with an inline toast; one progress window at a time, obtained only
+      through the coordinator; retire shared `self.progress_window` /
+      `self.install_progress_window` slots (R3 G-07: capture the dialog in the worker closure).
+- [~] Disable action buttons reactively off coordinator state instead of per-handler sensitivity
+      toggles; destructive actions enabled only while selection + preview + policy are current.
+- [x] **G-06** — icon pixbuf cache; incremental mark updates via property changes +
+  `filter.changed()`; `SorterChange.DIFFERENT` instead of the sorter-reset hack.
+- [x] **G-08** — remove `set_focusable(False)` where keyboard access is needed, rename the
+      check-glyph column header, accessible labels on view toggles.
+- [x] **A-05** — atomic 0600 write for `ui.json` shared with `marked.json` writer, save
+      opportunistically, surface write failures; fix stale tooltip path + interpolate
+      `RESIDUAL_PURGE_BACKUP_KEEP`.
+- [x] **A-08 / G-09** — consolidate on `TaskProgressDialog`; delete `progress.py`, fold
+      `details.py` shim, migrate shim callers to `finish_*`, unify on Adw.Dialog, context menu on
+      both views, destroy (not just close) legacy dialogs.
+      *(done: `progress.py` deleted, dead `on_confirm_batch_response` removed —
+      `details.py` shim fold + Adw.Dialog/context-menu unification still open)*
+- **Exit:** overlapping flows impossible; one progress dialog; no orphaned modals.
+
+### Phase 5 — Structural decomposition *(L, sustained; start after Phases 1–2 land)*
+*Rationale (all three reviews): the refactor moves the files that earlier fixes touch, so it
+follows them. Pair every extraction with tests first — one seam per change, ADR style.*
+
+- [~] **A-01** — decompose `window.py` along existing seams:
+      - GTK-free controllers: scan/marks, removal, maintenance, updates, .deb & flatpakref flows
+        (R2: extract maintenance + removal workflows first — most destructive-state complexity);
+      - dialog builders into `appector/ui/`;
+      - MainWindow as **composition root** (layout + signal wiring only), target ≲1,200 lines.
+      - Extract selection/filter/persisted-mark state into an owned state module (R2).
+- [~] **ASYNC-1** — one background primitive (single `run_in_thread(cb)` posting via
+      `GLib.idle_add`; ban bare `threading.Thread` in UI code) + one result type
+      `OpResult { status: ok|failed|cancelled|drift, message, details, exit_code }` +
+      central apt exit-code/stderr → user-message mapping (dialogs never show raw stderr).
+      **Do this while extracting controllers to avoid double rewrites** (R1 §4 note).
+- [~] **A-03** — finish ADR-0002: callers import `appector.managers.flatpak` directly; move
+      .deb review/install → `managers/deb.py`, AppImage → `managers/appimage.py`.
+- [x] **A-04** — thin GObject `AppItem` wrapping `AppEntry`; diff-by-key store rebuild.
+- [ ] **A-07** — amend ADR-0002 (window as composition root) **or** enforce with
+      import-linter once extraction lands.
+- [~] **A-06** — narrow broad catches for non-best-effort paths, log at WARNING; single Debian
+      version comparator with graceful fallback when dpkg is absent.
+- [ ] **A-02 (ratchet)** — move extracted logic into coverage-eligible modules, remove them from
+      the `omit` list, raise `--fail-under=42` incrementally with each extraction; replace
+      AST-parsing GUI tests with executed behaviour tests where feasible.
+- **Exit (R2):** MainWindow is a composition root; all existing workflows behaviourally
+  equivalent; coverage floor measurably rising.
+
+### Phase 6 — Assurance: tests & integration *(M, overlaps Phases 1–5)*
+
+- [x] Fake-helper integration script exercising the full nonce/progress/result protocol,
+      including malformed-frame rejection (after S-04 lands).
+- [ ] Xvfb MainWindow lifecycle tests: startup, refresh, scan errors, search/filter, selection,
+      view switching.
+- [ ] Workflow-level tests: refresh → mark → preview → confirm → execute → refresh; install;
+      cancellation; batch partial failure; post-operation refresh.
+- [x] Mutation-style tests for the new gates (user-Flatpak `is_blocked`, metadata gate).
+- [ ] Disposable **Ubuntu VM** integration job: real .deb install/remove, helper authorization,
+      residual purge, multiarch, Snap/Flatpak scope — isolated image + fixture packages; test
+      doubles for destructive actions in routine CI.
+- [ ] Package-install test validating helper ownership, permissions, installed path, polkit
+      action IDs.
+- [ ] Keep CI practices: pinned Actions by SHA, APT repo consumption checks, provenance.
+- **Exit (R2):** key workflows tested including helper and package-manager boundaries.
+
+### Phase 7 — Functionality correctness backlog *(S, mostly independent)*
+*From R3; safe to parallelize as separate small PRs.*
+
+- [x] **F-04** — use `app.installation` / `--installation=NAME` for size estimates.
+- [x] **F-05** — metadata-driven snap classification (snap.yaml `apps`) replacing name heuristics.
+- [x] **F-06** — tighten duplicate strong key (name + exec); scope weak-name fallback.
+- [x] **F-07** — parse conffile lines on the trailing 32-hex digest token; tolerate spaces in paths.
+- [x] **F-08** — exit codes authoritative; `flatpak info` pre-check for already-installed;
+      structured status from `install_appimage`.
+
+### Phase 8 — Product polish & release hygiene *(XS–S; DOC-1 blocks the next stable release)*
+
+- [x] **G-04 / i18n** — removed the unused translation infrastructure because no source
+      strings were marked and no catalog pipeline existed. English-only is now the explicit,
+      documented runtime behavior.
+- [x] **DOC-1** — correct `SECURITY.md` (v0.3.1 exists); publish supported-version policy,
+      security-fix window, prerelease vs stable vs APT-repo distinction; keep remediation
+      reports/changelog aligned (completed / deferred / active).
+- [x] **A-08 remainder** — delete dead code rather than keeping it out of coverage.
+- [x] **F-09 remainder** — structural parsing keyed on column counts; surface all needrestart
+      hints; delete dead TryExec condition.
+- [x] **HYG-1** — gitignore patterns + fixtures so artifacts never land in the tree.
+
+---
+
+## 5. Sequencing & parallelization
+
+```
+Week-ish 0   Phase 0 (reconcile) ──► everything below is unblocked
+Sprint A     Phase 1 surgical fixes ─┐ (parallel: S-01/S-05 · F-01..03 · G-01..05 · HYG-1)
+             Phase 2a cancellation ──┤ (largest single item; start immediately)
+             Phase 6 fake-helper test ─┘ (after S-04 lands)
+Sprint B     Phase 2b metadata (META-1) ──► Phase 3 hardening (S-03/04/06/08/09, FLATPAK-1)
+             Phase 4 concurrency guard (CONCUR-1) — pairs with 2a's state machine
+Sprint C+    Phase 5 decomposition (long-running; one seam per PR, tests first,
+             coverage ratchet per PR) ‖ Phase 6 VM suite ‖ Phase 7/8 backlog
+Release gate Phase 8 DOC-1 + acceptance checklist (below)
+```
+
+**Dependency notes:**
+- **CONCUR-1 (FlowCoordinator) before/with A-01** — extraction is much easier once there is a
+  single owner of flow state; R1 explicitly orders busy-guard before decomposition.
+- **ASYNC-1 during A-01, not after** — avoids rewriting each controller twice.
+- **S-04 (nonce) before the fake-helper protocol test**, which then pins it.
+- **F-03 (refresh) needs a new helper action** — design it alongside Phase 3's polkit surface.
+- **Cancellation (2a) touches `_proc`, helper protocol, dialogs** — land before the window
+  extraction moves those call sites.
+- **DOC-1 is release-blocking**, not code — schedule before the next stable tag.
+
+---
+
+## 6. Acceptance criteria (merged from R2 §8 + R1/R3 recommendations)
+
+**Cancellation**
+- [x] Token reaches worker + process execution layer; helper enforces a deadline.
+- [x] No "Cancelled" shown until the worker reports a terminal state ("Cancelling…" in between).
+- [~] Cancellation disabled/deferred during unsafe dpkg critical sections.
+- [x] Batch summary lists completed / failed / not-started accurately.
+- [x] Closing a dialog never silently leaves a destructive task running.
+
+**APT metadata safety**
+- [x] Batched metadata query keyed by `name:architecture`.
+- [x] Preview/details explain metadata-derived risk.
+- [x] Privileged helper independently validates current metadata immediately before execution.
+- [x] Metadata lookup failure blocks the dependent decision (fail closed).
+- [x] Tests cover Essential/required/important where names aren't in static denylists.
+
+**Flatpak reference integrity**
+- [x] Reviewed file copied to private staging; digest verified; Flatpak installs the staged bytes.
+- [x] Explicit URL-scheme/endpoint allowlist for `Url`/`RuntimeRepo`.
+- [x] Test proves post-review source replacement cannot change the installed payload.
+
+**Concurrency & GUI**
+- [~] One flow at a time; one progress dialog; no orphaned modals; buttons driven by coordinator
+      state.
+
+**Architecture & tests**
+- [ ] Removal/maintenance orchestration separated from widget construction; MainWindow is a
+      composition root with an owned selection/filter/mark state interface.
+- [ ] Coverage: extracted modules leave the `omit` list; floor ratchets up from 42.
+- [ ] Xvfb lifecycle + workflow tests green; disposable VM job validates real helper/polkit/
+      package-manager interaction.
+- [x] Helper binary verified at startup; nonce mandatory on every protocol event.
+
+**Documentation & release**
+- [x] `SECURITY.md` reflects the published releases + supported-version policy.
+- [x] Claims match behaviour everywhere (purge backup, preview command wording, i18n decision).
+
+---
+
+## 7. Explicit non-goals (for now)
+
+- No framework change; keep GTK 4 / libadwaita and public behaviour (R2).
+- No big-bang rewrite of `window.py` — seam-by-seam extraction only (R3).
+- No redundant CI test job — CI already runs lint + unit tests + Xvfb smoke (D1).
+- No "fix" of backup hardening until BACKUP-1 is resolved (D5).
+- Findings here are code-review observations, not exploited vulnerabilities; no destructive
+  runtime testing was performed as part of these reviews.

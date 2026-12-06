@@ -97,9 +97,19 @@ checked is attacker-controllable up to the moment root acts:
 - no shell is ever involved: commands are argv lists (`shell=False`), the
   APT lock is taken by the helper, and all subprocesses run with
   `start_new_session=True` so a timeout kills the whole process group.
+- **simulate-to-execute window (S-07):** `--simulate` reads dpkg state
+  without mutating it, so there is an unavoidable gap between the
+  previewed simulation and the real run (another package manager, a
+  concurrent dpkg run). The helper does not claim the preview is binding
+  across that window: it re-simulates immediately before executing, and
+  the real run fails loud — non-zero exit with apt's own stderr streamed
+  to the client — when the dpkg lock is busy or state drifted. A busy
+  lock is never reported as success and never silently retried.
 
 The helper runs only as root (`os.geteuid() != 0` → refuse), reads the
-request once from stdin, and exits after one action.
+request once from stdin (capped at 1 MiB before parsing, S-08), writes one
+journal/syslog line per executed handler — action, package list, invoking
+uid (S-06) — and exits after one action.
 
 ## Consequences
 
@@ -128,3 +138,25 @@ request once from stdin, and exits after one action.
   "review" and install: the hash comparison refuses it.
 - The polkit policy is validated in CI against the DTD (`xmllint`) when
   available.
+
+## Amendment (S-03): Consent model for Snap and Flatpak operations
+
+APT operations carry a consent-plan binding: the client previews the full
+removal cascade, the user confirms it, and the helper re-simulates and
+re-checks the same set before executing. No equivalent "diff" exists for
+Snap or system-scope Flatpak removals — the package manager either knows
+the package or not; there is no cascade to preview.
+
+**Decision:** for `remove-snap` and `remove-flatpak-system`, the **polkit
+authorization prompt is the sole consent boundary**. The helper validates
+each package identifier against `policy.SAFE_PACKAGE_ID_RE` and the
+per-action package cap, but does not require a confirmed plan object. This
+is consistent with how both upstream package managers themselves treat
+privilege: `snap remove` and `flatpak uninstall --system` both require root
+(or polkit) with no additional preview step.
+
+This design is a deliberate scope limit, not a gap: the safety properties
+the reviews demand (no arbitrary-code injection, no name spoofing, named
+polkit actions visible to the user) are all present. A richer batch-undo
+or preview-before-remove capability for Snap/Flatpak would belong in a
+separate ADR when the complexity warrants it.

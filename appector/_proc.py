@@ -28,7 +28,6 @@ import logging
 import os
 import re
 import selectors
-import shlex
 import shutil
 import signal
 import subprocess
@@ -97,22 +96,103 @@ def _command_uses_apt(cmd) -> bool:
     return False
 
 
-def _format_apt_lock_error(output: str) -> str:
+APT_LOCK_MESSAGES = (
+    "could not get lock",
+    "unable to acquire",
+    "is locked by another process",
+    "dpkg frontend lock",
+    "dpkg is locked",
+)
+
+# dev:inode location token inside a /proc/locks line (hex major:minor,
+# decimal inode).
+_PROC_LOCK_LOCATION_RE = re.compile(r"^([0-9a-f]+):([0-9a-f]+):(\d+)$")
+
+
+def is_lock_busy_message(output: str) -> bool:
+    """True when *output* reports a busy APT/dpkg lock (UX-1)."""
     lowered = output.lower()
-    lock_messages = (
-        "could not get lock",
-        "unable to acquire",
-        "is locked by another process",
-        "dpkg frontend lock",
-        "dpkg is locked",
-    )
-    if any(message in lowered for message in lock_messages):
+    return any(message in lowered for message in APT_LOCK_MESSAGES)
+
+
+# Lock files whose presence in /proc/locks means an apt/dpkg transaction
+# is in progress (UX-1 advisory probe).
+APT_LOCK_FILES = (
+    "/var/lib/dpkg/lock-frontend",
+    "/var/lib/dpkg/lock",
+    "/var/lib/apt/lists/lock",
+    "/var/cache/apt/archives/lock",
+)
+
+
+def _format_apt_lock_error(output: str) -> str:
+    if is_lock_busy_message(output):
         return (
             "Another package-management operation is using APT/dpkg. "
             "Wait for it to finish, then try again.\n\n"
             f"{output}"
         )
     return output
+
+
+def _lock_held_from_proc(locks_text, stat_results) -> bool:
+    """Pure part of :func:`apt_lock_held` (split out for tests).
+
+    ``stat_results`` maps a lock-file path to ``(major, minor, inode)`` or
+    ``None`` when the file could not be stat'ed. Returns True when any
+    stat'ed lock file is referenced by a held lock in ``locks_text``.
+    """
+    held = set()
+    for line in locks_text.splitlines():
+        # "ID: TYPE mode PID dev:inode start end" — dev is hex major:minor,
+        # the inode is decimal. The location token is located by shape
+        # rather than index so a missing PID field cannot shift it.
+        parts = line.split()
+        if not parts or not parts[0].endswith(":"):
+            continue
+        for token in parts[1:]:
+            match = _PROC_LOCK_LOCATION_RE.match(token)
+            if match:
+                held.add(
+                    (
+                        int(match.group(1), 16),
+                        int(match.group(2), 16),
+                        int(match.group(3)),
+                    )
+                )
+                break
+    return any(key in held for key in stat_results.values() if key)
+
+
+def apt_lock_held():
+    """Advisory, unprivileged probe for a busy APT/dpkg lock (UX-1).
+
+    Reads the world-readable ``/proc/locks`` and matches the dpkg/apt
+    lock files' device:inode against the held set. Returns True when some
+    process holds one of them, False when they are all free, and None when
+    the probe could not run at all. Callers must treat None as "free":
+    the probe exists to warn *before* the polkit prompt, never to block an
+    operation that might still succeed.
+    """
+    try:
+        with open("/proc/locks", encoding="utf-8", errors="replace") as stream:
+            locks_text = stream.read()
+    except OSError:
+        return None
+
+    stats = {}
+    for path in APT_LOCK_FILES:
+        try:
+            info = os.stat(path)
+        except OSError:
+            stats[path] = None
+            continue
+        stats[path] = (
+            os.major(info.st_dev),
+            os.minor(info.st_dev),
+            info.st_ino,
+        )
+    return _lock_held_from_proc(locks_text, stats)
 
 
 def _strip_ansi(text: str) -> str:
@@ -513,8 +593,3 @@ def _log_action(message: str):
     finally:
         if descriptor is not None:
             os.close(descriptor)
-
-
-def shlex_join(cmd) -> str:
-    """Logging-safe rendering of a command line."""
-    return shlex.join(str(part) for part in cmd)

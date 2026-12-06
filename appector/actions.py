@@ -51,6 +51,7 @@ from .managers.flatpak import (  # noqa: F401
     install_flatpak_source,
     get_flatpak_unused_preview,
     execute_flatpak_unused_cleanup,
+    install_flatpak_ref_batch,
 )
 from .managers.flatpak import (  # noqa: F401
     _flatpak_install_command,
@@ -72,7 +73,9 @@ from .residual import (
 def app_key(app) -> str:
     manager = str(getattr(app, "manager", "") or "").strip()
     package_id = str(getattr(app, "package_id", "") or "").strip()
-
+    installation = str(getattr(app, "installation", "") or "").strip()
+    if manager == "Flatpak":
+        return f"{manager}::{package_id}::{installation}"
     return f"{manager}::{package_id}"
 
 
@@ -93,7 +96,7 @@ def get_removal_preview(app) -> str:
         return f"snap remove {package_id}"
 
     if manager == "APT":
-        return f"sudo apt-get remove {package_id}"
+        return f"Remove via Appector's privileged helper (pkexec): apt-get remove {package_id}"
 
     if manager == "AppImage":
         if getattr(app, "removal_paths", None):
@@ -155,6 +158,21 @@ def _regular_file_sizes(paths):
     return total if found else None
 
 
+def _flatpak_scope_arg(app) -> str:
+    """F-04: the scope comes from the explicit ``installation`` field.
+
+    Inferring the scope from a substring of ``details`` guessed wrong for
+    any installation whose name merely contains (or lacks) "user". Named
+    installations map to flatpak's ``--installation=NAME``.
+    """
+    installation = str(getattr(app, "installation", "") or "").strip()
+    if installation == "user":
+        return "--user"
+    if installation in {"", "system"}:
+        return "--system"
+    return f"--installation={installation}"
+
+
 def get_removal_size_estimate(
     apps,
     apt_package_ids=None,
@@ -198,8 +216,7 @@ def get_removal_size_estimate(
             except (OSError, subprocess.TimeoutExpired):
                 pass
         elif manager == "Flatpak":
-            details = str(getattr(app, "details", "") or "").lower()
-            scope = "--user" if "user" in details else "--system"
+            scope = _flatpak_scope_arg(app)
             try:
                 result = subprocess.run(
                     ["flatpak", "info", "--show-size", scope, package_id],
@@ -399,20 +416,24 @@ def appimage_missing_fuse_hint() -> str:
     )
 
 
-def install_appimage(path, delete_source=False):
-    """Copy an AppImage into the per-user app directory and add a launcher."""
+def _install_appimage(path, delete_source=False):
+    """Install one AppImage; returns (status, message) (F-08).
+
+    status is "installed", "already-installed" or "failed" so callers
+    classify the outcome structurally instead of parsing the message.
+    """
     source = Path(path).expanduser()
     if source.suffix.lower() != ".appimage":
-        return False, f"Not an AppImage file: {source}"
+        return "failed", f"Not an AppImage file: {source}"
     if not source.is_file():
-        return False, f"AppImage file not found: {source}"
+        return "failed", f"AppImage file not found: {source}"
 
     try:
         with source.open("rb") as appimage_file:
             header = appimage_file.read(APPIMAGE_HEADER_SIZE)
             _ok, reason = _validate_appimage_header(header)
             if not _ok:
-                return False, f"{reason}: {source.name}"
+                return "failed", f"{reason}: {source.name}"
             # F9: the identity is the *content* hash — two different
             # AppImages that share a file name are different installs.
             digest_source = hashlib.sha256()
@@ -421,7 +442,7 @@ def install_appimage(path, delete_source=False):
                 digest_source.update(chunk)
             content_hash = digest_source.hexdigest()
     except OSError as error:
-        return False, f"Could not read AppImage {source}: {error}"
+        return "failed", f"Could not read AppImage {source}: {error}"
 
     slug = re.sub(r"[^A-Za-z0-9_-]+", "-", source.stem).strip("-") or "appimage"
     app_dir = appimage_dir()
@@ -442,12 +463,12 @@ def install_appimage(path, delete_source=False):
                     "X-AppManager-Installed-AppImage=true" in existing_content
                     and f"X-AppManager-AppImage-Path={resolved_source}" in existing_content
                 ):
-                    return True, f"Already installed: {source.stem}"
+                    return "already-installed", f"Already installed: {source.stem}"
     except OSError as error:
-        return False, f"Could not resolve AppImage file {source}: {error}"
+        return "failed", f"Could not resolve AppImage file {source}: {error}"
 
     if "\n" in str(app_dir) or "\n" in str(desktop_dir):
-        return False, "AppImage installation paths cannot contain newline characters."
+        return "failed", "AppImage installation paths cannot contain newline characters."
 
     digest = content_hash[:10]
     installed_image = app_dir / f"{slug}-{digest}.AppImage"
@@ -457,14 +478,14 @@ def install_appimage(path, delete_source=False):
         try:
             content = desktop_file.read_text(encoding="utf-8")
         except OSError as error:
-            return False, f"An AppImage installation already exists but could not be read: {error}"
+            return "failed", f"An AppImage installation already exists but could not be read: {error}"
         if (
             "X-AppManager-Installed-AppImage=true" in content
             and f"X-AppManager-AppImage-Path={installed_image}" in content
             and installed_image.is_file()
         ):
-            return True, f"Already installed: {source.stem}"
-        return False, f"An AppImage installation already exists at {installed_image}."
+            return "already-installed", f"Already installed: {source.stem}"
+        return "failed", f"An AppImage installation already exists at {installed_image}."
 
     try:
         app_dir.mkdir(parents=True, exist_ok=True)
@@ -485,7 +506,7 @@ def install_appimage(path, delete_source=False):
                 # match the digest embedded in the file and launcher names
                 # (the source could change between the two passes).
                 temp_image.unlink(missing_ok=True)
-                return False, (
+                return "failed", (
                     f"The AppImage changed while it was being installed: "
                     f"{source.name}. Install it again."
                 )
@@ -533,18 +554,30 @@ def install_appimage(path, delete_source=False):
             desktop_file.unlink(missing_ok=True)
         except OSError:
             pass
-        return False, f"Could not install AppImage {source.name}: {error}"
+        return "failed", f"Could not install AppImage {source.name}: {error}"
 
     message = (
         f"Installed {display_name} for the current user.\n"
         f"AppImage copy: {installed_image}\n"
         f"Launcher: {desktop_file}\n"
-        "The launcher uses a generic icon and a name derived from the file name."
+        "The launcher uses a generic icon and a name derived from the file name.\n"
+        f"{appimage_missing_fuse_hint()}"
     )
     _log_action(f"APPIMAGE_INSTALL_SUCCESS source={source} installed={installed_image}")
     if delete_source:
         message = _maybe_delete_source_file(source, True, message)
-    return True, message
+    return "installed", message
+
+
+def install_appimage(path, delete_source=False):
+    """Copy an AppImage into the per-user app directory and add a launcher.
+
+    Returns ``(ok, message, status)`` where status is one of "installed",
+    "already-installed" or "failed" (F-08): batch callers key on the status
+    instead of matching a message prefix.
+    """
+    status, message = _install_appimage(path, delete_source=delete_source)
+    return status != "failed", message, status
 
 
 def install_appimage_batch(paths, output_callback=None, delete_source=False):
@@ -558,13 +591,15 @@ def install_appimage_batch(paths, output_callback=None, delete_source=False):
         name = Path(path).name
         if output_callback:
             output_callback(f"[{index}/{len(paths)}] Installing {name}…")
-        success, message = install_appimage(path, delete_source=delete_source)
-        if success and message.startswith("Already installed:"):
+        _success, message, status = install_appimage(
+            path, delete_source=delete_source
+        )
+        if status == "already-installed":
             already_installed.append(name)
-            status = "ALREADY INSTALLED"
-        elif success:
+            result = "ALREADY INSTALLED"
+        elif status == "installed":
             installed.append(name)
-            status = "INSTALLED"
+            result = "INSTALLED"
             if delete_source:
                 for line in message.splitlines():
                     if (
@@ -576,9 +611,9 @@ def install_appimage_batch(paths, output_callback=None, delete_source=False):
         else:
             first_line = message.splitlines()[0] if message else "Installation failed"
             failures.append(f"{name}: {first_line}")
-            status = "FAILED"
+            result = "FAILED"
         if output_callback:
-            output_callback(f"[{index}/{len(paths)}] {status} {name}")
+            output_callback(f"[{index}/{len(paths)}] {result} {name}")
 
     lines = [
         f"Installed ({len(installed)}): " + (", ".join(installed) if installed else "none"),
@@ -601,47 +636,33 @@ def check_available_updates():
     successful_checks = 0
 
     apt_command = shutil.which("apt")
-    apt_get_command = shutil.which("apt-get")
     if apt_command:
-        # F12: refresh the package lists first, so the result is not the
-        # stale cache (the old flow told the user to run apt update).
-        if apt_get_command:
-            refresh_rc, refresh_output = _run_command_raw(
-                [apt_get_command, "update"],
-                timeout=300,
-                env_overrides={"LC_ALL": "C"},
-                uses_apt=True,
-            )
-            if refresh_rc != 0:
-                # The listing below then reflects the previous cache state;
-                # say so instead of silently showing stale data as fresh.
-                _log_action(
-                    "UPDATE_LIST_REFRESH_FAILED rc="
-                    f"{refresh_rc} output={refresh_output[:400]}"
+        # Refreshing package lists requires root and cannot be done safely
+        # from this read-only update check. Never pretend the existing cache
+        # is fresh.
+        notes.append(
+            "The APT package lists were not refreshed; refresh with "
+            "`sudo apt update` before relying on this list."
+        )
+        try:
+            needrestart = shutil.which("needrestart")
+            if needrestart:
+                _rc, nr_output = _run_command_raw(
+                    [needrestart, "-b"],
+                    timeout=90,
+                    env_overrides={"LC_ALL": "C", "NEEDRESTART_MODE": "l"},
                 )
-                notes.append(
-                    "The package lists could not be refreshed (no root "
-                    "rights or a repository is unreachable); the APT "
-                    "listing may be from the previous refresh."
-                )
-            # Needrestart (if installed) reports which services need a
-            # restart after the coming upgrades; surfaced as a note.
-            try:
-                needrestart = shutil.which("needrestart")
-                if needrestart:
-                    _rc, nr_output = _run_command_raw(
-                        [needrestart, "-b"],
-                        timeout=90,
-                        env_overrides={"LC_ALL": "C", "NEEDRESTART_MODE": "l"},
-                    )
-                    for line in nr_output.splitlines():
-                        if line.startswith("NEEDRESTART-SVC") or line.startswith(
-                            "NEEDRESTART-KSTA"
-                        ):
-                            notes.append(f"needrestart: {line.strip()}")
-                            break
-            except Exception:
-                pass
+                # Every hint is surfaced, not just the first one: a stale
+                # "reboot required" flag must not hide behind one service
+                # line (F-09).
+                hints = [
+                    line.strip()
+                    for line in nr_output.splitlines()
+                    if line.startswith(("NEEDRESTART-SVC", "NEEDRESTART-KSTA"))
+                ]
+                notes.extend(f"needrestart: {hint}" for hint in hints)
+        except Exception:
+            pass
         returncode, output = _run_command_raw(
             [apt_command, "list", "--upgradable"],
             timeout=90,
@@ -707,8 +728,16 @@ def check_available_updates():
                 successful_checks += 1
                 before_count = len(updates)
                 for line in result.stdout.splitlines():
-                    columns = line.split()
-                    if not columns or columns[0].lower() in {
+                    # Requested --columns=application,version,branch,origin:
+                    # split into at most four fields so an origin whose label
+                    # contains a space stays one value, and accept only a
+                    # row that carries at least the application plus one more
+                    # column — a truncated or stray line is skipped instead
+                    # of being read as an update (F-09).
+                    columns = line.split(None, 3)
+                    if len(columns) < 2:
+                        continue
+                    if columns[0].lower() in {
                         "application", "name", "id",
                     }:
                         continue
@@ -1700,81 +1729,6 @@ def install_deb_batch(
 
 
 # ------------------------------------------------------------
-# Batch .flatpakref installation
-# ------------------------------------------------------------
-
-def install_flatpak_ref_batch(
-    paths,
-    user_install: bool = True,
-    output_callback=None,
-    delete_source: bool = False,
-    reviewed_fields_by_path=None,
-):
-    """
-    Installs multiple .flatpakref files sequentially.
-
-    Returns:
-        success: bool
-        message: str
-        number of resolved files (installed or already installed): int
-    """
-
-    if not paths:
-        return True, "Installed (0): none\nAlready installed (0): none\nFailed (0): none", 0
-
-    total = len(paths)
-    installed = []
-    already_installed = []
-    failures = []
-    success_count = 0
-    source_file_results = []
-
-    for index, path in enumerate(paths, start=1):
-        p = Path(path).expanduser()
-        name = p.name
-
-        if output_callback:
-            output_callback(f"[{index}/{total}] Installing {name}…")
-
-        success, message = install_flatpak_ref_file(
-            str(p),
-            user_install,
-            output_callback,
-            delete_source,
-            reviewed_fields=(reviewed_fields_by_path or {}).get(str(Path(p).expanduser().absolute())),
-        )
-
-        if success:
-            success_count += 1
-            if _flatpak_output_is_already_installed(message):
-                already_installed.append(name)
-                result = "ALREADY INSTALLED"
-            else:
-                installed.append(name)
-                result = "INSTALLED"
-            if delete_source and message:
-                for line in message.splitlines():
-                    if (
-                        "Moved installation file to Trash" in line
-                        or "Could not move installation file to Trash" in line
-                    ):
-                        source_file_results.append(f"{name}: {line}")
-                        break
-        else:
-            first_line = (message or "").splitlines()[0] if message else "Installation failed"
-            failures.append(f"{name}: {first_line}")
-            result = "FAILED"
-
-        if output_callback:
-            output_callback(f"[{index}/{total}] {result} {name}")
-
-    summary = _format_flatpak_batch_summary(installed, already_installed, failures)
-
-    if source_file_results:
-        summary += "\n\nSource file cleanup:\n" + "\n".join(source_file_results[:20])
-
-    return not failures, summary, success_count
-# ------------------------------------------------------------
 # Single non-APT removal
 # ------------------------------------------------------------
 
@@ -2573,7 +2527,8 @@ def prepare_apt_batch_preview(apps, purge=False):
 # Batch removal
 # ------------------------------------------------------------
 
-def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=None):
+def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=None,
+                          cancel_token=None):
 
     """
     Batch removal designed to reduce repeated privilege prompts.
@@ -2638,6 +2593,15 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
     # runs (every APT item blocked, for example).
     progress_state = {"current": 0, "total": 0}
 
+    def _is_cancelled():
+        """Return True if the caller has signalled cancellation."""
+        return cancel_token is not None and cancel_token.cancelled
+
+    # The cancel_event is passed to helper_client so it can kill the
+    # helper's process group directly.  We derive it from the token so
+    # the same threading.Event is reused (CancelToken.event).
+    _cancel_event = cancel_token.event if cancel_token is not None else None
+
     def report(message, reserve=False):
         if reserve:
             progress_state["total"] += 1
@@ -2653,6 +2617,8 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
             )
 
     for app in manual_apps:
+        if _is_cancelled():
+            break
         name = getattr(app, "name", "Manual app")
         report(f"Removing {name}…")
         success, message = execute_removal(app)
@@ -2662,6 +2628,8 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
     # AppImage removals
     # ------------------------------------------------------------
     for app in appimages:
+        if _is_cancelled():
+            break
         name = getattr(app, "name", "AppImage")
         report(f"Removing {name}…")
 
@@ -2671,11 +2639,17 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
     # ------------------------------------------------------------
     # User Flatpak removals (no privilege, one command per app)
     # ------------------------------------------------------------
-    if user_flatpaks:
+    if user_flatpaks and not _is_cancelled():
         report(f"Removing {len(user_flatpaks)} Flatpak app(s)…")
 
         for app in user_flatpaks:
             package_id = getattr(app, "package_id", "") or ""
+            if is_blocked(app):
+                results_by_key[app_key(app)] = (
+                    False,
+                    "Blocked by safety policy.",
+                )
+                continue
             if not _is_safe_package_id(package_id):
                 results_by_key[app_key(app)] = (
                     False,
@@ -2846,7 +2820,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
                 ("APT", getattr(app, "package_id", "") or "")
             )
 
-    if snap_ids or system_flatpak_ids or apt_ids:
+    if (snap_ids or system_flatpak_ids or apt_ids) and not _is_cancelled():
         report("Removing apps with administrator privileges…", reserve=True)
 
         # S9: the conffile backup for a batch purge is made inside the
@@ -2863,7 +2837,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
         if snap_ids:
             try:
                 result = helper_client.remove_snap(
-                    snap_ids, output_callback=None
+                    snap_ids, output_callback=None, cancel=_cancel_event
                 )
                 snap_message = result.message or (
                     "Removed." if result.ok else "Snap removal failed."
@@ -2898,6 +2872,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
                         group_ids,
                         installation=installation or None,
                         output_callback=None,
+                        cancel=_cancel_event,
                     )
                     flatpak_message = result.message or (
                         "Removed." if result.ok else "Flatpak removal failed."
@@ -2922,6 +2897,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
                     plan=apt_plan,
                     purge=purge,
                     output_callback=None,
+                    cancel=_cancel_event,
                 )
                 apt_message = result.message or (
                     "Removed." if result.ok else "APT removal failed."
@@ -2945,24 +2921,35 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
                 )
 
     # ------------------------------------------------------------
-    # Preserve original order
+    # Preserve original order; mark not-started items when cancelled
     # ------------------------------------------------------------
+    was_cancelled = _is_cancelled()
     results = []
 
     for app in apps:
         key = app_key(app)
-
-        success, message = results_by_key.get(
-            key,
-            (False, "No removal result."),
-        )
+        if key in results_by_key:
+            success, message = results_by_key[key]
+        elif was_cancelled:
+            success, message = False, "Not started (cancelled)."
+        else:
+            success, message = False, "No removal result."
 
         results.append((app, success, message))
 
     success_count = sum(1 for _, success, _ in results if success)
-    failed_count = len(results) - success_count
+    not_started = sum(
+        1 for _, _, msg in results if msg == "Not started (cancelled)."
+    )
+    failed_count = len(results) - success_count - not_started
 
-    summary = f"{success_count} removed, {failed_count} failed."
+    if was_cancelled:
+        summary = (
+            f"{success_count} removed, {failed_count} failed, "
+            f"{not_started} not started (cancelled)."
+        )
+    else:
+        summary = f"{success_count} removed, {failed_count} failed."
 
     _log_action(f"BATCH_REMOVAL_FINISHED {summary}")
 

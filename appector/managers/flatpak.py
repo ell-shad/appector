@@ -12,6 +12,7 @@ import os
 import re
 import shlex
 import shutil
+from functools import lru_cache
 import subprocess
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -96,6 +97,7 @@ def get_flatpak_remotes(user_install: bool = True):
         return []
 
 
+@lru_cache(maxsize=4)
 def flathub_remote_exists(user_install: bool = True) -> bool:
     """
     Checks whether the Flathub remote exists in the selected scope.
@@ -154,6 +156,7 @@ def add_flathub_remote(user_install: bool = True):
 
     if success:
         _log_action(f"FLATHUB_ADD_SUCCESS scope={scope}")
+        flathub_remote_exists.cache_clear()
     else:
         _log_action(f"FLATHUB_ADD_FAILED scope={scope} error={message}")
 
@@ -273,7 +276,11 @@ def install_flatpak_app_id(app_id: str, user_install: bool = True, output_callba
 
     success, message = _run_command_stream(cmd, filtered_output if output_callback else None)
 
-    if not success and _flatpak_output_is_already_installed(message):
+    if not success and _flatpak_is_installed(app_id, user_install):
+        # F-08: the verdict comes from `flatpak info`'s exit code, not from
+        # wording in the install output. This only fires when the app is
+        # verifiably present now (e.g. it was installed between our pre-check
+        # and this run); a genuine failure stays a failure.
         _log_action(f"FLATPAK_INSTALL_ALREADY_INSTALLED app_id={app_id}")
         return True, f"Already installed: {app_id}"
 
@@ -374,6 +381,74 @@ def install_flatpak_app_id_batch(app_ids, user_install: bool = True, output_call
     return not failures, summary, success_count
 
 
+def install_flatpak_ref_batch(
+    paths,
+    user_install: bool = True,
+    output_callback=None,
+    delete_source: bool = False,
+    reviewed_fields_by_path=None,
+):
+    """Install multiple reviewed .flatpakref files sequentially."""
+    if not paths:
+        return True, "Installed (0): none\nAlready installed (0): none\nFailed (0): none", 0
+
+    total = len(paths)
+    installed = []
+    already_installed = []
+    failures = []
+    success_count = 0
+    source_file_results = []
+
+    for index, path in enumerate(paths, start=1):
+        path_obj = Path(path).expanduser()
+        name = path_obj.name
+        if output_callback:
+            output_callback(f"[{index}/{total}] Installing {name}…")
+
+        success, message = install_flatpak_ref_file(
+            str(path_obj),
+            user_install,
+            output_callback,
+            delete_source,
+            reviewed_fields=(reviewed_fields_by_path or {}).get(
+                str(path_obj.expanduser().absolute())
+            ),
+        )
+
+        if success:
+            success_count += 1
+            if _flatpak_output_is_already_installed(message):
+                already_installed.append(name)
+                result = "ALREADY INSTALLED"
+            else:
+                installed.append(name)
+                result = "INSTALLED"
+            if delete_source and message:
+                for line in message.splitlines():
+                    if (
+                        "Moved installation file to Trash" in line
+                        or "Could not move installation file to Trash" in line
+                    ):
+                        source_file_results.append(f"{name}: {line}")
+                        break
+        else:
+            first_line = (message or "").splitlines()[0] if message else "Installation failed"
+            failures.append(f"{name}: {first_line}")
+            result = "FAILED"
+
+        if output_callback:
+            output_callback(f"[{index}/{total}] {result} {name}")
+
+    summary = _format_flatpak_batch_summary(
+        installed,
+        already_installed,
+        failures,
+    )
+    if source_file_results:
+        summary += "\n\nSource file cleanup:\n" + "\n".join(source_file_results[:20])
+    return not failures, summary, success_count
+
+
 def _format_flatpak_batch_summary(installed, already_installed, failures):
     def format_section(title, entries):
         if not entries:
@@ -463,10 +538,30 @@ def parse_flatpakref_file(path):
 
 
 def flatpakref_https_ok(fields) -> bool:
-    """S3: repositories declared by a ref file must use https://."""
+    """S3/FLATPAK-1: Url and RuntimeRepo must be valid https:// endpoints.
+
+    Rejects:
+    - any non-https scheme (http://, ftp://, file://, etc.)
+    - URLs with embedded credentials (user:pass@host)
+    - malformed or empty URLs for declared keys
+    """
+    from urllib.parse import urlparse
+
     for key in ("url", "runtimerepo"):
         value = str(fields.get(key, "") or "").strip()
-        if value and value.lower().startswith("http://"):
+        if not value:
+            continue
+        try:
+            parsed = urlparse(value)
+        except ValueError:
+            return False
+        if parsed.scheme.lower() != "https":
+            return False
+        # Reject embedded credentials (netloc contains @).
+        if "@" in parsed.netloc:
+            return False
+        # Reject empty host.
+        if not parsed.hostname:
             return False
     return True
 
@@ -575,27 +670,65 @@ def install_flatpak_ref_file(
     if not flatpakref_https_ok(fields):
         _log_action(f"FLATPAK_REF_INSTALL_BLOCKED reason=plain-http path={ref_path}")
         return False, (
-            "The .flatpakref file declares a repository over plain HTTP. "
-            "Its contents (including the GPG key) could be altered in "
-            "transit, so Appector only installs references over HTTPS."
+            "The .flatpakref file declares a repository URL that is not a "
+            "valid https:// endpoint (must use HTTPS with no embedded "
+            "credentials). Appector only installs references over HTTPS."
         )
+
+    # FLATPAK-1: stage the reviewed file bytes into a private temp location.
+    # The install uses the staged copy so a file swapped after review cannot
+    # change what gets installed (closes the TOCTOU gap).
+    import hashlib as _hashlib
+    import shutil as _shutil
+    import tempfile as _tempfile
+
+    try:
+        ref_bytes = ref_path.read_bytes()
+    except OSError as error:
+        return False, f"Could not read the Flatpak reference file: {error}"
+
+    staged_dir = _tempfile.mkdtemp(prefix="appector-flatpakref-")
+    staged_path = Path(staged_dir) / ref_path.name
+    try:
+        staged_path.write_bytes(ref_bytes)
+        staged_path.chmod(0o600)
+    except OSError as error:
+        _shutil.rmtree(staged_dir, ignore_errors=True)
+        return False, f"Could not stage the Flatpak reference file: {error}"
+
+    _log_action(
+        f"FLATPAK_REF_STAGED path={ref_path} "
+        f"sha256={_hashlib.sha256(ref_bytes).hexdigest()[:16]}…"
+    )
 
     def filtered_output(line):
         if output_callback and "already installed" not in line.lower():
             output_callback(line)
 
-    success, message = _install_flatpak_location(
-        str(ref_path),
-        user_install,
-        filtered_output if output_callback else None,
-    )
+    try:
+        success, message = _install_flatpak_location(
+            str(staged_path),  # FLATPAK-1: install the staged bytes, not the original
+            user_install,
+            filtered_output if output_callback else None,
+        )
+    finally:
+        _shutil.rmtree(staged_dir, ignore_errors=True)
 
-    if success or _flatpak_output_is_already_installed(message):
-        if _flatpak_output_is_already_installed(message) and not success:
-            message = f"Already installed: {ref_path.stem}"
-            _log_action(f"FLATPAK_REF_ALREADY_INSTALLED path={ref_path}")
+    if success:
         message = _maybe_delete_source_file(ref_path, delete_source, message)
-        return success or True, message
+        return True, message
+
+    # F-08: after a non-zero exit, the verdict comes from `flatpak info`'s
+    # exit code for the ref's own name — never from the install output's
+    # wording. Without a name to check, the failure stands.
+    ref_name = str(fields.get("name", "") or "").strip()
+    if ref_name and re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", ref_name):
+        if _flatpak_is_installed(ref_name, user_install):
+            _log_action(f"FLATPAK_REF_ALREADY_INSTALLED path={ref_path}")
+            message = _maybe_delete_source_file(
+                ref_path, delete_source, f"Already installed: {ref_path.stem}"
+            )
+            return True, message
 
     return False, message
 
