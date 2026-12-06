@@ -12,6 +12,7 @@ backups had already been made.
 """
 
 import json
+import logging
 import os
 import shutil
 import signal
@@ -28,6 +29,16 @@ HELPER_PATH = Path("/usr/lib/appector/appector-helper")
 HELPER_ENV_OVERRIDE = "APECTOR_HELPER"
 
 HELPER_TIMEOUT = 3600
+
+# CANCEL-1 (decision 2026-12-06): after asking the helper to cancel, wait
+# this long for its terminal result before stopping the pkexec/helper group.
+CANCEL_GRACE_SECONDS = 15
+
+# An installed helper that predates the cancel protocol reads stdin to EOF
+# before it runs anything. When a cancel token is supplied the pipe must stay
+# open, so if no start event arrives within this window the pipe is closed to
+# let such a helper run; cancellation then falls back to stopping the group.
+CANCEL_HANDSHAKE_SECONDS = 45
 
 # pkexec exits 126 when it refuses to run the helper: no matching policy
 # action, or the authentication prompt was dismissed. Older installs whose
@@ -80,6 +91,7 @@ class HelperResult:
     message: str
     events: list[dict] = field(default_factory=list)
     returncode: int | None = None
+    cancelled: bool = False
 
 
 def helper_path() -> Path | None:
@@ -201,6 +213,7 @@ def run_helper(
     installation: str | None = None,
     options: dict | None = None,
     output_callback: Callable[[str], None] | None = None,
+    cancel: threading.Event | None = None,
 ) -> HelperResult:
     """Run one helper action and return its result.
 
@@ -264,6 +277,10 @@ def run_helper(
     watchdog.daemon = True
     watchdog.start()
 
+    started = threading.Event()
+    acknowledged = threading.Event()
+    cancel_requested = threading.Event()
+
     try:
         if process.stdin is None or process.stdout is None:
             raise HelperProtocolError(
@@ -271,11 +288,61 @@ def run_helper(
             )
         try:
             process.stdin.write(json.dumps(request) + "\n")
-            process.stdin.close()
+            process.stdin.flush()
+            if cancel is None:
+                process.stdin.close()
         except (BrokenPipeError, OSError):
             # The helper rejected the request before reading everything, or
             # refused to run; the result event tells us which.
             pass
+
+        if cancel is not None:
+            def _wait_for_start():
+                if started.wait(CANCEL_HANDSHAKE_SECONDS):
+                    return
+                logging.getLogger(__name__).warning(
+                    "The installed Appector helper did not announce a start "
+                    "event; assuming it predates cancellation and closing its "
+                    "request pipe so it can run."
+                )
+                try:
+                    process.stdin.close()
+                except (BrokenPipeError, OSError, ValueError):
+                    pass
+
+            threading.Thread(
+                target=_wait_for_start,
+                name="appector-helper-handshake",
+                daemon=True,
+            ).start()
+
+            def _watch_cancel():
+                while process.poll() is None:
+                    if not cancel.wait(0.2):
+                        continue
+                    cancel_requested.set()
+                    if not started.is_set():
+                        # No start event yet: nothing has run, so stopping the
+                        # group only dismisses the authorization prompt. For
+                        # an older helper the handshake has already closed the
+                        # pipe and this group stop is the only fallback.
+                        _kill_process_group(process)
+                        return
+                    try:
+                        process.stdin.write(json.dumps({"cancel": True}) + "\n")
+                        process.stdin.flush()
+                    except (BrokenPipeError, OSError, ValueError):
+                        _kill_process_group(process)
+                        return
+                    if not acknowledged.wait(CANCEL_GRACE_SECONDS):
+                        # The helper did not report a terminal state; stop the
+                        # whole group rather than leave apt running unseen.
+                        _kill_process_group(process)
+                    return
+
+            threading.Thread(
+                target=_watch_cancel, name="appector-helper-cancel", daemon=True
+            ).start()
 
         events: list[dict] = []
         result_event = None
@@ -313,6 +380,7 @@ def run_helper(
                     f"(expected {expected_seq}); refusing the session.",
                 )
             expected_seq += 1
+            started.set()
             if event.get("type") == "output" and output_callback is not None:
                 try:
                     output_callback(str(event.get("line", "")))
@@ -321,6 +389,7 @@ def run_helper(
             events.append(event)
             if event.get("type") == "result":
                 result_event = event
+                acknowledged.set()
                 break
 
         try:
@@ -332,6 +401,19 @@ def run_helper(
         except subprocess.TimeoutExpired:
             process.kill()
             returncode = process.wait()
+
+        if result_event is None and cancel_requested.is_set():
+            return HelperResult(
+                ok=False,
+                message=(
+                    "Cancellation was requested and the helper was stopped "
+                    "without reporting a terminal state, so the operation "
+                    "may be incomplete. If apt reports an inconsistent dpkg "
+                    "state, run sudo dpkg --configure -a and retry."
+                ),
+                events=events,
+                cancelled=True,
+            )
 
         if result_event is None and timed_out.is_set():
             raise HelperProtocolError(
@@ -365,14 +447,19 @@ def run_helper(
                 + (f"\n{detail}" if detail else "")
             )
 
+        cancelled = bool(result_event.get("cancelled")) or cancel_requested.is_set()
         return HelperResult(
-            ok=bool(result_event.get("ok")),
+            ok=bool(result_event.get("ok")) and not cancelled,
             message=str(result_event.get("message", "")),
             events=events,
             returncode=result_event.get("returncode", returncode),
+            cancelled=cancelled,
         )
     finally:
         watchdog.cancel()
+        # Released by the reader thread once it stops; also unblocks a
+        # cancel watcher that is waiting on the grace period.
+        acknowledged.set()
         for stream in (process.stdin, process.stdout, process.stderr):
             if stream is not None:
                 try:
