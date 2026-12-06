@@ -1146,6 +1146,14 @@ def execute_removal(app, cancel=None):
             return False, message
 
     if manager == "Flatpak":
+        # Fresh-eyes review: the single-item path now actually invokes
+        # flatpak, so it needs the same reference validation as the batch
+        # path instead of trusting the scanner's package_id.
+        if not _is_safe_package_id(package_id):
+            _log_action(
+                f"REMOVE_BLOCKED {key} manager=Flatpak reason=unsafe-package-id"
+            )
+            return False, "Unsafe or invalid Flatpak package ID."
         if cancelled():
             _log_action(f"REMOVE_CANCELLED {key} manager=Flatpak removed=0")
             return False, "Cancelled."
@@ -1253,12 +1261,17 @@ def execute_removal(app, cancel=None):
             failures = []
             for value in validated_paths:
                 if cancelled():
-                    message = (
-                        "Cancelled before every file was removed.\n\n"
-                        "Removed:\n" + "\n".join(removed)
-                        if removed
-                        else "Cancelled."
-                    )
+                    if not removed and not failures:
+                        message = "Cancelled."
+                    else:
+                        sections = [
+                            "Cancelled before every file was removed."
+                        ]
+                        if removed:
+                            sections.append("Removed:\n" + "\n".join(removed))
+                        if failures:
+                            sections.append("Failed:\n" + "\n".join(failures))
+                        message = "\n\n".join(sections)
                     _log_action(
                         f"REMOVE_CANCELLED {key} manager=Manual "
                         f"removed={len(removed)}"
