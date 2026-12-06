@@ -64,7 +64,6 @@ EXEC_SUBCOMMANDS = {"run", "spread", "launch", "shell"}
 # Shell names whose `-c` argument is itself a command line.
 _EXEC_SHELLS = {"sh", "bash", "dash", "rbash", "zsh"}
 
-FIELD_CODE_RE = re.compile(r"%[a-zA-Z%]")
 ENV_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 
@@ -388,9 +387,6 @@ def get_package_owners(paths) -> dict[str, str]:
             owners[path] = package
     return owners
 
-
-def get_package_owner(path: str) -> str | None:
-    return get_package_owners([path]).get(str(path))
 
 
 # ------------------------------------------------------------

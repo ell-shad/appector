@@ -377,7 +377,13 @@ follows them. Pair every extraction with tests first — one seam per change, AD
 - [x] **DOC-1** — correct `SECURITY.md` (v0.3.1 exists); publish supported-version policy,
       security-fix window, prerelease vs stable vs APT-repo distinction; keep remediation
       reports/changelog aligned (completed / deferred / active).
-- [ ] **A-08 remainder** — delete dead code rather than keeping it out of coverage.
+- [x] **A-08 remainder** — delete dead code rather than keeping it out of coverage.
+      Removed everything a whole-repo reference scan (module + tests + docs) found unreferenced:
+      `_proc.shlex_join`, `apt_metadata.reverse_dependency_count` (a documented placeholder that
+      always returned -1), `export.export_summary`, `export.is_regular_non_symlink`,
+      `scanners.get_package_owner`, the unused `scanners.FIELD_CODE_RE`, `plans.Plan.same_identity`
+      and the legacy `MainWindow.on_confirm_batch_response` (G-09's dead path), plus the imports
+      they kept alive. A repeat scan reports no unreferenced module-level definition or constant.
 - [x] **F-09 remainder** — structural parsing keyed on column counts; surface all needrestart
       hints; delete dead TryExec condition. Flatpak `remote-ls` lines must carry all four
       tab-separated fields (so "No updates." is not an entry), every distinct needrestart
