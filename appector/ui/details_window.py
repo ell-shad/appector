@@ -25,7 +25,8 @@ from ..actions import (
 )
 from ..policy import can_remove_single, get_removal_risk
 from .confirm_dialog import ConfirmPlanDialog
-from .tasks import run_async
+from .progress_dialog import TaskProgressDialog
+from .tasks import CancelToken, run_async
 
 _RISK_CSS = {
     "blocked": "error",
@@ -307,6 +308,9 @@ class DetailsWindow(DetailsCard):
 
         def on_confirm():
             self._removal_in_progress = True
+            # The card cannot be dismissed while its removal runs; its
+            # progress dialog cancels first.
+            self.set_can_close(False)
             if self.remove_button:
                 self.remove_button.set_sensitive(False)
             run_async(
@@ -371,11 +375,24 @@ class DetailsWindow(DetailsCard):
 
         def on_confirm():
             self._removal_in_progress = True
+            # The card cannot be dismissed while its removal runs; its
+            # progress dialog cancels first.
+            self.set_can_close(False)
             if self.remove_button:
                 self.remove_button.set_sensitive(False)
+            # CANCEL-1: the single-item APT removal now has the same
+            # cancellable progress dialog as the batch flows.
+            self._apt_cancel = CancelToken()
+            self._apt_progress = TaskProgressDialog(
+                self._parent_window,
+                f"Removing {name} with APT",
+                cancel_token=self._apt_cancel,
+            )
+            self._apt_progress.present(self._parent_window)
+            self._apt_progress.set_status(f"Removing {name}…")
             run_async(
                 self.apt_removal_worker,
-                on_error=lambda error: self._recovery(f"{error}"),
+                on_error=self._apt_removal_failed,
                 name="details-apt-removal",
             )
 
@@ -401,18 +418,50 @@ class DetailsWindow(DetailsCard):
         return False
 
     def apt_removal_worker(self):
+        cancel = getattr(self, "_apt_cancel", None)
         success, message = execute_apt_removal(
             self.app,
             plan=getattr(self, "_apt_plan", None),
+            cancel=cancel.event if cancel is not None else None,
         )
-        GLib.idle_add(self.on_removal_finished, success, message)
+        GLib.idle_add(
+            self.on_removal_finished,
+            success,
+            message,
+            bool(cancel is not None and cancel.cancelled and not success),
+        )
+
+    def _apt_removal_failed(self, error):
+        """A crashed removal worker must finish its dialog and free the card."""
+        progress = getattr(self, "_apt_progress", None)
+        if progress is not None:
+            progress.finish_failure(error)
+            self._apt_progress = None
+        self._removal_in_progress = False
+        self.set_can_close(True)
+        if self.remove_button:
+            self.remove_button.set_sensitive(True)
+        self.show_result(False, f"The removal failed unexpectedly:\n{error}")
+        return False
 
     # ------------------------------------------------------------
     # Removal result
     # ------------------------------------------------------------
 
-    def on_removal_finished(self, success, message):
+    def on_removal_finished(self, success, message, cancelled=False):
         self._removal_in_progress = False
+        self.set_can_close(True)
+
+        progress = getattr(self, "_apt_progress", None)
+        if progress is not None:
+            if cancelled:
+                progress.finish_cancelled(message)
+            elif success:
+                progress.finish_success(message)
+                progress.close()
+                self._apt_progress = None
+            else:
+                progress.finish_failure(message)
 
         if success:
             if self.remove_button:

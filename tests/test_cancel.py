@@ -441,6 +441,42 @@ class CancellationReviewTests(unittest.TestCase):
         self.assertEqual(message, "Command was cancelled.")
         self.assertIs(run.call_args.kwargs["cancel"], cancel)
 
+    def test_single_item_apt_removal_forwards_cancel(self):
+        from appector import actions
+
+        cancel = threading.Event()
+        app = types.SimpleNamespace(
+            name="Vim",
+            manager="APT",
+            package_id="vim",
+            installation="",
+            details="",
+        )
+        result = helper_client.HelperResult(
+            ok=False, message="Command was cancelled.", cancelled=True
+        )
+        with (
+            patch.object(actions, "can_remove_single", return_value=True),
+            patch.object(
+                actions, "simulate_apt_remove_multiple",
+                return_value=(True, "", []),
+            ),
+            patch.object(
+                actions, "check_apt_removal_plan", return_value=(True, "")
+            ),
+            patch.object(actions, "running_package_manager", return_value=None),
+            patch.object(
+                actions.helper_client, "remove_apt", return_value=result
+            ) as run,
+        ):
+            success, message = actions.execute_apt_removal(
+                app, plan=object(), cancel=cancel
+            )
+
+        self.assertFalse(success)
+        self.assertEqual(message, "Command was cancelled.")
+        self.assertIs(run.call_args.kwargs["cancel"], cancel)
+
     def test_cancel_mid_group_leaves_later_groups_not_started(self):
         from appector import actions
 
