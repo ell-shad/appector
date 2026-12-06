@@ -34,6 +34,15 @@ therefore cannot see pre-releases.
 
 ### Changed
 
+- The built `.deb` is now verified as an installation would see it:
+  `scripts/verify-deb-package.sh` (run by CI) checks that the helper ships at
+  `/usr/lib/appector/appector-helper` owned by `root/root` with mode 0755,
+  that the launcher and polkit policy have the expected permissions, that
+  nothing is group- or world-writable, that no `__pycache__`/`.pyc` ships,
+  and that the packaged helper and policy are byte-identical to the reviewed
+  sources. `tests/test_packaging.py` pins every polkit action ID to the
+  helper's allowlist and fails if any action could be authorized without
+  authentication.
 - Internal: CI's coverage gate rose from 42% to 52% (the suite measures 55%
   on a headless runner). `main.py` is now measured too — it is GTK-free and
   tested — and the four GUI modules still excluded from the report are
