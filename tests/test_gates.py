@@ -189,6 +189,56 @@ class BatchAptPlanTests(unittest.TestCase):
         remove.assert_not_called()
 
 
+class BatchFlatpakScopeTests(unittest.TestCase):
+    """F-01/F-02: user Flatpak batches enforce policy and preserve scope identity."""
+
+    def test_user_flatpak_blocked_by_policy(self):
+        app = _app(
+            manager="Flatpak",
+            package_id="org.demo.App",
+            installation="user",
+        )
+        with (
+            patch("appector.actions.is_blocked", return_value=True),
+            patch("appector.actions._run_command_raw") as run,
+        ):
+            results, _summary = actions.execute_batch_removal([app])
+        run.assert_not_called()
+        self.assertFalse(results[0][1])
+        self.assertIn("Blocked", results[0][2])
+
+    def test_same_ref_in_two_scopes_has_distinct_keys(self):
+        user_app = _app(
+            manager="Flatpak",
+            package_id="org.demo.App",
+            installation="user",
+        )
+        system_app = _app(
+            manager="Flatpak",
+            package_id="org.demo.App",
+            installation="system",
+        )
+        self.assertNotEqual(actions.app_key(user_app), actions.app_key(system_app))
+
+
+class UpdateCheckTests(unittest.TestCase):
+    """F-03: update checks must not attempt an unprivileged apt-get update."""
+
+    def test_update_check_does_not_run_apt_update(self):
+        def which(name):
+            return "/usr/bin/apt" if name == "apt" else None
+
+        with (
+            patch("appector.actions.shutil.which", side_effect=which),
+            patch("appector.actions._run_command_raw",
+                  return_value=(0, "")) as run,
+        ):
+            _success, report = actions.check_available_updates()
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertFalse(any("update" in command for command in commands))
+        self.assertTrue(any("apt update" in note for note in report["notes"]))
+
+
 class FlatpakrefReviewBindingTests(unittest.TestCase):
     """S3: a changed .flatpakref after review must refuse to install."""
 
@@ -311,6 +361,98 @@ class SnapCriticalCascadeTests(unittest.TestCase):
         self.assertTrue(
             policy.is_blocked(_app(manager="APT", package_id="appector"))
         )
+
+
+class UserFlatpakGateTests(unittest.TestCase):
+    """F-01 (user scope): is_blocked() is enforced for user-scope Flatpak batch items."""
+
+    def test_user_flatpak_is_blocked_gate(self):
+        """Blocked user Flatpak must not reach flatpak uninstall."""
+        app = _app(
+            manager="Flatpak",
+            package_id="org.blocked.App",
+            installation="user",
+        )
+        with (
+            patch("appector.actions.is_blocked", return_value=True),
+            patch("appector.actions._run_command_raw") as run,
+        ):
+            results, _summary = actions.execute_batch_removal([app])
+
+        run.assert_not_called()
+        self.assertFalse(results[0][1])
+        self.assertIn("Blocked", results[0][2])
+
+    def test_user_flatpak_not_blocked_reaches_uninstall(self):
+        """Mutation check: with is_blocked returning False, uninstall is called."""
+        app = _app(
+            manager="Flatpak",
+            package_id="org.allowed.App",
+            installation="user",
+        )
+        with (
+            patch("appector.actions.is_blocked", return_value=False),
+            patch("appector.actions._run_command_raw",
+                  return_value=(0, "Removed.")) as run,
+            patch("appector.actions.shutil.which",
+                  return_value="/usr/bin/flatpak"),
+        ):
+            results, _summary = actions.execute_batch_removal([app])
+
+        run.assert_called()
+        self.assertTrue(results[0][1])
+
+
+class MetadataGateTests(unittest.TestCase):
+    """META-1: root-side metadata gate blocks Essential/Priority packages."""
+
+    def test_metadata_gate_essential_yes_blocked(self):
+        """_metadata_gate returns the package when essential: yes."""
+        from appector.helper import _metadata_gate
+
+        with patch(
+            "appector.helper.get_apt_metadata_map",
+            return_value={"essential-pkg": {"essential": "yes", "priority": "optional"}},
+        ):
+            blocked = _metadata_gate(["essential-pkg"])
+
+        self.assertIn("essential-pkg", blocked)
+
+    def test_metadata_gate_priority_required_blocked(self):
+        """_metadata_gate blocks priority: required packages."""
+        from appector.helper import _metadata_gate
+
+        with patch(
+            "appector.helper.get_apt_metadata_map",
+            return_value={"base-pkg": {"essential": "no", "priority": "required"}},
+        ):
+            blocked = _metadata_gate(["base-pkg"])
+
+        self.assertIn("base-pkg", blocked)
+
+    def test_metadata_gate_empty_map_blocks(self):
+        """Empty metadata map (lookup failure) fails closed."""
+        from appector.helper import _metadata_gate
+
+        with patch(
+            "appector.helper.get_apt_metadata_map",
+            return_value={},
+        ):
+            blocked = _metadata_gate(["unclassifiable-pkg"])
+
+        self.assertIn("unclassifiable-pkg", blocked)
+
+    def test_metadata_gate_normal_priority_passes(self):
+        """A package with priority optional and essential no is not blocked."""
+        from appector.helper import _metadata_gate
+
+        with patch(
+            "appector.helper.get_apt_metadata_map",
+            return_value={"safe-pkg": {"essential": "no", "priority": "optional"}},
+        ):
+            blocked = _metadata_gate(["safe-pkg"])
+
+        self.assertEqual(blocked, [])
 
 
 if __name__ == "__main__":

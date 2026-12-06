@@ -5,6 +5,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+from .models import compare_debian_versions
+
 
 RELEASE_REPOSITORY = "ell-shad/appector"
 LATEST_RELEASE_URL = (
@@ -26,8 +28,9 @@ def _debian_version(version):
             timeout=5,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise RuntimeError(f"Could not validate the release version: {error}") from error
+    except (OSError, subprocess.TimeoutExpired):
+        # dpkg is optional for the comparison fallback.
+        return version
     if result.returncode != 0:
         raise ValueError("GitHub release version is not a valid Debian package version.")
     return version
@@ -44,8 +47,10 @@ def _is_newer(latest, current):
             timeout=5,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise RuntimeError(f"Could not compare Debian package versions: {error}") from error
+    except (OSError, subprocess.TimeoutExpired):
+        # Graceful fallback when dpkg is unavailable.  The in-process
+        # comparator follows Debian's epoch/upstream/revision rules.
+        return compare_debian_versions(latest_version, current_version) > 0
     if result.returncode not in (0, 1):
         raise RuntimeError("dpkg could not compare the application versions.")
     return result.returncode == 0

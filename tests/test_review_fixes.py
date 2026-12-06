@@ -158,7 +158,7 @@ class FlatpakBatchGroupingTests(unittest.TestCase):
         calls = []
 
         def fake_remove_flatpak_system(
-            package_ids, installation=None, output_callback=None
+            package_ids, installation=None, output_callback=None, cancel=None
         ):
             calls.append((tuple(package_ids), installation))
             return SimpleNamespace(
@@ -203,7 +203,7 @@ class FlatpakBatchGroupingTests(unittest.TestCase):
         calls = []
 
         def fake_remove_flatpak_system(
-            package_ids, installation=None, output_callback=None
+            package_ids, installation=None, output_callback=None, cancel=None
         ):
             calls.append((tuple(package_ids), installation))
             return SimpleNamespace(
@@ -332,7 +332,7 @@ class AppImageCopyIntegrityTests(unittest.TestCase):
                     return_value=home / ".local/share/app-manager/appimages",
                 ),
             ):
-                success, message = actions.install_appimage(source)
+                success, message, _status = actions.install_appimage(source)
 
             self.assertFalse(success)
             self.assertIn("changed while it was being installed", message)

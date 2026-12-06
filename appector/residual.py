@@ -67,13 +67,17 @@ RESIDUAL_PURGE_BACKUP_KEEP = 10
 #
 # This pattern is used two ways: per-line with `re.match` inside
 # `_dpkg_conffile_entries`, and over the whole multi-line dpkg-query output
-# with `finditer` for size estimation. Two details matter for the second use:
+# with `finditer` for size estimation. Details that matter for the second use:
 #   * `re.MULTILINE` so `^` matches at the start of every conffile line rather
 #     than only the first line of the output.
 #   * `[ \t]` instead of `\s` in the separators so the optional trailing group
 #     can never swallow the newline plus following records.
+#   * The path group is greedy: the record is keyed on the *trailing* 32-hex
+#     digest token, so a path containing spaces (F7) parses correctly instead
+#     of aborting the batch — the digest is the last hex token before the
+#     optional marker.
 CONFFILE_LINE_RE = re.compile(
-    r"^[ \t]*(/\S+)[ \t]+([0-9a-f]{32})(?:[ \t]+.*)?$",
+    r"^[ \t]*(/\S.*)[ \t]+([0-9a-f]{32})(?:[ \t]+.*)?$",
     re.MULTILINE,
 )
 

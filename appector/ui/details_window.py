@@ -14,10 +14,18 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import Adw, Gtk
+from gi.repository import Adw, Gtk, GLib
 
-from ..actions import get_removal_preview
+from ..actions import (
+    execute_apt_removal,
+    execute_removal,
+    get_removal_preview,
+    get_removal_size_estimate,
+    prepare_apt_removal,
+)
 from ..policy import can_remove_single, get_removal_risk
+from .confirm_dialog import ConfirmPlanDialog
+from .tasks import run_async
 
 _RISK_CSS = {
     "blocked": "error",
@@ -63,7 +71,8 @@ class DetailsWindow(Adw.Dialog):
         self.set_can_close(True)
 
         self.app = app
-        self._on_remove = on_remove
+        self._parent_window = parent
+        self._on_remove = on_remove or self.start_removal
         self._removal_in_progress = False
 
         toolbar = Adw.ToolbarView()
@@ -239,9 +248,149 @@ class DetailsWindow(Adw.Dialog):
     def on_remove_clicked(self, _button):
         if self._removal_in_progress:
             return
-        self._removal_in_progress = True
-        try:
-            if self._on_remove is not None:
-                self._on_remove(self)
-        finally:
-            self._removal_in_progress = False
+        if self._on_remove is not None:
+            self._on_remove(self)
+
+    def start_removal(self, _dialog=None):
+        if self._removal_in_progress:
+            return
+
+        manager = getattr(self.app, "manager", "")
+        if manager == "APT":
+            self._removal_in_progress = True
+            if self.remove_button:
+                self.remove_button.set_sensitive(False)
+            run_async(
+                self.apt_simulation_worker,
+                on_error=lambda error: self._recovery(f"{error}"),
+                name="details-apt-preview",
+            )
+        else:
+            self.show_non_apt_confirm()
+
+    def _recovery(self, message):
+        self._removal_in_progress = False
+        if self.remove_button:
+            self.remove_button.set_sensitive(True)
+        self.show_result(False, f"The removal preview failed:\n{message}")
+        return False
+
+    def _removal_files(self):
+        paths = getattr(self.app, "removal_paths", None) or []
+        if isinstance(paths, str):
+            paths = paths.splitlines()
+        return [str(path) for path in paths] or None
+
+    def show_non_apt_confirm(self):
+        name = getattr(self.app, "name", "this app")
+
+        def on_confirm():
+            self._removal_in_progress = True
+            if self.remove_button:
+                self.remove_button.set_sensitive(False)
+            run_async(
+                self.removal_worker,
+                on_error=lambda error: self._recovery(f"{error}"),
+                name="details-removal",
+            )
+
+        dialog = ConfirmPlanDialog(
+            self._parent_window,
+            f"Remove {name}?",
+            heading="Review what will be removed before continuing.",
+            selected=[f"{name} ({getattr(self.app, 'manager', '')})"],
+            files_to_delete=self._removal_files(),
+            notes=[get_removal_preview(self.app)],
+            confirm_label="Remove",
+            destructive=True,
+            on_confirm=on_confirm,
+        )
+        dialog.set_disk_estimate_async(
+            lambda: get_removal_size_estimate([self.app])
+        )
+        dialog.present(self._parent_window)
+
+    def removal_worker(self):
+        success, message = execute_removal(self.app)
+        GLib.idle_add(self.on_removal_finished, success, message)
+
+    def apt_simulation_worker(self):
+        success, message, plan, warnings = prepare_apt_removal(self.app)
+        GLib.idle_add(
+            self.on_apt_simulation_finished,
+            success,
+            message,
+            plan,
+            warnings,
+        )
+
+    def on_apt_simulation_finished(self, success, message, plan=None, warnings=None):
+        warnings = warnings or ""
+        self._apt_plan = plan
+        self._removal_in_progress = False
+        if self.remove_button:
+            self.remove_button.set_sensitive(True)
+        if not success:
+            self.show_result(False, message)
+            return False
+
+        name = getattr(self.app, "name", "this package")
+        removed_preview = [
+            line[2:] for line in message.splitlines()
+            if line.startswith("• ")
+        ]
+
+        def on_confirm():
+            self._removal_in_progress = True
+            if self.remove_button:
+                self.remove_button.set_sensitive(False)
+            run_async(
+                self.apt_removal_worker,
+                on_error=lambda error: self._recovery(f"{error}"),
+                name="details-apt-removal",
+            )
+
+        dialog = ConfirmPlanDialog(
+            self._parent_window,
+            f"Remove {name} using APT?",
+            heading=(
+                "APT simulation preview — no changes have been made. "
+                "Everything the simulation says will be removed is listed "
+                "below; the list is complete and copyable."
+            ),
+            selected=[name],
+            also_removed=[
+                entry for entry in removed_preview if entry != name
+            ] or None,
+            warnings=[warnings] if warnings else None,
+            notes=[message],
+            confirm_label="Remove",
+            destructive=True,
+            on_confirm=on_confirm,
+        )
+        dialog.present(self._parent_window)
+        return False
+
+    def apt_removal_worker(self):
+        success, message = execute_apt_removal(
+            self.app,
+            plan=getattr(self, "_apt_plan", None),
+        )
+        GLib.idle_add(self.on_removal_finished, success, message)
+
+    def on_removal_finished(self, success, message):
+        self._removal_in_progress = False
+        if self.remove_button:
+            self.remove_button.set_sensitive(True)
+        self.show_result(success, message)
+        return False
+
+    def show_result(self, success, message):
+        dialog = Adw.AlertDialog(
+            heading="Removal finished" if success else "Removal failed",
+            body=str(message or ""),
+        )
+        dialog.add_response("close", "Close")
+        dialog.set_default_response("close")
+        dialog.set_close_response("close")
+        dialog.present(self._parent_window)

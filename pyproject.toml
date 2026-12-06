@@ -45,7 +45,7 @@ ignore = [
 
 [tool.coverage.run]
 source = ["appector"]
-omit = ["appector/window.py", "appector/details.py", "appector/progress.py", "appector/app_item.py", "appector/app.py", "appector/main.py"]
+omit = ["appector/window.py", "appector/app_item.py", "appector/app.py", "appector/main.py"]
 
 [tool.coverage.report]
 # The GUI modules need a display; the floor covers the logic modules.

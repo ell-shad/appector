@@ -5,7 +5,6 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Adw, Gio
 
-from .i18n import init_translations
 from .window import MainWindow
 
 
@@ -23,8 +22,6 @@ class AppectorApp(Adw.Application):
         quit_action.connect("activate", self._on_quit)
         self.add_action(quit_action)
 
-        # U11: bind translations before any widget is built.
-        init_translations()
 
     def _on_quit(self, *_args):
         self.quit()

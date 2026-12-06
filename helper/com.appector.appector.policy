@@ -21,7 +21,6 @@
     <message xml:lang="de">Appector muss die lokal geprüften Debian-Pakete als Root installieren. Der Helper hat die Pakete kopiert und ihre Prüfsummen geprüft.</message>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">install-deb</annotate>
-    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
     <defaults>
       <allow_any>auth_admin_keep</allow_any>
       <allow_inactive>auth_admin_keep</allow_inactive>
@@ -36,7 +35,6 @@
     <message xml:lang="de">Appector muss die von Ihnen ausgewählten und bestätigten APT-Pakete als Root entfernen.</message>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">remove-apt</annotate>
-    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
     <defaults>
       <allow_any>auth_admin_keep</allow_any>
       <allow_inactive>auth_admin_keep</allow_inactive>
@@ -51,7 +49,6 @@
     <message xml:lang="de">Appector benötigt Root-Rechte, um die ausgewählten Konfigurationsreste zu sichern und zu löschen.</message>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">purge-residual</annotate>
-    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
     <defaults>
       <allow_any>auth_admin_keep</allow_any>
       <allow_inactive>auth_admin_keep</allow_inactive>
@@ -66,7 +63,6 @@
     <message xml:lang="de">Appector muss die ausgewählten Snap-Pakete als Root entfernen.</message>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">remove-snap</annotate>
-    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
     <defaults>
       <allow_any>auth_admin_keep</allow_any>
       <allow_inactive>auth_admin_keep</allow_inactive>
@@ -81,7 +77,6 @@
     <message xml:lang="de">Appector muss die ausgewählten systemweiten Flatpak-Apps als Root entfernen.</message>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">remove-flatpak-system</annotate>
-    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
     <defaults>
       <allow_any>auth_admin_keep</allow_any>
       <allow_inactive>auth_admin_keep</allow_inactive>
@@ -96,7 +91,6 @@
     <message xml:lang="de">Appector benötigt Root-Rechte, um apt-get autoremove mit der bestätigten Paketmenge auszuführen.</message>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">apt-autoremove</annotate>
-    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
     <defaults>
       <allow_any>auth_admin_keep</allow_any>
       <allow_inactive>auth_admin_keep</allow_inactive>
@@ -111,7 +105,6 @@
     <message xml:lang="de">Appector benötigt Root-Rechte, um die ausgewählten APT-Aktualisierungen zu installieren. Aktualisierungen dürfen keine Pakete entfernen.</message>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">apt-upgrade</annotate>
-    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
     <defaults>
       <allow_any>auth_admin_keep</allow_any>
       <allow_inactive>auth_admin_keep</allow_inactive>
@@ -126,7 +119,6 @@
     <message xml:lang="de">Appector benötigt Root-Rechte, um die ausgewählten systemweiten Flatpak-Apps zu aktualisieren.</message>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">flatpak-update-system</annotate>
-    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
     <defaults>
       <allow_any>auth_admin_keep</allow_any>
       <allow_inactive>auth_admin_keep</allow_inactive>

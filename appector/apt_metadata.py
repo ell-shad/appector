@@ -56,14 +56,3 @@ def get_apt_metadata_map(package_ids: list[str]) -> dict[str, dict]:
             "section": section,
         }
     return metadata
-
-
-def reverse_dependency_count(_package_id: str) -> int:
-    """Placeholder for the reverse-dependency signal from the simulation.
-
-    The removal flows read the dependency cascade directly from the APT
-    simulation (the number of extra ``Remv`` lines), which is both cheaper
-    and more precise than a separate rdepends query, so this helper exists
-    only to document that mapping. It returns -1 meaning "unknown".
-    """
-    return -1

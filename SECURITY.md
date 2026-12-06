@@ -16,9 +16,35 @@ installed-application lists.
 
 ## Supported versions
 
-No public release has been published yet. Once releases begin, security fixes
-will target the latest supported release. The maintainer must publish the
-supported-version policy before declaring the first stable release.
+Public releases exist: v0.1.0, v0.2.0, v0.2.1, v0.3.0 and **v0.3.1**
+(2026-11-15) are published on GitHub Releases, and full releases are also
+published to the APT repository.
+
+Policy:
+
+- **Security fixes target the latest stable release line** (currently
+  0.3.x). Older lines are unsupported: upgrade to the latest release, which
+  is what the in-app update check and the APT repository offer.
+- At the maintainer's discretion, a fix may be backported to the previous
+  minor line for one release cycle after a newer minor line ships, but
+  backports are not guaranteed.
+- **Pre-releases** (a changelog heading marked `Prerelease`) are previews
+  only: they are published as GitHub pre-releases, are excluded from
+  `/releases/latest` — so the in-app update check cannot see them — and are
+  refused publication into the stable APT channel. They carry no
+  security-fix commitment.
+- **The APT repository carries full releases only**, so APT users receive
+  security fixes only through new releases; there are no separate backports
+  or hotfix packages.
+
+### Security-fix window
+
+Reported vulnerabilities are triaged as they arrive. A fix (or a mitigation)
+ships in the next release; severity that warrants it may trigger an out-of-
+band patch release instead of waiting for the regular cadence. Reports stay
+private until a release carries the fix; disclosure is recorded in
+`CHANGELOG.md` and the release notes. If a report turns out not to be a
+vulnerability, that is stated in the report thread.
 
 ## Release integrity
 

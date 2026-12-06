@@ -145,15 +145,26 @@ class ConfirmPlanDialog(Adw.Dialog):
                 orientation=Gtk.Orientation.HORIZONTAL, spacing=8
             )
             badge_box.set_halign(Gtk.Align.START)
+            badge_box.set_wrap_mode(1)  # GTK_WRAP_WORD if supported
             shown = 0
-            for app_name, risk in risk_rows:
+            for row in risk_rows:
+                # Accept both (name, risk) and (name, risk, reason) tuples.
+                if len(row) == 3:
+                    app_name, risk, reason = row
+                else:
+                    app_name, risk = row
+                    reason = ""
                 css_class, caption = _RISK_BADGE_CSS.get(risk, ("", risk))
                 if not caption:
                     continue
-                badge = Gtk.Label(label=f"{app_name}: {caption}")
+                badge_text = f"{app_name}: {caption}"
+                badge = Gtk.Label(label=badge_text)
                 badge.add_css_class("pill")
                 if css_class:
                     badge.add_css_class(css_class)
+                # META-1: surface the reason as a tooltip when it's available.
+                if reason and risk in {"high", "blocked"}:
+                    badge.set_tooltip_text(str(reason))
                 badge_box.append(badge)
                 shown += 1
                 if shown >= 12:

@@ -131,10 +131,11 @@ def _desktop_visible(parser) -> bool:
 
     try_exec = str(entry.get("tryexec", "")).strip()
     if try_exec and not shutil.which(try_exec):
-        # A resolved path (with a slash) that is not executable also hides.
-        if "/" in try_exec or not shutil.which(try_exec):
-            if not (Path(try_exec).is_file() and os.access(try_exec, os.X_OK)):
-                return False
+        # Not on PATH: a TryExec value must resolve to an executable file
+        # itself (a path with a slash, or a name in the working directory)
+        # or the entry is hidden.
+        if not (Path(try_exec).is_file() and os.access(try_exec, os.X_OK)):
+            return False
 
     current_desktops = {
         value.strip().lower()
@@ -1022,6 +1023,78 @@ def get_snap_install_dates(revisions: dict[str, str]) -> dict[str, str]:
     return dates
 
 
+def _read_snap_yaml(name: str, revision: str) -> str | None:
+    """F-05: read the installed snap's own snap.yaml, when it is mounted."""
+    for base in (Path("/snap"), Path("/var/lib/snapd/snap")):
+        path = base / name / str(revision) / "meta" / "snap.yaml"
+        try:
+            return path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+    return None
+
+
+def _snap_yaml_metadata(text: str) -> dict:
+    """Structural read of snap.yaml without a YAML dependency.
+
+    Returns ``{"type", "apps", "daemon_apps"}``. Top-level keys are
+    unindented; under ``apps:`` the first indentation level names an app
+    and the next level deeper are that app's keys — snap.yaml is
+    machine-written with two-space indentation, but the section indent is
+    detected rather than assumed.
+    """
+    meta = {"type": "", "apps": 0, "daemon_apps": 0}
+    section = None
+    section_indent = None
+    for raw in text.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip())
+        line = raw.strip()
+        if indent == 0:
+            key, _, value = line.partition(":")
+            key = key.strip()
+            if key == "type":
+                meta["type"] = value.strip().lower()
+            section = "apps" if key == "apps" else None
+            section_indent = None
+            continue
+        if section != "apps":
+            continue
+        if section_indent is None:
+            section_indent = indent
+        if indent == section_indent:
+            meta["apps"] += 1
+        elif line.partition(":")[0].strip() == "daemon":
+            meta["daemon_apps"] += 1
+    return meta
+
+
+def _snap_is_component(name: str, revision: str, notes: str) -> bool:
+    """F-05: classify from snap.yaml metadata, not from the snap's name.
+
+    The old name rules (``gnome-``/``gtk-`` prefixes, ``-ffmpeg``/
+    ``-platform`` suffixes) classified real apps such as gnome-calculator
+    and gnome-text-editor as components. The metadata decides: a base/
+    runtime/kernel/gadget snap, a snap with nothing launchable, or a snap
+    whose apps are all daemons is a component; everything else is an app.
+    When the snap is not mounted (no metadata), snapd's own notes column
+    is the fallback — never the name.
+    """
+    text = _read_snap_yaml(name, revision)
+    if text is not None:
+        meta = _snap_yaml_metadata(text)
+        if meta["type"] in {"base", "runtime", "kernel", "gadget"}:
+            return True
+        if meta["apps"] == 0:
+            return True
+        if meta["daemon_apps"] == meta["apps"]:
+            return True
+        return False
+    lowered = notes.lower()
+    return "content" in lowered or "daemon" in lowered
+
+
 def scan_snap() -> list[AppEntry]:
     try:
         out = subprocess.check_output(
@@ -1066,12 +1139,7 @@ def scan_snap() -> list[AppEntry]:
             continue
 
         revisions[name] = revision
-        component_snap = (
-            "content" in notes.lower()
-            or "daemon" in notes.lower()
-            or normalized_name.startswith(("gnome-", "gtk-"))
-            or normalized_name.endswith(("-ffmpeg", "-platform"))
-        )
+        component_snap = _snap_is_component(name, revision, notes)
 
         icon = find_snap_icon(name)
 

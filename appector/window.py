@@ -17,26 +17,21 @@ from gi.repository import Gtk, Adw, Gio, GLib, Gdk, GdkPixbuf, Pango
 from .scanners import scan_all, scan_leftover_configs
 from .models import compare_debian_versions, mark_duplicate_apps
 from .app_item import AppItem
-from .details import DetailsWindow
+from .mark_state import MarkedKeys
+from .ui.details_window import DetailsWindow
 from .ui.confirm_dialog import ConfirmPlanDialog
 from .ui.review_dialogs import FlatpakRefReviewDialog
 from .ui.progress_dialog import TaskProgressDialog
 from .ui.tasks import CancelToken, run_async
+from .ui.flow_coordinator import FlowCoordinator, FlowBusy, FlowState
 from . import __version__
 from .updater import check_for_update
 from .actions import (
     app_key,
     execute_batch_removal,
     prepare_apt_batch_preview,
-    add_flathub_remote,
-    flathub_remote_exists,
-    install_flatpak_source,
     install_deb_batch,
     install_appimage_batch,
-    install_flatpak_ref_batch,
-    install_flatpak_app_id_batch,
-    extract_flathub_app_id,
-    parse_flatpak_app_inputs,
     review_deb_batch,
     get_apt_autoremove_preview,
     execute_apt_autoremove,
@@ -45,9 +40,18 @@ from .actions import (
     check_available_updates,
     execute_available_updates,
     get_removal_size_estimate,
-
 )
-from ._proc import _log_action, state_dir
+from .managers.flatpak import (
+    add_flathub_remote,
+    extract_flathub_app_id,
+    flathub_remote_exists,
+    install_flatpak_app_id_batch,
+    install_flatpak_ref_batch,
+    install_flatpak_source,
+    parse_flatpak_app_inputs,
+)
+from ._proc import _log_action, is_lock_busy_message, state_dir
+from .apt_metadata import get_apt_metadata_map
 from .policy import can_remove, get_removal_risk, is_blocked, is_critical_apt_package_name
 from .residual import (
     get_purge_backup_summaries,
@@ -148,6 +152,17 @@ def compare_version_items(first, second, _user_data=None):
     )
 
 
+# G-06: module-level icon pixbuf cache keyed by (icon_path, pixel_size).
+# Avoids repeated file reads and theme lookups for the same icon at the same
+# size.  File-path icons (absolute / home-relative) are cached by resolved
+# path + size; theme icons are left to GTK's own icon-theme cache (we do not
+# duplicate that work).
+# TODO: incremental mark updates via property changes + filter.changed(), and
+# SorterChange.DIFFERENT instead of the sorter-reset hack, are larger refactors
+# left for the A-01 decomposition sprint.
+_icon_cache: "dict[tuple[str, int], GdkPixbuf.Pixbuf | None]" = {}
+
+
 class MainWindow(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(
@@ -171,14 +186,23 @@ class MainWindow(Adw.ApplicationWindow):
         self.current_apps = []
         # Staged removal marks survive restarts; keys that no longer match a
         # scanned app are pruned on the first scan.
-        self.marked_keys = self.load_marked_keys()
+        self.marked_keys = MarkedKeys(self.load_marked_keys())
         self.context_item = None
         self.selected_count = 0
         self.selected_marked_count = 0
         self.removable_marked_count = 0
         self.progress_window = None
         self.install_progress_window = None
+        # CONCUR-1: single-operation mutex; prevents overlapping flows from
+        # clobbering progress windows and contending for apt/dpkg locks.
+        self._flow = FlowCoordinator(on_state_changed=self._on_flow_state_changed)
         self._selection_ui_pending = False
+        # G-01: Flathub-remote availability per install scope. The check
+        # shells out to `flatpak remote-list`, so it never runs on the GTK
+        # thread: the first render for a scope schedules a background check
+        # and re-renders when it lands.
+        self._flathub_remote_state = {}
+        self._flathub_check_pending = set()
         self.view_mode = self.load_ui_state().get("view_mode", "table")
         if self.view_mode not in {"table", "grid"}:
             self.view_mode = "table"
@@ -215,6 +239,9 @@ class MainWindow(Adw.ApplicationWindow):
             icon_name="view-grid-symbolic",
             tooltip_text="Grid view",
         )
+        # Icon-only toggles: the tooltip is not an accessible name (G-08).
+        _set_accessible_label(self.table_view_button, "Table view")
+        _set_accessible_label(self.grid_view_button, "Grid view")
         self.grid_view_button.set_group(self.table_view_button)
         self.table_view_button.set_active(self.view_mode == "table")
         self.grid_view_button.set_active(self.view_mode == "grid")
@@ -540,44 +567,74 @@ class MainWindow(Adw.ApplicationWindow):
 
         return {}
 
-    def save_ui_state(self):
+    def _write_private_json(self, path, payload):
+        """Atomically write JSON into the state dir with user-only mode.
+
+        A-05: shared by ui.json and marked.json so both get the same
+        guarantees — mkstemp creates the temp file 0600, os.replace keeps
+        that mode, and a crash mid-write never leaves a truncated file.
+        Raises on failure so callers can surface the problem.
+        """
+        self._state_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
+        descriptor = None
+        temporary_path = None
         try:
-            state = self.load_ui_state()
-
-            if hasattr(self, "column_widgets"):
-                widths = {}
-
-                for title, column in self.column_widgets.items():
-                    try:
-                        width = column.get_width()
-
-                        if width > 0:
-                            widths[title] = width
-                    except Exception:
-                        continue
-
-                state["column_widths"] = widths
-
-            try:
-                state["window_size"] = [
-                    self.get_width(),
-                    self.get_height(),
-                ]
-            except Exception:
-                pass
-            state["view_mode"] = self.view_mode
-            state["show_installed_column"] = bool(
-                getattr(self, "show_installed_column", False)
+            descriptor, temporary_path = tempfile.mkstemp(
+                prefix=".appector-state-", dir=str(self._state_dir())
             )
+            with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+                descriptor = None
+                json.dump(payload, output, indent=2)
+                output.write("\n")
+            os.replace(temporary_path, path)
+            temporary_path = None
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+            if temporary_path is not None:
+                try:
+                    os.unlink(temporary_path)
+                except OSError:
+                    pass
 
-            self._state_dir().mkdir(parents=True, exist_ok=True)
+    def save_ui_state(self):
+        # Every step below is individually guarded: reading state never
+        # raises (load_ui_state returns {} on failure) and the write has
+        # its own handler, so no outer swallow-all is needed (A-05).
+        state = self.load_ui_state()
 
-            self._ui_state_path().write_text(
-                json.dumps(state, indent=2),
-                encoding="utf-8",
-            )
+        if hasattr(self, "column_widgets"):
+            widths = {}
+
+            for title, column in self.column_widgets.items():
+                try:
+                    width = column.get_width()
+
+                    if width > 0:
+                        widths[title] = width
+                except Exception:
+                    continue
+
+            state["column_widths"] = widths
+
+        try:
+            state["window_size"] = [
+                self.get_width(),
+                self.get_height(),
+            ]
         except Exception:
             pass
+        state["view_mode"] = self.view_mode
+        state["show_installed_column"] = bool(
+            getattr(self, "show_installed_column", False)
+        )
+
+        try:
+            self._write_private_json(self._ui_state_path(), state)
+        except Exception as error:
+            # A-05: persistence failures are surfaced in the activity log
+            # instead of vanishing silently; the UI itself must not break.
+            _log_action(f"UI_STATE_SAVE_FAILED error={error}")
 
     def restore_ui_state(self):
         state = self.load_ui_state()
@@ -1067,6 +1124,15 @@ class MainWindow(Adw.ApplicationWindow):
         return False
 
     def start_available_updates(self, updates):
+        # CONCUR-1: reject if another flow is already running.
+        try:
+            _flow_ctx = self._flow.acquire()
+            _flow_ctx.__enter__()
+        except FlowBusy as err:
+            self.show_toast(str(err))
+            return
+
+        self._flow.set_state(FlowState.APPLYING)
         self._updates_cancel = CancelToken()
         self.install_progress_window = TaskProgressDialog(
             self,
@@ -1077,9 +1143,19 @@ class MainWindow(Adw.ApplicationWindow):
         self.install_progress_window.set_status(
             f"Installing {len(updates)} selected update(s)…"
         )
+
+        def _worker():
+            try:
+                self.available_updates_worker(updates)
+            finally:
+                _flow_ctx.__exit__(None, None, None)
+
         run_async(
-            lambda: self.available_updates_worker(updates),
-            on_error=lambda error: self._worker_failed("update installation", error),
+            _worker,
+            on_error=lambda error: (
+                _flow_ctx.__exit__(None, None, None),
+                self._worker_failed("update installation", error),
+            ),
             name="install-updates",
         )
 
@@ -1177,7 +1253,7 @@ class MainWindow(Adw.ApplicationWindow):
         Formula-injection escaping, atomic 0600 writes and symlink
         replacement live in `appector.export`, which is testable headless.
         """
-        from .export import write_app_export
+        from .export import export_summary, write_app_export
 
         try:
             count = write_app_export(path, self.current_apps, file_format)
@@ -1191,8 +1267,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.show_message(
             "Export complete",
-            f"Exported {count} installed app(s) as {file_format.upper()} "
-            f"to:\n{path}",
+            export_summary(count, file_format, path),
             Gtk.MessageType.INFO,
         )
 
@@ -1242,6 +1317,15 @@ class MainWindow(Adw.ApplicationWindow):
         delete_source=False,
         deb_review=None,
     ):
+        # CONCUR-1: reject if another flow is already running.
+        try:
+            _flow_ctx = self._flow.acquire()
+            _flow_ctx.__enter__()
+        except FlowBusy as err:
+            self.show_toast(str(err))
+            return
+
+        self._flow.set_state(FlowState.APPLYING)
         appimage_paths = appimage_paths or []
         file_count = len(deb_paths) + len(flatpakref_paths) + len(appimage_paths)
         self.install_progress_window = TaskProgressDialog(
@@ -1253,17 +1337,24 @@ class MainWindow(Adw.ApplicationWindow):
             f"Installing {file_count} package file(s)…"
         )
 
+        def _worker():
+            try:
+                self.install_files_batch_worker(
+                    deb_paths,
+                    flatpakref_paths,
+                    appimage_paths,
+                    user_install,
+                    delete_source,
+                    deb_review,
+                )
+            finally:
+                _flow_ctx.__exit__(None, None, None)
+
         run_async(
-            lambda: self.install_files_batch_worker(
-                deb_paths,
-                flatpakref_paths,
-                appimage_paths,
-                user_install,
-                delete_source,
-                deb_review,
-            ),
-            on_error=lambda error: self._worker_failed(
-                "installation", error
+            _worker,
+            on_error=lambda error: (
+                _flow_ctx.__exit__(None, None, None),
+                self._worker_failed("installation", error),
             ),
             name="install-batch",
         )
@@ -1671,6 +1762,43 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.update_flatpak_install_dialog_state(dialog)
 
+    def _flathub_remote_available(self, user_install):
+        """Cached Flathub-remote availability, or None while still unknown."""
+        return self._flathub_remote_state.get(bool(user_install))
+
+    def _request_flathub_remote_check(self, user_install, dialog):
+        """Start the remote-list check once per scope, off the GTK thread.
+
+        G-01: `flathub_remote_exists()` runs a flatpak subprocess, and the
+        dialog render path runs on every keystroke. The first request for a
+        scope starts a worker; when it finishes the dialog is re-rendered
+        with the cached answer, so the UI thread never waits on flatpak.
+        """
+        scope = bool(user_install)
+        if (
+            scope in self._flathub_remote_state
+            or scope in self._flathub_check_pending
+        ):
+            return
+        self._flathub_check_pending.add(scope)
+
+        def check():
+            try:
+                return bool(flathub_remote_exists(scope))
+            except Exception:
+                return False
+
+        def finished(result):
+            self._flathub_check_pending.discard(scope)
+            self._flathub_remote_state[scope] = result
+            try:
+                if dialog.get_visible():
+                    self.update_flatpak_install_dialog_state(dialog)
+            except Exception:
+                pass  # the dialog went away while the check was running
+
+        run_async(check, on_done=finished, name="flathub-remote-check")
+
     def update_flatpak_install_dialog_state(self, dialog):
         if not hasattr(dialog, "mode_id_button"):
             return
@@ -1706,10 +1834,9 @@ class MainWindow(Adw.ApplicationWindow):
             batch_text = batch_buffer.get_text(batch_start, batch_end, True)
             batch_ids, batch_issues = parse_flatpak_app_inputs(batch_text)
 
-            try:
-                flathub_exists = flathub_remote_exists(user_install)
-            except Exception:
-                flathub_exists = False
+            flathub_exists = self._flathub_remote_available(user_install)
+            if flathub_exists is None:
+                self._request_flathub_remote_check(user_install, dialog)
 
             scope_name = "user" if user_install else "system"
 
@@ -1732,7 +1859,15 @@ class MainWindow(Adw.ApplicationWindow):
                 if batch_issues:
                     batch_status += "\n" + "\n".join(batch_issues[:8])
 
-                if flathub_exists:
+                if flathub_exists is None:
+                    if batch_ids:
+                        batch_status += (
+                            f"\nChecking the Flathub remote in "
+                            f"{scope_name} scope…"
+                        )
+                    install_enabled = False
+                    add_enabled = False
+                elif flathub_exists:
                     install_enabled = bool(batch_ids) and invalid_count == 0
                     if not batch_issues:
                         batch_status = (
@@ -1756,7 +1891,11 @@ class MainWindow(Adw.ApplicationWindow):
                 dialog.batch_status_label.set_label("")
                 dialog.batch_status_label.set_visible(False)
 
-                if flathub_exists:
+                if flathub_exists is None:
+                    status = f"Checking the Flathub remote in {scope_name} scope…"
+                    install_enabled = False
+                    add_enabled = False
+                elif flathub_exists:
                     status = f"Flathub remote is available in {scope_name} scope."
                     install_enabled = bool(app_id)
                     add_enabled = False
@@ -1819,14 +1958,20 @@ class MainWindow(Adw.ApplicationWindow):
                 flathub_app_id = extract_flathub_app_id(value)
 
                 if flathub_app_id:
-                    try:
-                        flathub_exists = flathub_remote_exists(user_install)
-                    except Exception:
-                        flathub_exists = False
+                    flathub_exists = self._flathub_remote_available(user_install)
+                    if flathub_exists is None:
+                        self._request_flathub_remote_check(user_install, dialog)
 
                     scope_name = "user" if user_install else "system"
                     status = f"Flathub app page detected: {flathub_app_id}."
-                    if flathub_exists:
+                    if flathub_exists is None:
+                        status += (
+                            f"\nChecking the Flathub remote in "
+                            f"{scope_name} scope…"
+                        )
+                        install_enabled = False
+                        add_enabled = False
+                    elif flathub_exists:
                         status += f"\nFlathub remote is available in {scope_name} scope."
                         install_enabled = True
                     else:
@@ -2027,6 +2172,17 @@ class MainWindow(Adw.ApplicationWindow):
             return False
 
         dialog._busy = False
+
+        if success:
+            # The remote now exists: refresh both the underlying cache and
+            # the per-scope state so the re-render below enables Install
+            # immediately (G-01).
+            try:
+                flathub_remote_exists.cache_clear()
+                scope = bool(dialog.user_check.get_active())
+                self._flathub_remote_state[scope] = True
+            except Exception:
+                pass
 
         self.update_flatpak_install_dialog_state(dialog)
 
@@ -2764,7 +2920,8 @@ class MainWindow(Adw.ApplicationWindow):
         for scope in ("all", "apps", "system"):
             button = Gtk.ToggleButton(label=scope.capitalize())
             button.set_hexpand(True)
-            button.set_focusable(False)
+            # Focusable: the scope selector is a real control and must be
+            # reachable from the keyboard (G-08).
             button.connect("toggled", self.on_scope_toggled, scope)
             if scope_group is None:
                 scope_group = button
@@ -2802,7 +2959,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.active_manager_filters = set()
         for manager in ("APT", "Snap", "Flatpak", "AppImage", "Manual", "Leftover"):
             chip = Gtk.ToggleButton(label=f"{manager} (0)")
-            chip.set_focusable(False)
+            # Focusable: filter chips are keyboard-operable controls (G-08).
             chip.set_tooltip_text(f"Show only {manager} items")
             chip.connect("toggled", self.on_manager_filter_toggled, manager)
             self.manager_filter_buttons[manager] = chip
@@ -2889,14 +3046,50 @@ class MainWindow(Adw.ApplicationWindow):
         else:
             success, message = True, ""
 
+        # G-01: the size estimate runs `apt-get --simulate` and the conffile
+        # query runs `dpkg-query` per package — both belong here in the
+        # worker, not inline on the GTK thread where they froze the preview.
+        size_estimate = ""
+        conffile_details = {}
+        existing_backups = 0
+        if success and leftovers:
+            try:
+                size_estimate = get_removal_size_estimate(leftovers)
+            except Exception:
+                size_estimate = "Removal size estimate unavailable."
+            try:
+                package_ids = [
+                    app.package_id for app in leftovers if app.package_id
+                ]
+                conffile_details = get_residual_conffile_details(
+                    package_ids[:100]
+                )
+            except Exception:
+                conffile_details = {}
+            try:
+                existing_backups = len(list_purge_backups())
+            except Exception:
+                existing_backups = 0
+
         GLib.idle_add(
             self.on_leftover_cleanup_preview_finished,
             success,
             leftovers,
             message,
+            size_estimate,
+            conffile_details,
+            existing_backups,
         )
 
-    def on_leftover_cleanup_preview_finished(self, success, leftovers, error):
+    def on_leftover_cleanup_preview_finished(
+        self,
+        success,
+        leftovers,
+        error,
+        size_estimate="",
+        conffile_details=None,
+        existing_backups=0,
+    ):
         if self.progress_window:
             self.progress_window.close_window()
             self.progress_window = None
@@ -2917,12 +3110,8 @@ class MainWindow(Adw.ApplicationWindow):
             )
             return False
 
+        conffile_details = conffile_details or {}
         package_ids = [app.package_id for app in leftovers if app.package_id]
-        size_estimate = get_removal_size_estimate(leftovers)
-        try:
-            conffile_details = get_residual_conffile_details(package_ids[:100])
-        except Exception:
-            conffile_details = {}
         total_conffiles = sum(
             len(conffile_details.get(app.package_id) or [])
             for app in leftovers
@@ -2932,10 +3121,6 @@ class MainWindow(Adw.ApplicationWindow):
             for app in leftovers
             if is_critical_apt_package_name(app.package_id)
         ]
-        try:
-            existing_backups = len(list_purge_backups())
-        except Exception:
-            existing_backups = 0
 
         lines = [
             "These packages are already removed. Only their configuration "
@@ -3072,7 +3257,8 @@ class MainWindow(Adw.ApplicationWindow):
             "files remain.",
             "Appector backs up dpkg-registered conffiles (as root) before "
             "purging, and aborts if any file cannot be backed up safely. "
-            "Only the newest 10 backups are kept. This is a recovery copy, "
+            f"Only the newest {RESIDUAL_PURGE_BACKUP_KEEP} backups are kept. "
+            "This is a recovery copy, "
             "not an automatic restore.",
             "Maintainer purge scripts may remove files beyond the conffiles "
             "listed; review the simulation output.",
@@ -3136,7 +3322,7 @@ class MainWindow(Adw.ApplicationWindow):
             app for app in leftovers if getattr(app, "package_id", "")
         ]
         if len(entries) <= 1:
-            return entries
+            return None, {"apps": entries, "callback": None}
 
         conffile_details = conffile_details or {}
 
@@ -3498,8 +3684,9 @@ class MainWindow(Adw.ApplicationWindow):
                 "These cleanup tools are experimental and may remove packages, "
                 "runtimes, or configuration files. Apart from limited copies of "
                 "dpkg-registered APT conffiles, Appector does not yet provide a "
-                "complete backup or one-click restore system. Purge backups keep "
-                "only the newest 10 copies and cover conffiles only. Review every "
+                "complete backup or one-click restore system. Purge backups "
+                f"keep only the newest {RESIDUAL_PURGE_BACKUP_KEEP} copies "
+                "and cover conffiles only. Review every "
                 "preview carefully; proceed only if you understand the changes. "
                 "You are responsible for confirming each cleanup."
             )
@@ -3535,17 +3722,18 @@ class MainWindow(Adw.ApplicationWindow):
             return (
                 f"{count} {noun} kept "
                 f"({files} configuration file{'s' if files != 1 else ''} "
-                f"copied in total) — newest 10 retained."
+                f"copied in total) — newest {RESIDUAL_PURGE_BACKUP_KEEP} "
+                "retained."
             )
 
         backup_label.set_label(backup_summary_text(backup_count, total_files))
         prune_button = Gtk.Button(label="Prune old backups")
         prune_button.set_tooltip_text(
-            "Keep only the newest 10 purge backups under "
-            "~/.local/state/app-manager/purge-backups. Only backups beyond "
-            "that limit are deleted."
+            f"Keep only the newest {RESIDUAL_PURGE_BACKUP_KEEP} purge "
+            f"backups under {self._state_dir() / 'purge-backups'}. Only "
+            "backups beyond that limit are deleted."
         )
-        prune_button.set_sensitive(backup_count > 10)
+        prune_button.set_sensitive(backup_count > RESIDUAL_PURGE_BACKUP_KEEP)
         browse_button = Gtk.Button(label="Browse…")
         browse_button.set_tooltip_text(
             "Inspect saved pre-purge backups: which packages each purge "
@@ -3565,7 +3753,9 @@ class MainWindow(Adw.ApplicationWindow):
                 except Exception:
                     files = 0
                 backup_label.set_label(backup_summary_text(kept, files))
-                prune_button.set_sensitive(kept > 10)
+                prune_button.set_sensitive(
+                    kept > RESIDUAL_PURGE_BACKUP_KEEP
+                )
                 self.show_toast(
                     f"Pruned {removed} old backup(s); {kept} retained."
                     if removed
@@ -3929,7 +4119,7 @@ class MainWindow(Adw.ApplicationWindow):
                 bits.append("Duplicate")
             extra.set_label(" · ".join(bits))
             extra.set_visible(bool(bits))
-        self.set_image_from_icon(icon, item.icon)
+        self.set_image_from_icon(icon, item.icon, pixel_size=40)
 
     # ------------------------------------------------------------
     # Column helpers
@@ -3978,6 +4168,8 @@ class MainWindow(Adw.ApplicationWindow):
         visible = bool(value.get_boolean())
         action.set_state(GLib.Variant.new_boolean(visible))
         self._set_installed_column_visible(visible)
+        # A-05: save at the change point, not only when the window closes.
+        self.save_ui_state()
 
     def create_manager_column(self):
         factory = Gtk.SignalListItemFactory()
@@ -4087,7 +4279,7 @@ class MainWindow(Adw.ApplicationWindow):
         factory.connect("setup", self.on_setup_check_cell)
         factory.connect("bind", self.on_bind_check_cell)
 
-        column = Gtk.ColumnViewColumn.new("✓", factory)
+        column = Gtk.ColumnViewColumn.new("Mark", factory)
 
         expression = Gtk.PropertyExpression.new(AppItem, None, "marked_label")
         sorter = Gtk.StringSorter.new(expression)
@@ -4104,15 +4296,12 @@ class MainWindow(Adw.ApplicationWindow):
         return column
 
     def on_setup_check_cell(self, factory, list_item):
+        # Focusable by default: marking is the primary action of this
+        # column and must work from the keyboard (G-08).
         check = Gtk.CheckButton()
 
         check.set_halign(Gtk.Align.CENTER)
         check.set_valign(Gtk.Align.CENTER)
-
-        try:
-            check.set_focusable(False)
-        except AttributeError:
-            pass
 
         list_item.set_child(check)
 
@@ -4148,9 +4337,9 @@ class MainWindow(Adw.ApplicationWindow):
         active = check.get_active()
 
         if active:
-            self.marked_keys.add(key)
+            self.marked_keys.mark(key)
         else:
-            self.marked_keys.discard(key)
+            self.marked_keys.unmark(key)
 
         item.marked = active
         item.marked_label = "✓" if active else ""
@@ -4164,13 +4353,12 @@ class MainWindow(Adw.ApplicationWindow):
         if self.marked_only:
             self.custom_filter.changed(Gtk.FilterChange.DIFFERENT)
 
-        # Best-effort refresh if currently sorted by the marked column.
+        # Notify the active sorter without replacing the sorter object.
         sorter = self.column_view.get_sorter()
         if sorter:
             try:
-                self.sort_model.set_sorter(None)
-                self.sort_model.set_sorter(sorter)
-            except Exception:
+                sorter.changed(Gtk.SorterChange.DIFFERENT)
+            except (AttributeError, TypeError):
                 pass
 
     # ------------------------------------------------------------
@@ -4265,12 +4453,12 @@ class MainWindow(Adw.ApplicationWindow):
         if duplicate_label:
             duplicate_label.set_visible(bool(getattr(item, "is_duplicate", False)))
 
-        self.set_image_from_icon(image, getattr(item, "icon", ""))
+        self.set_image_from_icon(image, getattr(item, "icon", ""), pixel_size=16)
 
-    def set_image_from_icon(self, image, icon):
+    def set_image_from_icon(self, image, icon, pixel_size=16):
         fallback = "application-x-executable-symbolic"
 
-        image.set_pixel_size(16)
+        image.set_pixel_size(pixel_size)
 
         if not icon:
             image.set_from_icon_name(fallback)
@@ -4280,17 +4468,28 @@ class MainWindow(Adw.ApplicationWindow):
 
         if icon.startswith("/") or icon.startswith("~"):
             if icon_path.exists():
+                # G-06: check the module-level pixbuf cache before hitting
+                # the filesystem again.  Key is (resolved path, size).
+                cache_key = (str(icon_path.resolve()), pixel_size)
+                if cache_key in _icon_cache:
+                    pixbuf = _icon_cache[cache_key]
+                    if pixbuf is not None:
+                        image.set_from_pixbuf(pixbuf)
+                    else:
+                        image.set_from_icon_name(fallback)
+                    return
                 try:
                     pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(
                         str(icon_path),
-                        16,
-                        16,
+                        pixel_size,
+                        pixel_size,
                         True,
                     )
-
+                    _icon_cache[cache_key] = pixbuf
                     image.set_from_pixbuf(pixbuf)
                     return
                 except Exception:
+                    _icon_cache[cache_key] = None
                     image.set_from_icon_name(fallback)
                     return
             else:
@@ -4558,7 +4757,6 @@ class MainWindow(Adw.ApplicationWindow):
 
     def update_selection_ui(self):
         selected_items = self.get_selected_items()
-
         self.selected_count = len(selected_items)
 
         self.selected_marked_count = sum(
@@ -4569,10 +4767,23 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.selection_label.set_label(f"{self.selected_count} selected")
 
-        self.mark_button.set_sensitive(self.selected_count > 0)
+        flow_busy = getattr(self, "_flow", None) is not None and (
+            self._flow.state not in {
+                FlowState.IDLE,
+                FlowState.DONE,
+                FlowState.FAILED,
+                FlowState.CANCELLED,
+            }
+        )
+
+        self.mark_button.set_sensitive(
+            self.selected_count > 0 and not flow_busy
+        )
 
         self.unmark_button.set_visible(self.selected_marked_count > 0)
-        self.unmark_button.set_sensitive(self.selected_marked_count > 0)
+        self.unmark_button.set_sensitive(
+            self.selected_marked_count > 0 and not flow_busy
+        )
 
         self.action_revealer.set_reveal_child(self.selected_count > 0)
 
@@ -4696,10 +4907,20 @@ class MainWindow(Adw.ApplicationWindow):
             except Exception:
                 continue
 
+        existing_items = {}
+        for index in range(self.list_store.get_n_items()):
+            item = self.list_store.get_item(index)
+            if item is not None:
+                existing_items[app_key(item)] = item
+
         items = []
         for app in self.current_apps:
-            item = AppItem(app)
             key = app_key(app)
+            item = existing_items.get(key)
+            if item is None:
+                item = AppItem(app)
+            else:
+                item.sync_from_app(app)
 
             if key in self.marked_keys:
                 item.marked = True
@@ -4839,40 +5060,14 @@ class MainWindow(Adw.ApplicationWindow):
 
     def save_marked_keys(self):
         """Persist staged removal marks with user-only permissions."""
-        path = self._state_dir() / "marked.json"
-        descriptor = None
-        temporary_path = None
         try:
-            self._state_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
-            descriptor, temporary_path = tempfile.mkstemp(
-                prefix=".appector-marked-",
-                dir=str(self._state_dir()),
+            self._write_private_json(
+                self._state_dir() / "marked.json",
+                {"marked": sorted(self.marked_keys)},
             )
-            with os.fdopen(
-                descriptor, "w", encoding="utf-8"
-            ) as output:
-                descriptor = None
-                json.dump(
-                    {"marked": sorted(self.marked_keys)},
-                    output,
-                    indent=2,
-                )
-                output.write("\n")
-            # mkstemp already creates the file 0600, and os.replace keeps that
-            # mode, so no explicit chmod is needed.
-            os.replace(temporary_path, path)
-            temporary_path = None
         except (OSError, TypeError, ValueError):
             # Mark persistence is a convenience; never let it break the UI.
             pass
-        finally:
-            if descriptor is not None:
-                os.close(descriptor)
-            if temporary_path:
-                try:
-                    os.unlink(temporary_path)
-                except OSError:
-                    pass
 
     # ------------------------------------------------------------
     # Marking
@@ -4890,6 +5085,14 @@ class MainWindow(Adw.ApplicationWindow):
         removable_marked = [app for app in marked_entries if can_remove(app)]
         self.removable_marked_count = len(removable_marked)
         marked_available = len(self.marked_keys) > 0
+        flow_busy = getattr(self, "_flow", None) is not None and (
+            self._flow.state not in {
+                FlowState.IDLE,
+                FlowState.DONE,
+                FlowState.FAILED,
+                FlowState.CANCELLED,
+            }
+        )
 
         if hasattr(self, "remove_marked_summary"):
             count = self.removable_marked_count
@@ -4899,7 +5102,9 @@ class MainWindow(Adw.ApplicationWindow):
             )
 
         if hasattr(self, "action_remove_marked"):
-            self.action_remove_marked.set_enabled(self.removable_marked_count > 0)
+            self.action_remove_marked.set_enabled(
+                self.removable_marked_count > 0 and not flow_busy
+            )
 
 
         if hasattr(self, "remove_marked_button"):
@@ -4907,7 +5112,7 @@ class MainWindow(Adw.ApplicationWindow):
                 f"Preview removal of {self.removable_marked_count} marked app(s)"
             )
             self.remove_marked_button.set_sensitive(
-                self.removable_marked_count > 0
+                self.removable_marked_count > 0 and not flow_busy
             )
 
         if hasattr(self, "remove_action_revealer"):
@@ -4926,14 +5131,74 @@ class MainWindow(Adw.ApplicationWindow):
         self.update_context_menu_state()
 
         if hasattr(self, "action_clear_all_marks"):
-            self.action_clear_all_marks.set_enabled(len(self.marked_keys) > 0)
+            self.action_clear_all_marks.set_enabled(
+                len(self.marked_keys) > 0 and not flow_busy
+            )
 
         if hasattr(self, "clear_all_marks_button"):
-            self.clear_all_marks_button.set_sensitive(len(self.marked_keys) > 0)
+            self.clear_all_marks_button.set_sensitive(
+                len(self.marked_keys) > 0 and not flow_busy
+            )
+
+    def _apply_marked_items(self, keys, active):
+        """Update existing model items in place instead of rebuilding the store."""
+        if not keys:
+            return
+        for index in range(self.list_store.get_n_items()):
+            item = self.list_store.get_item(index)
+            if item is not None and app_key(item) in keys:
+                item.marked = active
+                item.marked_label = "✓" if active else ""
+
+        if getattr(self, "marked_only", False):
+            self.custom_filter.changed(Gtk.FilterChange.DIFFERENT)
+
+        sorter = self.column_view.get_sorter()
+        if sorter:
+            try:
+                sorter.changed(Gtk.SorterChange.DIFFERENT)
+            except (AttributeError, TypeError):
+                pass
+
+        self.update_marked_ui()
+        self.update_selection_ui()
+        self.update_context_menu_state()
+
+    def _on_flow_state_changed(self, state):
+        """Reactively disable destructive controls while a flow owns the app."""
+        flow_busy = state not in {
+            FlowState.IDLE,
+            FlowState.DONE,
+            FlowState.FAILED,
+            FlowState.CANCELLED,
+        }
+        if hasattr(self, "remove_marked_button"):
+            self.remove_marked_button.set_sensitive(
+                not flow_busy and self.removable_marked_count > 0
+            )
+        if hasattr(self, "mark_button"):
+            self.mark_button.set_sensitive(not flow_busy and self.selected_count > 0)
+        if hasattr(self, "unmark_button"):
+            self.unmark_button.set_sensitive(
+                not flow_busy and self.selected_marked_count > 0
+            )
+        if hasattr(self, "action_remove_marked"):
+            self.action_remove_marked.set_enabled(
+                not flow_busy and self.removable_marked_count > 0
+            )
+        if hasattr(self, "action_mark_selected"):
+            self.action_mark_selected.set_enabled(
+                not flow_busy and self.selected_count > 0
+            )
+        if hasattr(self, "action_unmark_selected"):
+            self.action_unmark_selected.set_enabled(
+                not flow_busy and self.selected_marked_count > 0
+            )
 
     def mark_items(self, items):
         changed = False
         skipped_protected = 0
+        changed_keys = set()
 
         for item in items:
             if is_blocked(item):
@@ -4942,13 +5207,13 @@ class MainWindow(Adw.ApplicationWindow):
 
             key = app_key(item)
 
-            if key and key not in self.marked_keys:
-                self.marked_keys.add(key)
+            if self.marked_keys.mark(key):
+                changed_keys.add(key)
                 changed = True
 
         if changed:
             self.save_marked_keys()
-            self.rebuild_list()
+            self._apply_marked_items(changed_keys, True)
         if skipped_protected:
             self.show_toast(
                 f"Skipped {skipped_protected} protected package(s)"
@@ -4956,17 +5221,18 @@ class MainWindow(Adw.ApplicationWindow):
 
     def unmark_items(self, items):
         changed = False
+        changed_keys = set()
 
         for item in items:
             key = app_key(item)
 
-            if key and key in self.marked_keys:
-                self.marked_keys.remove(key)
+            if self.marked_keys.unmark(key):
+                changed_keys.add(key)
                 changed = True
 
         if changed:
             self.save_marked_keys()
-            self.rebuild_list()
+            self._apply_marked_items(changed_keys, False)
 
     def on_mark_clicked(self, button=None):
         items = self.get_selected_items()
@@ -5012,6 +5278,9 @@ class MainWindow(Adw.ApplicationWindow):
     def on_action_mark_all_visible(self, action, param):
         self.mark_all_visible()
 
+    def on_action_unmark_all_visible(self, action, param):
+        self.unmark_all_visible()
+
     def on_action_clear_all_marks(self, action, param):
         self.clear_all_marks()
 
@@ -5029,20 +5298,45 @@ class MainWindow(Adw.ApplicationWindow):
         for item in visible_items:
             key = app_key(item)
 
-            if key and key not in self.marked_keys:
-                self.marked_keys.add(key)
+            if self.marked_keys.mark(key):
                 changed = True
                 marked_count += 1
 
         if changed:
             self.save_marked_keys()
-            self.rebuild_list()
+            changed_keys = set(
+                app_key(item)
+                for item in visible_items
+                if app_key(item)
+            )
+            self._apply_marked_items(changed_keys, True)
             noun = "app" if marked_count == 1 else "apps"
             self.show_toast(
                 f"Marked {marked_count} visible removable {noun}"
             )
         else:
             self.show_toast("No unmarked removable apps are visible")
+
+    def unmark_all_visible(self):
+        if self._focus_is_editable():
+            return
+        visible_keys = {
+            app_key(item)
+            for item in self.get_visible_items()
+            if can_remove(item)
+        }
+        if not visible_keys:
+            self.show_toast("No visible removable apps")
+            return
+
+        removed = self.marked_keys.unmark_many(visible_keys)
+        changed = bool(removed)
+        if changed:
+            self.save_marked_keys()
+            self._apply_marked_items(visible_keys, False)
+            self.show_toast("Unmarked visible removable apps")
+        else:
+            self.show_toast("No marked removable apps are visible")
 
     def clear_all_marks(self):
         if not self.marked_keys:
@@ -5051,7 +5345,10 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.marked_keys.clear()
         self.save_marked_keys()
-        self.rebuild_list()
+        self._apply_marked_items(
+            set(app_key(item) for item in self.current_apps if app_key(item)),
+            False,
+        )
         self.show_toast("All marks cleared")
 
     # ------------------------------------------------------------
@@ -5338,12 +5635,23 @@ class MainWindow(Adw.ApplicationWindow):
                 files_to_delete.extend(str(p) for p in paths)
 
         risk_rows = []
+        risk_reason_rows = []
+        # META-1: batch one dpkg-query call for all APT packages so the risk
+        # path gets real Essential/Priority/Section data, not name heuristics.
+        apt_package_ids = [
+            getattr(app, "package_id", "") or ""
+            for app in removable
+            if getattr(app, "manager", "") == "APT"
+        ]
+        apt_meta_map = get_apt_metadata_map(apt_package_ids) if apt_package_ids else {}
         for app in removable:
             try:
-                risk, _reason = get_removal_risk(app)
+                meta = apt_meta_map.get(getattr(app, "package_id", "") or "") if getattr(app, "manager", "") == "APT" else None
+                risk, reason = get_removal_risk(app, metadata=meta)
             except Exception:
-                risk = "normal"
+                risk, reason = "normal", ""
             risk_rows.append((getattr(app, "name", "?"), risk))
+            risk_reason_rows.append((getattr(app, "name", "?"), risk, reason))
 
         notes = []
         if any(getattr(app, "manager", "") == "APT" for app in removable):
@@ -5405,7 +5713,7 @@ class MainWindow(Adw.ApplicationWindow):
             also_removed=also_removed,
             files_to_delete=files_to_delete or None,
             warnings=warnings or None,
-            risk_rows=risk_rows,
+            risk_rows=risk_reason_rows,
             notes=notes or None,
             confirm_label="Remove",
             destructive=True,
@@ -5423,6 +5731,15 @@ class MainWindow(Adw.ApplicationWindow):
 
     def start_batch_removal(self, removable, purge, apt_preview):
         """Continuation of the confirmed batch plan."""
+        # CONCUR-1: reject if another flow is already running.
+        try:
+            _flow_ctx = self._flow.acquire()
+            _flow_ctx.__enter__()
+        except FlowBusy as err:
+            self.show_toast(str(err))
+            return
+
+        self._flow.set_state(FlowState.APPLYING)
         self.remove_marked_button.set_sensitive(False)
 
         self._batch_cancel = CancelToken()
@@ -5435,28 +5752,26 @@ class MainWindow(Adw.ApplicationWindow):
         self.install_progress_window.set_status("Preparing removal…")
 
         apt_plan = apt_preview.get("plan") if apt_preview else None
+        # CANCEL-1: capture the token now so the lambda carries it into the
+        # worker even if _batch_cancel is replaced by a new flow later.
+        cancel_token = self._batch_cancel
+
+        def _worker():
+            try:
+                self.batch_worker(removable, purge, apt_plan, cancel_token)
+            finally:
+                _flow_ctx.__exit__(None, None, None)
+
         run_async(
-            lambda: self.batch_worker(removable, purge, apt_plan),
-            on_error=lambda error: self._worker_failed("removal", error),
+            _worker,
+            on_error=lambda error: (
+                _flow_ctx.__exit__(None, None, None),
+                self._worker_failed("removal", error),
+            ),
             name="batch-removal",
         )
 
-    def on_confirm_batch_response(self, dialog, response, removable, apt_plan=None):
-        """Legacy dialog response path; delegates to the shared start."""
-        dialog.close()
-
-        if response != Gtk.ResponseType.OK:
-            return
-
-        purge = False
-        if hasattr(dialog, "purge_check"):
-            purge = dialog.purge_check.get_active()
-
-        self.start_batch_removal(
-            removable, purge, {"plan": apt_plan} if apt_plan else None
-        )
-
-    def batch_worker(self, apps, purge=False, apt_plan=None):
+    def batch_worker(self, apps, purge=False, apt_plan=None, cancel_token=None):
         def progress_callback(current, total, message):
             if self.install_progress_window:
                 line = f"[{current}/{total}] {message}"
@@ -5474,11 +5789,22 @@ class MainWindow(Adw.ApplicationWindow):
             progress_callback=progress_callback,
             purge=purge,
             apt_plan=apt_plan,
+            cancel_token=cancel_token,
         )
 
-        GLib.idle_add(self.on_batch_finished, results, summary)
+        failed_apps = [app for app, success, _message in results if not success]
+        GLib.idle_add(
+            self.on_batch_finished,
+            results,
+            summary,
+            failed_apps,
+            purge,
+            apt_plan,
+        )
 
-    def on_batch_finished(self, results, summary):
+    def on_batch_finished(
+        self, results, summary, failed_apps=None, purge=False, apt_plan=None
+    ):
         for app, success, _message in results:
             if success:
                 self.marked_keys.discard(app_key(app))
@@ -5486,12 +5812,19 @@ class MainWindow(Adw.ApplicationWindow):
         self.save_marked_keys()
 
         success_count = sum(1 for _, success, _ in results if success)
-        failed_count = len(results) - success_count
+        not_started = sum(
+            1 for _, _, msg in results if msg == "Not started (cancelled)."
+        )
+        failed_count = len(results) - success_count - not_started
+        was_cancelled = not_started > 0 or any(
+            msg == "Operation cancelled."
+            for _, _, msg in results
+        )
 
         lines = []
 
         for app, success, message in results[:30]:
-            status = "OK" if success else "FAIL"
+            status = "OK" if success else ("SKIP" if message == "Not started (cancelled)." else "FAIL")
             name = getattr(app, "name", "Unknown")
             first_line = (message or "").splitlines()[0] if message else ""
 
@@ -5511,7 +5844,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.reload()
 
-        if failed_count == 0:
+        if failed_count == 0 and not was_cancelled:
             if self.install_progress_window:
                 self.install_progress_window.close_window()
                 self.install_progress_window = None
@@ -5521,9 +5854,44 @@ class MainWindow(Adw.ApplicationWindow):
                 summary if summary else "Removal completed successfully.",
                 Gtk.MessageType.INFO,
             )
+        elif was_cancelled and failed_count == 0:
+            if self.install_progress_window:
+                # CANCEL-1 (1c): if APT packages were part of the batch,
+                # show a recovery hint in case dpkg was interrupted.
+                has_apt = apt_plan is not None or any(
+                    getattr(app, "manager", "") == "APT"
+                    for app, _success, _msg in results
+                )
+                if has_apt:
+                    self.install_progress_window.append_output(
+                        "If APT/dpkg was interrupted, run "
+                        "sudo dpkg --configure -a to recover."
+                    )
+                self.install_progress_window.finish_results(
+                    summary or "Operation was cancelled."
+                )
         else:
             if self.install_progress_window:
-                self.install_progress_window.finish_failure(summary)
+                # UX-1: when every failure is a busy APT/dpkg lock — a
+                # transient condition — offer a Retry that re-runs just the
+                # failed items with the same plan. Nothing executed for a
+                # lock failure, so re-running needs no fresh preview.
+                retry = None
+                failures = [
+                    message for _app, success, message in results if not success
+                ]
+                if failed_apps and failures and all(
+                    is_lock_busy_message(message or "") for message in failures
+                ):
+
+                    def retry_failed(
+                        failed_apps=failed_apps, purge=purge, apt_plan=apt_plan
+                    ):
+                        preview = {"plan": apt_plan} if apt_plan else None
+                        self.start_batch_removal(failed_apps, purge, preview)
+
+                    retry = retry_failed
+                self.install_progress_window.finish_failure(summary, retry=retry)
 
         return False
 
