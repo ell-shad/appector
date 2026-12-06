@@ -483,7 +483,10 @@ Release gate Phase 8 DOC-1 + acceptance checklist (below)
 **Architecture & tests**
 - [ ] Removal/maintenance orchestration separated from widget construction; MainWindow is a
       composition root with an owned selection/filter/mark state interface.
-- [ ] Coverage: extracted modules leave the `omit` list; floor ratchets up from 42.
+- [x] Coverage: extracted modules leave the `omit` list; floor ratchets up from 42.
+      Extracted modules (`managers/*`, `snap_meta`, `export`, `apt_metadata`) were never omitted and
+      are measured; `main.py` left the omit list at 75%; the floor is now 52% against a measured
+      55% (A-02). The four GUI modules remain omitted and documented in `pyproject.toml`.
 - [ ] Xvfb lifecycle + workflow tests green; disposable VM job validates real helper/polkit/
       package-manager interaction.
 - [x] Helper binary verified at startup; nonce mandatory on every protocol event.
