@@ -175,16 +175,12 @@ jobs:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
-      - name: Install the package's runtime dependencies
-        run: |
-          apt-get install --yes \
-            dpkg-dev gir1.2-adw-1 gir1.2-gdkpixbuf-2.0 gir1.2-gtk-4.0 \
-            python3 python3-gi
-
       - name: Build the .deb
         run: ./scripts/build-deb.sh
 
       - name: Install the .deb the way a user does
+        # No runtime packages are installed by hand here: apt must satisfy
+        # the package's own Depends, which is part of what this job checks.
         run: |
           package=$(find dist -maxdepth 1 -name '*.deb' -print -quit)
           test -n "$package"

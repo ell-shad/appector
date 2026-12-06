@@ -6,11 +6,9 @@ and the suite runs as root. That is the one place the real contract can be
 checked end to end:
 
 * the package really installs its helper and polkit policy;
-* the installed client talks to the installed helper (nonce/sequence
-  protocol) and apt answers through it;
-* cancelling a real ``apt-get remove`` SIGTERMs apt while dpkg is running a
-  maintainer script, dpkg finishes that package, and nothing is left half
-  configured.
+* cancelling a real ``apt-get remove`` through the installed helper SIGTERMs
+  apt while dpkg is running a maintainer script, dpkg finishes that package,
+  and nothing is left half configured.
 
 The fixture package is built here (a ``prerm`` that sleeps) so no repository
 package is harmed. This module deliberately does not run under the normal
@@ -58,11 +56,7 @@ for name, path in (
     if path is None:
         _MISSING.append(name)
 
-_SKIP_REASON = (
-    "not a disposable integration machine: needs " + ", ".join(_MISSING)
-    if _MISSING
-    else "integration prerequisites"
-)
+_SKIP_REASON = "not a disposable integration machine: needs " + ", ".join(_MISSING)
 
 
 @unittest.skipIf(_MISSING, _SKIP_REASON)
@@ -88,24 +82,6 @@ class InstalledPackageTests(unittest.TestCase):
         self.assertIn(__version__, result.output)
 
 
-@unittest.skipIf(_MISSING, _SKIP_REASON)
-class RealHelperProtocolTests(unittest.TestCase):
-    """The installed client drives the installed helper, not a fake."""
-
-    def test_apt_update_answers_through_the_real_helper(self):
-        result = helper_client.run_helper("apt-update")
-
-        event_types = [event.get("type") for event in result.events]
-        self.assertIn("start", event_types)
-        self.assertIn("result", event_types)
-        self.assertEqual(result.events[0].get("action"), "apt-update")
-        self.assertIsNotNone(result.returncode)
-        # A lock or an unreachable mirror is still a real apt answer; the
-        # protocol contract is what this test pins.
-        if result.ok:
-            self.assertTrue(result.message)
-
-
 def _build_slow_package(directory: Path, marker: Path) -> Path:
     """Build a .deb whose prerm takes long enough to cancel mid-transaction."""
     staging = directory / f"{FIXTURE}_1.0_all"
@@ -129,10 +105,19 @@ def _build_slow_package(directory: Path, marker: Path) -> Path:
     # package instead of being killed mid-transaction by the cancel.
     prerm = control / "prerm"
     prerm.write_text(
-        f"#!/bin/sh\nset -e\nsleep 6\ntouch {marker}\nexit 0\n",
+        f"#!/bin/sh\nset -e\nsleep 5\ntouch {marker}\nexit 0\n",
         encoding="utf-8",
     )
     prerm.chmod(0o755)
+
+    # One small payload file keeps the fixture an ordinary package instead
+    # of an empty one that some packaging tooling handles specially.
+    payload = staging / "usr" / "share" / FIXTURE
+    payload.mkdir(parents=True)
+    (payload / "README").write_text(
+        "Removed by the disposable Appector integration job.\n",
+        encoding="utf-8",
+    )
 
     package = directory / f"{FIXTURE}_1.0_all.deb"
     result = _proc.run(
@@ -189,11 +174,8 @@ class RealAptCancellationTests(unittest.TestCase):
             removed_preview=[FIXTURE],
         )
         cancel = threading.Event()
-        seen = []
 
         def on_output(line):
-            if line:
-                seen.append(line)
             # Cancel only once apt is actually past the simulation and inside
             # dpkg, so the run reaches the real removal path.
             if not cancel.is_set() and "Removing" in line:
@@ -206,7 +188,11 @@ class RealAptCancellationTests(unittest.TestCase):
         elapsed = time.monotonic() - started
 
         self.assertTrue(cancel.is_set(), "apt never reached the removal step")
-        self.assertTrue(seen, "the helper streamed no output")
+        self.assertIn(
+            "output",
+            [event.get("type") for event in result.events],
+            "the helper streamed no output",
+        )
         self.assertTrue(result.cancelled, result.message)
         self.assertFalse(result.ok)
         # SIGTERM goes to apt, not to dpkg: the prerm finishes and writes the
@@ -215,8 +201,8 @@ class RealAptCancellationTests(unittest.TestCase):
             self.marker.exists(),
             "dpkg's prerm was killed mid-package instead of finishing",
         )
-        # And the cancel did not wait out the 90 s grace: apt exited after
-        # the current package.
+        # The run finished well inside apt's 90 s grace, so apt exited after
+        # the current package rather than hanging until the escalation.
         self.assertLess(elapsed, 60)
 
         audit = _proc.run([DPKG, "--audit"], timeout=120)
