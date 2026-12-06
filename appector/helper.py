@@ -27,6 +27,7 @@ import subprocess
 import sys
 import syslog
 import tempfile
+import threading
 from pathlib import Path
 
 from ._proc import APT_NONINTERACTIVE_OPTIONS, _run_command_raw
@@ -332,11 +333,15 @@ def _simulate_apt(apt_get, arguments, packages):
 class EventStream:
     """Writes JSON-lines events as they happen, with a hard cap."""
 
-    def __init__(self, stream, nonce, cap=MAX_OUTPUT_EVENTS):
+    def __init__(self, stream, nonce, cap=MAX_OUTPUT_EVENTS, cancel=None):
         self._stream = stream
         self._nonce = nonce
         self._cap = cap
         self.emitted = 0
+        # CANCEL-1: the event the stdin watcher sets; handlers pass it to
+        # their command runner, which then stops apt between packages.
+        self.cancel = cancel if cancel is not None else threading.Event()
+        self.cancelled = False
 
     def emit(self, event_type, **fields):
         """Write one event and return it; None once the cap is reached."""
@@ -369,8 +374,11 @@ def _run_streaming(stream, cmd, uses_apt):
         stream_cb=lambda line: stream.emit(
             "output", line=line[:MAX_STRING_LENGTH]
         ),
+        cancel=getattr(stream, "cancel", None),
         uses_apt=uses_apt,
     )
+    if result.cancelled:
+        stream.cancelled = True
     return result
 
 
@@ -967,7 +975,7 @@ HANDLERS = {
 # ---------------------------------------------------------------------------
 
 
-def process_request(request, stream=None, authorized_action=None):
+def process_request(request, stream=None, authorized_action=None, cancel=None):
     """Validate and execute one request; returns the result event dict.
 
     ``authorized_action`` is the action pkexec authorized (argv[1] of the
@@ -995,7 +1003,7 @@ def process_request(request, stream=None, authorized_action=None):
     nonce = normalized["nonce"]
     # S-04: the stream's first event is the start marker, sequence 1;
     # handler output continues from 2 and the result closes the sequence.
-    event_stream = EventStream(stream, nonce)
+    event_stream = EventStream(stream, nonce, cancel=cancel)
     event_stream.emit("start", action=normalized["action"])
 
     handler = HANDLERS[normalized["action"]]
@@ -1010,12 +1018,14 @@ def process_request(request, stream=None, authorized_action=None):
         )
         result = {"ok": False, "message": f"Helper error: {error}"}
 
+    cancelled = event_stream.cancelled
     result_event = _result_event(
         nonce,
         event_stream.emitted + 1,
-        result.get("ok"),
+        result.get("ok") and not cancelled,
         result.get("message", ""),
         result.get("returncode"),
+        cancelled=cancelled,
     )
     _journal(normalized["action"], normalized, result_event["ok"])
     _write_event(stream, result_event)
@@ -1049,7 +1059,7 @@ def _journal(action, request, ok):
         pass
 
 
-def _result_event(nonce, seq, ok, message, returncode=None):
+def _result_event(nonce, seq, ok, message, returncode=None, cancelled=False):
     """Build a result event; a missing nonce is simply omitted."""
     event = {
         "type": "result",
@@ -1061,6 +1071,8 @@ def _result_event(nonce, seq, ok, message, returncode=None):
         event["nonce"] = nonce
     if returncode is not None:
         event["returncode"] = returncode
+    if cancelled:
+        event["cancelled"] = True
     return event
 
 
@@ -1094,7 +1106,11 @@ def main(argv=None):
         return 2
 
     try:
-        raw = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
+        # CANCEL-1: one line holds the request. The client keeps the pipe
+        # open afterwards so a cancel message can arrive while a privileged
+        # action runs; an older client simply closes it, which ends the
+        # watcher below and does not disable anything else.
+        raw = sys.stdin.buffer.readline(MAX_REQUEST_BYTES + 1)
     except (OSError, ValueError) as error:
         _write_event(sys.stdout, {
             "type": "result",
@@ -1121,8 +1137,39 @@ def main(argv=None):
 
     request = dict(request)
     request.setdefault("action", argv[0])
-    result = process_request(request, authorized_action=argv[0])
+
+    cancel = _watch_stdin_for_cancel()
+    result = process_request(
+        request, authorized_action=argv[0], cancel=cancel
+    )
     return 0 if result.get("ok") else 1
+
+
+def _watch_stdin_for_cancel():
+    """Read `{"cancel": true}` lines while the action runs (CANCEL-1).
+
+    The watcher is a daemon thread reading the same private pipe the client
+    wrote the request on; only the caller can write there, so no nonce is
+    needed. Malformed lines are ignored, and EOF (an older client that
+    closes stdin) simply ends the watcher.
+    """
+    cancel = threading.Event()
+
+    def watch():
+        for raw_line in sys.stdin.buffer:
+            try:
+                message = json.loads(raw_line.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if isinstance(message, dict) and message.get("cancel") is True:
+                cancel.set()
+                return
+
+    thread = threading.Thread(
+        target=watch, name="appector-helper-cancel", daemon=True
+    )
+    thread.start()
+    return cancel
 
 
 if __name__ == "__main__":

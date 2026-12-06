@@ -1,0 +1,232 @@
+"""CANCEL-1: interrupting a privileged or running action.
+
+The GUI parts cannot run here (no GTK, no pkexec), so these tests cover the
+three pieces the UI relies on: the APT-specific process stop, the helper's
+cancel message, and the client's cancel channel with its backstop.
+"""
+
+import io
+import json
+import os
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from appector import _proc, helper, helper_client
+
+RUNTIME = sys.executable
+FAKE_HELPER = Path(__file__).with_name("fake_helper.py")
+
+
+def _write_script(directory: Path, name: str, body: str) -> Path:
+    path = directory / name
+    path.write_text(textwrap.dedent(body), encoding="utf-8")
+    return path
+
+
+class AptCancelTests(unittest.TestCase):
+    """Decision 2026-12-06: SIGTERM apt itself, so dpkg finishes its package."""
+
+    def test_cancel_lets_the_running_dpkg_finish(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            child_marker = root / "child.done"
+            term_marker = root / "apt.term"
+            script = _write_script(
+                root,
+                "fake_apt.py",
+                f"""
+                import pathlib, signal, subprocess, sys, threading, time
+
+                child = subprocess.Popen([
+                    sys.executable,
+                    "-c",
+                    "import pathlib,sys,time; time.sleep(1.2); "
+                    "pathlib.Path(sys.argv[1]).write_text('child')",
+                    {str(child_marker)!r},
+                ])
+                stopped = threading.Event()
+                signal.signal(signal.SIGTERM, lambda *_: stopped.set())
+                print("ready", flush=True)
+                while not stopped.is_set():
+                    time.sleep(0.05)
+                child.wait()
+                pathlib.Path({str(term_marker)!r}).write_text("term")
+                """,
+            )
+
+            cancel = threading.Event()
+
+            def on_line(line):
+                if "ready" in line:
+                    cancel.set()
+
+            result = _proc.run(
+                [RUNTIME, str(script)],
+                cancel=cancel,
+                uses_apt=True,
+                stream_cb=on_line,
+                timeout=30,
+            )
+
+            self.assertTrue(result.cancelled)
+            self.assertEqual(result.returncode, 130)
+            self.assertIn("dpkg --configure -a", result.output)
+            # The child is the stand-in for dpkg: it must not be killed.
+            self.assertTrue(child_marker.exists(), "the child process was killed")
+            self.assertTrue(term_marker.exists(), "apt did not get the graceful signal")
+
+    def test_apt_that_ignores_sigterm_is_stopped_as_a_last_resort(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            child_marker = root / "child.done"
+            script = _write_script(
+                root,
+                "stuck_apt.py",
+                f"""
+                import pathlib, signal, subprocess, sys, time
+
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                subprocess.Popen([
+                    sys.executable,
+                    "-c",
+                    "import pathlib,sys,time; time.sleep(30); "
+                    "pathlib.Path(sys.argv[1]).write_text('child')",
+                    {str(child_marker)!r},
+                ])
+                print("ready", flush=True)
+                time.sleep(30)
+                """,
+            )
+
+            cancel = threading.Event()
+            started = time.monotonic()
+
+            def on_line(line):
+                if "ready" in line:
+                    cancel.set()
+
+            with patch.object(_proc, "APT_CANCEL_GRACE_SECONDS", 0.5):
+                result = _proc.run(
+                    [RUNTIME, str(script)],
+                    cancel=cancel,
+                    uses_apt=True,
+                    stream_cb=on_line,
+                    timeout=30,
+                )
+
+            elapsed = time.monotonic() - started
+            self.assertTrue(result.cancelled)
+            self.assertLess(elapsed, 10, "the grace period was not applied")
+            time.sleep(0.2)
+            self.assertFalse(
+                child_marker.exists(), "the process group was not stopped"
+            )
+
+
+class HelperCancelProtocolTests(unittest.TestCase):
+    def test_stdin_watcher_sets_the_cancel_event(self):
+        read_fd, write_fd = os.pipe()
+        reader = os.fdopen(read_fd, "rb")
+        writer = os.fdopen(write_fd, "wb")
+        try:
+            with patch.object(helper.sys, "stdin", _Stdin(reader)):
+                cancel = helper._watch_stdin_for_cancel()
+                writer.write(b'{"cancel": true}\n')
+                writer.flush()
+                self.assertTrue(cancel.wait(5))
+        finally:
+            writer.close()
+            reader.close()
+
+    def test_malformed_cancel_lines_are_ignored(self):
+        read_fd, write_fd = os.pipe()
+        reader = os.fdopen(read_fd, "rb")
+        writer = os.fdopen(write_fd, "wb")
+        try:
+            with patch.object(helper.sys, "stdin", _Stdin(reader)):
+                cancel = helper._watch_stdin_for_cancel()
+                writer.write(b"not json\n")
+                writer.flush()
+                self.assertFalse(cancel.wait(0.3))
+                writer.write(b'{"cancel": true}\n')
+                writer.flush()
+                self.assertTrue(cancel.wait(5))
+        finally:
+            writer.close()
+            reader.close()
+
+    def test_a_cancelled_handler_result_is_marked_cancelled(self):
+        def fake_handler(request, stream):
+            stream.cancelled = True
+            return {"ok": True, "message": "", "returncode": 0}
+
+        request = {
+            "version": 1,
+            "action": "remove-snap",
+            "nonce": "a" * 32,
+            "packages": ["firefox"],
+        }
+        stream = io.StringIO()
+        with patch.dict(helper.HANDLERS, {"remove-snap": fake_handler}):
+            helper.process_request(
+                request,
+                stream=stream,
+                authorized_action="remove-snap",
+                cancel=threading.Event(),
+            )
+
+        events = [json.loads(line) for line in stream.getvalue().splitlines()]
+        result = events[-1]
+        self.assertEqual(result["type"], "result")
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["cancelled"])
+
+
+class HelperClientCancelTests(unittest.TestCase):
+    def _run(self, mode, **kwargs):
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "APECTOR_HELPER": str(FAKE_HELPER),
+                    "FAKE_HELPER_MODE": mode,
+                },
+            ),
+            patch.object(helper_client.os, "geteuid", return_value=0),
+        ):
+            return helper_client.run_helper("apt-update", **kwargs)
+
+    def test_cancel_request_is_written_and_the_result_is_cancelled(self):
+        cancel = threading.Event()
+        result = self._run(
+            "cancel",
+            cancel=cancel,
+            output_callback=lambda line: cancel.set(),
+        )
+        self.assertTrue(result.cancelled)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.returncode, 130)
+        self.assertIn("cancelled", result.message.lower())
+
+    def test_older_helper_is_unblocked_by_the_handshake(self):
+        with patch.object(helper_client, "CANCEL_HANDSHAKE_SECONDS", 0.5):
+            result = self._run("old", cancel=threading.Event())
+        self.assertTrue(result.ok)
+        self.assertFalse(result.cancelled)
+
+
+class _Stdin:
+    """Minimal sys.stdin stand-in exposing the byte buffer the watcher uses."""
+
+    def __init__(self, buffer):
+        self.buffer = buffer
+
+
+if __name__ == "__main__":
+    unittest.main()

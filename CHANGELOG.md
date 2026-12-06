@@ -14,6 +14,13 @@ therefore cannot see pre-releases.
 
 ### Added
 
+- Cancellation infrastructure for running operations: a per-operation state
+  machine that never reports "cancelled" before the worker stops, a helper
+  cancel message that stops apt between package operations (SIGTERM to apt
+  only, so dpkg finishes its current package), a client-side backstop that
+  stops the privileged helper if it does not answer within 15 seconds, and a
+  compatibility handshake for helpers installed before this protocol. The
+  window and batch checkpoints that use it are still being wired.
 - The table can show an optional Installed column, toggled from the View
   menu and remembered in `ui.json`.
 - The primary menu has a Quit item backed by an application action.

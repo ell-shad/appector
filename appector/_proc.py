@@ -32,6 +32,7 @@ import shutil
 import signal
 import subprocess
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -41,6 +42,13 @@ from .paths import is_acceptable_private_dir, state_dir
 ANSI_ESCAPE_RE = re.compile(r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
 APT_COMMAND_LOCK = threading.Lock()
 APT_COMMAND_NAMES = {"apt", "apt-get", "dpkg"}
+
+# CANCEL-1 (decision 2026-12-06): a cancelled APT command is signalled with
+# SIGTERM to apt itself, never to its group. apt finishes the package dpkg is
+# working on and exits before the next one, so dpkg is not killed in the
+# middle of a transaction. Only if apt has not exited after this grace is the
+# group killed, which leaves the documented `dpkg --configure -a` recovery.
+APT_CANCEL_GRACE_SECONDS = 90
 
 _ACTIVITY_LOG_NAME = "actions.log"
 _ACTIVITY_LOG_MAX_BYTES = 1024 * 1024
@@ -126,6 +134,15 @@ def _apt_lock_busy_message() -> str:
         "Another APT/dpkg operation is already running in Appector. "
         "Wait for it to finish, then try again."
     )
+
+
+def _signal_process(process, sig):
+    """Signal the direct child only, leaving its children alone."""
+    try:
+        process.send_signal(sig)
+        return True
+    except (PermissionError, ProcessLookupError, OSError, ValueError):
+        return False
 
 
 def _kill_process_tree(process, *, graceful_first=True):
@@ -258,6 +275,8 @@ def run(
     selector = None
     timer = None
     timed_out = threading.Event()
+    cancel_sent = False
+    cancel_deadline = 0.0
     result = RunResult()
 
     try:
@@ -326,9 +345,21 @@ def run(
                     continue
                 break
 
-            if cancel is not None and cancel.is_set():
+            if cancel is not None and cancel.is_set() and not cancel_sent:
                 result.cancelled = True
-                _kill_process_tree(process)
+                cancel_sent = True
+                if uses_apt:
+                    # Graceful: apt stops between package operations. dpkg
+                    # keeps running until the current one completes.
+                    _signal_process(process, signal.SIGTERM)
+                    cancel_deadline = time.monotonic() + APT_CANCEL_GRACE_SECONDS
+                else:
+                    _kill_process_tree(process)
+                    break
+            if cancel_sent and uses_apt and time.monotonic() >= cancel_deadline:
+                # apt ignored SIGTERM: last resort, with a recovery note.
+                _kill_process_tree(process, graceful_first=False)
+                result.exited_cleanly = False
                 break
             if timed_out.is_set():
                 break
@@ -363,10 +394,17 @@ def run(
             ).strip()
         elif result.cancelled:
             result.returncode = 130
-            result.output = (
+            cancelled_text = (
                 f"{result.output}\nCommand was cancelled." if result.output
                 else "Command was cancelled."
             ).strip()
+            if uses_apt:
+                cancelled_text += (
+                    "\napt finishes the package it is working on before it "
+                    "stops. If it reports an inconsistent dpkg state, run "
+                    "sudo dpkg --configure -a and retry."
+                )
+            result.output = cancelled_text
 
         return result
     except FileNotFoundError as error:

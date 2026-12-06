@@ -13,6 +13,10 @@ Select a mode with FAKE_HELPER_MODE:
     foreign-nonce the result carries a nonce the client did not generate
     no-nonce      the result omits the nonce field entirely
     silent        exit 0 without sending any event
+    cancel        like ok, but waits for a {"cancel": true} line and then
+                  reports a cancelled result (CANCEL-1)
+    old           reads stdin to EOF before starting, like the helper that
+                  predates the cancel protocol (CANCEL-1)
 
 The request's nonce is echoed so the happy path is accepted; the action
 name only appears in the start message.
@@ -36,14 +40,51 @@ def main():
     mode = os.environ.get("FAKE_HELPER_MODE", "ok")
     action = sys.argv[1] if len(sys.argv) > 1 else "apt-update"
 
+    if mode == "old":
+        raw = sys.stdin.read()  # the pre-CANCEL-1 helper's framing
+        first_line = raw.splitlines()[0] if raw.strip() else "{}"
+    else:
+        first_line = sys.stdin.readline() or "{}"
+
     try:
-        request = json.loads(sys.stdin.readline() or "{}")
+        request = json.loads(first_line)
     except json.JSONDecodeError:
         request = {}
     nonce = request.get("nonce", "") if isinstance(request, dict) else ""
 
     if mode == "silent":
         return 0
+
+    if mode == "cancel":
+        import select
+        import time
+
+        _emit({"type": "start", "message": f"Starting {action}"}, 1, nonce)
+        _emit({"type": "output", "line": "working"}, 2, nonce)
+        deadline = time.monotonic() + 5.0
+        cancelled = False
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([sys.stdin], [], [], 0.1)
+            if not ready:
+                continue
+            line = sys.stdin.readline()
+            if not line:
+                break
+            try:
+                message = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(message, dict) and message.get("cancel") is True:
+                cancelled = True
+                break
+        if cancelled:
+            _emit(
+                {"type": "result", "ok": False, "cancelled": True,
+                 "message": "Command was cancelled.", "returncode": 130},
+                3,
+                nonce,
+            )
+            return 0
 
     _emit({"type": "start", "message": f"Starting {action}"}, 1, nonce)
     _emit({"type": "output", "line": "line one"}, 2, nonce)
