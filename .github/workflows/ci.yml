@@ -41,7 +41,10 @@ jobs:
         run: |
           python3 -m pip install --disable-pip-version-check coverage
           coverage run -m unittest discover -s tests
-          coverage report --fail-under=42
+          # Measured 55% on this job (2026-12-06); the floor keeps a
+          # three-point margin so platform-specific branches can differ
+          # without silently lowering the bar.
+          coverage report --fail-under=52
           coverage report
 
       - name: Compile application modules
