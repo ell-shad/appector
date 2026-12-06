@@ -16,13 +16,14 @@ therefore cannot see pre-releases.
 
 - Cancelling a running operation: the progress dialog stays on
   "Cancelling…" until the worker reports a terminal state, cannot be closed
-  while work runs, and batch removal/available updates pass a cancel token
-  down to the privileged helper. A helper cancel message stops apt between
-  package operations (SIGTERM to apt only, so dpkg finishes its current
-  package) and reports a terminal `cancelled`; the client stops the helper
+  while work runs, and batch removal, available updates and orphaned-package
+  cleanup pass a cancel token down to the privileged helper. A helper cancel
+  message stops apt between package operations (SIGTERM to apt only, so dpkg
+  finishes its current package; a running dpkg extends the wait, up to a
+  hard cap) and reports a terminal `cancelled`; the client stops the helper
   group if it does not answer within 15 seconds, with a `dpkg --configure -a`
-  hint. A per-operation state machine records partial work separately from
-  cancellation.
+  hint. A partial batch is reported as "Stopped" with completed, failed,
+  cancelled and not-started counts, never as fully cancelled.
 - The table can show an optional Installed column, toggled from the View
   menu and remembered in `ui.json`.
 - The primary menu has a Quit item backed by an application action.

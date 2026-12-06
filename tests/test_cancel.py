@@ -8,6 +8,7 @@ cancel message, and the client's cancel channel with its backstop.
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -81,6 +82,84 @@ class AptCancelTests(unittest.TestCase):
             # The child is the stand-in for dpkg: it must not be killed.
             self.assertTrue(child_marker.exists(), "the child process was killed")
             self.assertTrue(term_marker.exists(), "apt did not get the graceful signal")
+
+    def test_dpkg_descendant_is_detected_by_name(self):
+        code = (
+            "import ctypes, time; "
+            "ctypes.CDLL(None).prctl(15, b'dpkg', 0, 0, 0); "
+            "print('ready', flush=True); time.sleep(20)"
+        )
+        process = subprocess.Popen(
+            [sys.executable, "-c", code],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            self.assertEqual(process.stdout.readline().strip(), "ready")
+            deadline = time.monotonic() + 5
+            seen = False
+            while time.monotonic() < deadline:
+                if _proc._has_dpkg_descendant(os.getpid()):
+                    seen = True
+                    break
+                time.sleep(0.05)
+            self.assertTrue(seen, "the renamed dpkg child was not detected")
+        finally:
+            process.kill()
+            process.wait()
+            if process.stdout is not None:
+                process.stdout.close()
+        self.assertFalse(_proc._has_dpkg_descendant(os.getpid()))
+
+    def test_slow_package_extends_the_grace_instead_of_being_killed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            child_marker = root / "dpkg.done"
+            script = _write_script(
+                root,
+                "slow_package_apt.py",
+                f"""
+                import pathlib, signal, subprocess, sys, threading, time
+
+                child = subprocess.Popen([
+                    sys.executable,
+                    "-c",
+                    "import ctypes, pathlib, sys, time; "
+                    "ctypes.CDLL(None).prctl(15, b'dpkg', 0, 0, 0); "
+                    "time.sleep(2.0); "
+                    "pathlib.Path(sys.argv[1]).write_text('done')",
+                    {str(child_marker)!r},
+                ])
+                stopped = threading.Event()
+                signal.signal(signal.SIGTERM, lambda *_: stopped.set())
+                print("ready", flush=True)
+                while not stopped.is_set():
+                    time.sleep(0.05)
+                child.wait()
+                """,
+            )
+
+            cancel = threading.Event()
+
+            def on_line(line):
+                if "ready" in line:
+                    cancel.set()
+
+            with patch.object(_proc, "APT_CANCEL_GRACE_SECONDS", 0.5):
+                result = _proc.run(
+                    [RUNTIME, str(script)],
+                    cancel=cancel,
+                    uses_apt=True,
+                    stream_cb=on_line,
+                    timeout=30,
+                )
+
+            self.assertTrue(result.cancelled)
+            time.sleep(0.2)
+            self.assertTrue(
+                child_marker.exists(),
+                "dpkg was killed mid-package after the grace expired",
+            )
 
     def test_apt_that_ignores_sigterm_is_stopped_as_a_last_resort(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -161,6 +240,36 @@ class HelperCancelProtocolTests(unittest.TestCase):
         finally:
             writer.close()
             reader.close()
+
+    def test_cancel_before_the_handler_runs_skips_it(self):
+        called = []
+
+        def fake_handler(request, stream):
+            called.append(True)
+            return {"ok": True, "message": "should not run"}
+
+        request = {
+            "version": 1,
+            "action": "remove-snap",
+            "nonce": "a" * 32,
+            "packages": ["firefox"],
+        }
+        stream = io.StringIO()
+        cancel = threading.Event()
+        cancel.set()
+        with patch.dict(helper.HANDLERS, {"remove-snap": fake_handler}):
+            helper.process_request(
+                request,
+                stream=stream,
+                authorized_action="remove-snap",
+                cancel=cancel,
+            )
+
+        self.assertEqual(called, [])
+        result = json.loads(stream.getvalue().splitlines()[-1])
+        self.assertTrue(result["cancelled"])
+        self.assertFalse(result["ok"])
+        self.assertIn("before the action started", result["message"])
 
     def test_a_cancelled_handler_result_is_marked_cancelled(self):
         def fake_handler(request, stream):
@@ -301,6 +410,77 @@ class OperationCancelTests(unittest.TestCase):
         run.assert_not_called()
         self.assertFalse(success)
         self.assertIn("cancelled before this group ran", summary)
+
+
+class CancellationReviewTests(unittest.TestCase):
+    """Defects found by the fresh-eyes review of the cancellation change."""
+
+    def test_autoremove_forwards_cancel_and_reports_cancellation(self):
+        from appector import actions
+
+        cancel = threading.Event()
+        result = helper_client.HelperResult(
+            ok=False, message="Command was cancelled.", cancelled=True
+        )
+        with (
+            patch.object(
+                actions, "_run_command_raw", return_value=(0, "Remv vim")
+            ),
+            patch.object(
+                actions, "check_apt_removal_plan", return_value=(True, "")
+            ),
+            patch.object(
+                actions.helper_client, "apt_autoremove", return_value=result
+            ) as run,
+        ):
+            success, message = actions.execute_apt_autoremove(
+                plan=object(), cancel=cancel
+            )
+
+        self.assertFalse(success)
+        self.assertEqual(message, "Command was cancelled.")
+        self.assertIs(run.call_args.kwargs["cancel"], cancel)
+
+    def test_cancel_mid_group_leaves_later_groups_not_started(self):
+        from appector import actions
+
+        cancel = threading.Event()
+        snap_app = types.SimpleNamespace(
+            name="Snap App",
+            manager="Snap",
+            package_id="firefox",
+            installation="",
+            details="",
+        )
+        flatpak_app = types.SimpleNamespace(
+            name="Flatpak App",
+            manager="Flatpak",
+            package_id="org.example.App",
+            installation="system",
+            details="system",
+        )
+
+        def remove_snap(package_ids, **kwargs):
+            cancel.set()
+            return helper_client.HelperResult(
+                ok=False, message="Command was cancelled.", cancelled=True
+            )
+
+        with (
+            patch.object(actions.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
+            patch.object(actions.helper_client, "remove_snap", side_effect=remove_snap),
+            patch.object(actions.helper_client, "remove_flatpak_system") as flatpak_remove,
+        ):
+            results, summary = actions.execute_batch_removal(
+                [snap_app, flatpak_app], cancel=cancel
+            )
+
+        flatpak_remove.assert_not_called()
+        self.assertIn("1 cancelled", summary)
+        self.assertIn("1 not started", summary)
+        self.assertFalse(
+            any(message == "No removal result." for _, _, message in results)
+        )
 
 
 class _Stdin:

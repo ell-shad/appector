@@ -24,6 +24,8 @@ from .ui.tasks import CancelToken, run_async
 from . import __version__
 from .updater import check_for_update
 from .actions import (
+    CANCELLED_MESSAGE,
+    NOT_STARTED_MESSAGE,
     app_key,
     execute_batch_removal,
     prepare_apt_batch_preview,
@@ -1105,7 +1107,7 @@ class MainWindow(Adw.ApplicationWindow):
             success,
             message,
             progress_dialog,
-            self._updates_cancel.cancelled,
+            self._updates_cancel.cancelled and not success,
         )
 
     def on_available_updates_finished(
@@ -3350,8 +3352,11 @@ class MainWindow(Adw.ApplicationWindow):
         title = f"Remove {len(packages)} orphaned packages?"
 
         def do_autoremove():
+            self._autoremove_cancel = CancelToken()
             self.install_progress_dialog = TaskProgressDialog(
-                self, "Removing orphaned packages"
+                self,
+                "Removing orphaned packages",
+                cancel_token=self._autoremove_cancel,
             )
             self.install_progress_dialog.present(self)
             self.install_progress_dialog.set_status("Removing orphaned packages…")
@@ -3374,21 +3379,27 @@ class MainWindow(Adw.ApplicationWindow):
                     line,
                 )
 
+        cancel = getattr(self, "_autoremove_cancel", None)
         success, message = execute_apt_autoremove(
             output_callback=output_callback,
             plan=plan,
+            cancel=cancel.event if cancel is not None else None,
         )
 
         GLib.idle_add(
             self.on_autoremove_finished,
             success,
             message,
+            bool(cancel is not None and cancel.cancelled and not success),
         )
 
-    def on_autoremove_finished(self, success, message):
+    def on_autoremove_finished(self, success, message, cancelled=False):
         if self.install_progress_dialog:
 
-            if success:
+            if cancelled:
+                self.install_progress_dialog.finish_cancelled(message)
+                self.reload()
+            elif success:
                 self.install_progress_dialog.close()
                 self.install_progress_dialog = None
                 self.reload()
@@ -5555,10 +5566,17 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.reload()
 
-        if self._batch_cancel.cancelled and self.install_progress_dialog:
-            # A stop the worker confirmed: some items may have completed and
-            # some failed, so this is never plain "Cancelled" when work ran.
-            self.install_progress_dialog.finish_cancelled(summary)
+        stopped = self._batch_cancel.cancelled and any(
+            (message or "").startswith((CANCELLED_MESSAGE, NOT_STARTED_MESSAGE))
+            for _app, _success, message in results
+        )
+        if stopped and self.install_progress_dialog:
+            # Some items may have completed or failed before the stop took
+            # effect; the dialog says "Stopped", and the summary lists each
+            # state separately rather than calling a partial run cancelled.
+            self.install_progress_dialog.finish_cancelled(
+                summary, partial=success_count > 0
+            )
             return False
 
         if failed_count == 0:

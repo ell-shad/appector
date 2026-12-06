@@ -321,7 +321,11 @@ def run_helper(
                     if not cancel.wait(0.2):
                         continue
                     cancel_requested.set()
-                    if not started.is_set():
+                    # Give a just-arriving start event a moment to be read:
+                    # otherwise a cancel racing the first event would kill
+                    # the group while apt is already running, bypassing the
+                    # graceful stop between packages.
+                    if not started.wait(1.0):
                         # No start event yet: nothing has run, so stopping the
                         # group only dismisses the authorization prompt. For
                         # an older helper the handshake has already closed the
@@ -447,7 +451,10 @@ def run_helper(
                 + (f"\n{detail}" if detail else "")
             )
 
-        cancelled = bool(result_event.get("cancelled")) or cancel_requested.is_set()
+        # Only the helper's own terminal flag means cancelled. If it finished
+        # before acting on the request, that is a completed operation, not a
+        # cancellation the UI should claim.
+        cancelled = bool(result_event.get("cancelled"))
         return HelperResult(
             ok=bool(result_event.get("ok")) and not cancelled,
             message=str(result_event.get("message", "")),

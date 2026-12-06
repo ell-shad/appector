@@ -61,8 +61,12 @@ For an APT command the cancel sends **SIGTERM to apt alone**, never to its
 process group. apt's own signal handling finishes the package dpkg is
 working on and exits before starting the next one, so dpkg is never killed
 mid-transaction. If apt has still not exited after
-`APT_CANCEL_GRACE_SECONDS` (90 s), the group is killed as a last resort and
-the message tells the user to run `sudo dpkg --configure -a` and retry.
+`APT_CANCEL_GRACE_SECONDS` (90 s) **and no dpkg is running**, the group is
+killed as a last resort and the message tells the user to run
+`sudo dpkg --configure -a` and retry. While a dpkg descendant is running the
+grace is extended rather than killing it, up to
+`APT_CANCEL_HARD_CAP_SECONDS` (30 min), so a hung maintainer script cannot
+block Cancel forever.
 
 After the client asks the helper to cancel it waits `CANCEL_GRACE_SECONDS`
 (15 s) for the terminal result; without one it stops the pkexec/helper group
