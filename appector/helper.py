@@ -1006,6 +1006,20 @@ def process_request(request, stream=None, authorized_action=None, cancel=None):
     event_stream = EventStream(stream, nonce, cancel=cancel)
     event_stream.emit("start", action=normalized["action"])
 
+    if cancel is not None and cancel.is_set():
+        # The user cancelled before the handler began: do not start work a
+        # handler that never streams output would otherwise finish anyway.
+        result_event = _result_event(
+            nonce,
+            event_stream.emitted + 1,
+            False,
+            "Cancelled before the action started.",
+            cancelled=True,
+        )
+        _journal(normalized["action"], normalized, False)
+        _write_event(stream, result_event)
+        return result_event
+
     handler = HANDLERS[normalized["action"]]
     try:
         result = handler(normalized, event_stream)

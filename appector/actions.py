@@ -1478,7 +1478,7 @@ def prepare_apt_removal(app, purge=False):
     return True, message, plan, "\n".join(warnings)
 
 
-def execute_apt_removal(app, purge=False, plan=None, cancel=None):
+def execute_apt_removal(app, purge=False, plan=None):
     """Execute an APT removal that the user confirmed via `prepare_apt_removal`.
 
     S4: the confirmed :class:`Plan` is mandatory. The removal is re-simulated
@@ -1532,7 +1532,6 @@ def execute_apt_removal(app, purge=False, plan=None, cancel=None):
             plan=plan,
             purge=purge,
             output_callback=None,
-            cancel=cancel,
         )
     except HelperUnavailable as error:
         return False, f"{error}"
@@ -2212,6 +2211,15 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
                     str(error),
                 )
 
+    # Fresh-eyes fix: a cancel that arrives mid-group can leave a later
+    # group unvisited, and an app with no result would otherwise be
+    # reported as a failure. Anything that never got a result was never
+    # started, so say that.
+    if cancel_requested():
+        for app in apps:
+            if result_key(app) not in results_by_key:
+                mark_not_started(app)
+
     # ------------------------------------------------------------
     # Preserve original order
     # ------------------------------------------------------------
@@ -2349,6 +2357,10 @@ def execute_apt_autoremove(output_callback=None, plan=None, cancel=None):
         return False, f"{error}"
     except OSError as error:
         return False, f"Could not start the privileged helper: {error}"
+    if result.cancelled:
+        _log_action("APT_AUTOREMOVE_CANCELLED")
+        return False, result.message or "Cancelled."
+
     success = result.ok
     message = result.message or ("Autoremove finished." if success else "Autoremove failed.")
     if success:

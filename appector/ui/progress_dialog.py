@@ -184,7 +184,7 @@ class TaskProgressDialog(Adw.Dialog):
                 self._cancel_token.cancel()
         self._finish_ui()
 
-    def _finish_ui(self, cancelled=False, success=True):
+    def _finish_ui(self, cancelled=False, success=True, partial=False):
         if self._finished:
             return
         self._finished = True
@@ -200,7 +200,7 @@ class TaskProgressDialog(Adw.Dialog):
         self._details_expander.set_expanded(True)
         if cancelled:
             self._progress_bar.set_fraction(0.0)
-            self.set_status("Cancelled.")
+            self.set_status("Stopped (partial)." if partial else "Cancelled.")
         else:
             self._progress_bar.set_fraction(1.0 if success else 0.0)
 
@@ -227,10 +227,15 @@ class TaskProgressDialog(Adw.Dialog):
         self.flush_output()
         return False
 
-    def finish_cancelled(self, message="Cancelled."):
-        """Finish after a confirmed cancellation (worker reported terminal)."""
+    def finish_cancelled(self, message="Cancelled.", partial=False):
+        """Finish after a confirmed cancellation (worker reported terminal).
+
+        ``partial`` marks a run where some work completed or failed before
+        the stop took effect; the status then says "Stopped", never
+        "Cancelled", so a partial batch is not mislabelled.
+        """
         self.flush_output()
-        self._finish_ui(cancelled=True)
+        self._finish_ui(cancelled=True, partial=partial)
         if message:
             self.append_output(message)
             self.flush_output()

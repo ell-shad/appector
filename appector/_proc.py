@@ -49,6 +49,11 @@ APT_COMMAND_NAMES = {"apt", "apt-get", "dpkg"}
 # middle of a transaction. Only if apt has not exited after this grace is the
 # group killed, which leaves the documented `dpkg --configure -a` recovery.
 APT_CANCEL_GRACE_SECONDS = 90
+# A package operation can legitimately take longer than the grace above (slow
+# postinst, initramfs rebuild). Waiting for dpkg is the decision, but a hung
+# maintainer script must not block Cancel forever, so even a running dpkg is
+# abandoned after this hard cap.
+APT_CANCEL_HARD_CAP_SECONDS = 1800
 
 _ACTIVITY_LOG_NAME = "actions.log"
 _ACTIVITY_LOG_MAX_BYTES = 1024 * 1024
@@ -143,6 +148,58 @@ def _signal_process(process, sig):
         return True
     except (PermissionError, ProcessLookupError, OSError, ValueError):
         return False
+
+
+def _process_table():
+    """Map ppid -> child pids and pid -> command name from /proc, or None."""
+    children = {}
+    names = {}
+    try:
+        entries = [entry for entry in os.listdir("/proc") if entry.isdigit()]
+    except OSError:
+        return None
+    for entry in entries:
+        try:
+            with open(f"/proc/{entry}/stat", encoding="utf-8",
+                      errors="replace") as handle:
+                stat = handle.read()
+        except OSError:
+            continue
+        open_paren = stat.find("(")
+        close_paren = stat.rfind(")")
+        if open_paren < 0 or close_paren <= open_paren:
+            continue
+        fields = stat[close_paren + 2:].split()
+        if len(fields) < 2:
+            continue
+        try:
+            pid = int(entry)
+            ppid = int(fields[1])
+        except ValueError:
+            continue
+        names[pid] = stat[open_paren + 1:close_paren]
+        children.setdefault(ppid, []).append(pid)
+    return children, names
+
+
+def _has_dpkg_descendant(pid):
+    """True while a dpkg process runs under ``pid``.
+
+    When /proc cannot be read the answer is conservatively True, so a
+    cancel waits until the hard cap instead of killing a package that
+    might be mid-transaction.
+    """
+    table = _process_table()
+    if table is None:
+        return True
+    children, names = table
+    stack = list(children.get(pid, []))
+    while stack:
+        child = stack.pop()
+        if names.get(child, "").startswith("dpkg"):
+            return True
+        stack.extend(children.get(child, []))
+    return False
 
 
 def _kill_process_tree(process, *, graceful_first=True):
@@ -277,6 +334,7 @@ def run(
     timed_out = threading.Event()
     cancel_sent = False
     cancel_deadline = 0.0
+    cancel_hard_deadline = 0.0
     result = RunResult()
 
     try:
@@ -353,14 +411,24 @@ def run(
                     # keeps running until the current one completes.
                     _signal_process(process, signal.SIGTERM)
                     cancel_deadline = time.monotonic() + APT_CANCEL_GRACE_SECONDS
+                    cancel_hard_deadline = (
+                        time.monotonic() + APT_CANCEL_HARD_CAP_SECONDS
+                    )
                 else:
                     _kill_process_tree(process)
                     break
-            if cancel_sent and uses_apt and time.monotonic() >= cancel_deadline:
-                # apt ignored SIGTERM: last resort, with a recovery note.
-                _kill_process_tree(process, graceful_first=False)
-                result.exited_cleanly = False
-                break
+            if cancel_sent and uses_apt:
+                now = time.monotonic()
+                if now >= cancel_deadline:
+                    if _has_dpkg_descendant(process.pid) and now < cancel_hard_deadline:
+                        # dpkg is still configuring a package: keep waiting,
+                        # because killing it is what the decision forbids.
+                        cancel_deadline = now + APT_CANCEL_GRACE_SECONDS
+                    else:
+                        # apt ignored SIGTERM: last resort, with a note.
+                        _kill_process_tree(process, graceful_first=False)
+                        result.exited_cleanly = False
+                        break
             if timed_out.is_set():
                 break
 
