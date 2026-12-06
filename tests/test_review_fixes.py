@@ -158,7 +158,7 @@ class FlatpakBatchGroupingTests(unittest.TestCase):
         calls = []
 
         def fake_remove_flatpak_system(
-            package_ids, installation=None, output_callback=None
+            package_ids, installation=None, output_callback=None, cancel=None
         ):
             calls.append((tuple(package_ids), installation))
             return SimpleNamespace(
@@ -203,7 +203,7 @@ class FlatpakBatchGroupingTests(unittest.TestCase):
         calls = []
 
         def fake_remove_flatpak_system(
-            package_ids, installation=None, output_callback=None
+            package_ids, installation=None, output_callback=None, cancel=None
         ):
             calls.append((tuple(package_ids), installation))
             return SimpleNamespace(

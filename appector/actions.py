@@ -756,7 +756,10 @@ def prepare_available_updates(updates):
     return plans, errors
 
 
-def execute_available_updates(updates, output_callback=None):
+CANCELLED_MESSAGE = "Cancelled."
+
+
+def execute_available_updates(updates, output_callback=None, cancel=None):
     """Install selected updates using each package manager's native updater.
 
     S4: the APT group is re-simulated immediately before running and must
@@ -800,6 +803,9 @@ def execute_available_updates(updates, output_callback=None):
         ),
     ):
         package_ids = sorted(package_ids)
+        if cancel is not None and cancel.is_set():
+            failures.append(f"{manager}: cancelled before this group ran.")
+            continue
         if manager == "APT":
             command = shutil.which("apt-get")
             if not command:
@@ -870,6 +876,9 @@ def execute_available_updates(updates, output_callback=None):
                     )
             except (HelperUnavailable, OSError) as error:
                 failures.append(f"{title}: {error}")
+                continue
+            if result.cancelled:
+                failures.append(f"{title}: Cancelled.")
                 continue
             success, output = result.ok, result.message
         else:
@@ -1466,7 +1475,7 @@ def prepare_apt_removal(app, purge=False):
     return True, message, plan, "\n".join(warnings)
 
 
-def execute_apt_removal(app, purge=False, plan=None):
+def execute_apt_removal(app, purge=False, plan=None, cancel=None):
     """Execute an APT removal that the user confirmed via `prepare_apt_removal`.
 
     S4: the confirmed :class:`Plan` is mandatory. The removal is re-simulated
@@ -1520,6 +1529,7 @@ def execute_apt_removal(app, purge=False, plan=None):
             plan=plan,
             purge=purge,
             output_callback=None,
+            cancel=cancel,
         )
     except HelperUnavailable as error:
         return False, f"{error}"
@@ -1773,7 +1783,8 @@ def prepare_apt_batch_preview(apps, purge=False):
 # Batch removal
 # ------------------------------------------------------------
 
-def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=None):
+def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=None,
+                          cancel=None):
 
     """
     Batch removal designed to reduce repeated privilege prompts.
@@ -1799,6 +1810,12 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
     apps = list(apps)
 
     results_by_key = {}
+
+    def cancel_requested():
+        return cancel is not None and cancel.is_set()
+
+    def mark_cancelled(app):
+        results_by_key[result_key(app)] = (False, CANCELLED_MESSAGE)
 
     def result_key(app):
         """F-02: one result per installation, not only per package ID."""
@@ -1858,6 +1875,9 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
             )
 
     for app in manual_apps:
+        if cancel_requested():
+            mark_cancelled(app)
+            continue
         name = getattr(app, "name", "Manual app")
         report(f"Removing {name}…")
         success, message = execute_removal(app)
@@ -1867,6 +1887,9 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
     # AppImage removals
     # ------------------------------------------------------------
     for app in appimages:
+        if cancel_requested():
+            mark_cancelled(app)
+            continue
         name = getattr(app, "name", "AppImage")
         report(f"Removing {name}…")
 
@@ -1880,6 +1903,9 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
         report(f"Removing {len(user_flatpaks)} Flatpak app(s)…")
 
         for app in user_flatpaks:
+            if cancel_requested():
+                mark_cancelled(app)
+                continue
             package_id = getattr(app, "package_id", "") or ""
             # F-01: mirror the system branch's safety gate. The user-scope
             # branch previously trusted the preview entirely.
@@ -1921,6 +1947,11 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
     # ------------------------------------------------------------
     apt_valid_apps = []
     apt_ids = []
+
+    if apts and cancel_requested():
+        for app in apts:
+            mark_cancelled(app)
+        apts = []
 
     if apts:
         report("Checking APT dependencies…", reserve=True)
@@ -2059,6 +2090,10 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
                 ("APT", getattr(app, "package_id", "") or "")
             )
 
+    if cancel_requested():
+        for app in privileged_apps:
+            mark_cancelled(app)
+
     if snap_ids or system_flatpak_ids or apt_ids:
         report("Removing apps with administrator privileges…", reserve=True)
 
@@ -2073,24 +2108,28 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
             for app in apps:
                 results_by_key[result_key(app)] = (False, message)
 
-        if snap_ids:
+        if snap_ids and not cancel_requested():
             try:
                 result = helper_client.remove_snap(
-                    snap_ids, output_callback=None
+                    snap_ids, output_callback=None, cancel=cancel
                 )
                 snap_message = result.message or (
                     "Removed." if result.ok else "Snap removal failed."
                 )
                 for app in snaps:
                     if result_key(app) not in results_by_key:
-                        results_by_key[result_key(app)] = (result.ok, snap_message)
+                        cancelled = getattr(result, "cancelled", False)
+                        results_by_key[result_key(app)] = (
+                            False if cancelled else result.ok,
+                            CANCELLED_MESSAGE if cancelled else snap_message,
+                        )
             except (HelperUnavailable, OSError) as error:
                 fail_group(
                     [app for app in snaps if result_key(app) not in results_by_key],
                     str(error),
                 )
 
-        if system_flatpak_ids:
+        if system_flatpak_ids and not cancel_requested():
             # Group by installation: refs live in specific system
             # installations, and collapsing mixed selections onto the
             # default one would uninstall from the wrong place (or fail).
@@ -2111,20 +2150,24 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
                         group_ids,
                         installation=installation or None,
                         output_callback=None,
+                        cancel=cancel,
                     )
                     flatpak_message = result.message or (
                         "Removed." if result.ok else "Flatpak removal failed."
                     )
+                    cancelled = getattr(result, "cancelled", False)
                     for app in group_apps:
                         results_by_key[result_key(app)] = (
-                            result.ok,
-                            flatpak_message,
+                            False if cancelled else result.ok,
+                            CANCELLED_MESSAGE if cancelled else flatpak_message,
                         )
                 except (HelperUnavailable, OSError) as error:
                     fail_group(group_apps, str(error))
 
         busy = running_package_manager() if apt_ids else None
-        if apt_ids and busy:
+        if apt_ids and cancel_requested():
+            fail_group(apt_valid_apps, CANCELLED_MESSAGE)
+        elif apt_ids and busy:
             fail_group(apt_valid_apps, apt_lock_busy_message(busy))
         elif apt_ids and apt_plan is None:
             # Never fabricate a plan from the live simulation: consent must
@@ -2138,23 +2181,27 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
                     plan=apt_plan,
                     purge=purge,
                     output_callback=None,
+                    cancel=cancel,
                 )
-                apt_message = result.message or (
-                    "Removed." if result.ok else "APT removal failed."
-                )
-                if not result.ok and _apt_lock_is_held(apt_message):
-                    apt_message = apt_lock_busy_message("the dpkg lock was held")
-                events_note = ""
-                for event in result.events:
-                    if event.get("type") == "backup":
-                        events_note = _purge_backup_note(
-                            event.get("path"), int(event.get("files", 0) or 0)
-                        )
-                if events_note:
-                    apt_message = f"{apt_message}\n\n{events_note}"
-                for app in apt_valid_apps:
-                    if result_key(app) not in results_by_key:
-                        results_by_key[result_key(app)] = (result.ok, apt_message)
+                if getattr(result, "cancelled", False):
+                    fail_group(apt_valid_apps, CANCELLED_MESSAGE)
+                else:
+                    apt_message = result.message or (
+                        "Removed." if result.ok else "APT removal failed."
+                    )
+                    if not result.ok and _apt_lock_is_held(apt_message):
+                        apt_message = apt_lock_busy_message("the dpkg lock was held")
+                    events_note = ""
+                    for event in result.events:
+                        if event.get("type") == "backup":
+                            events_note = _purge_backup_note(
+                                event.get("path"), int(event.get("files", 0) or 0)
+                            )
+                    if events_note:
+                        apt_message = f"{apt_message}\n\n{events_note}"
+                    for app in apt_valid_apps:
+                        if result_key(app) not in results_by_key:
+                            results_by_key[result_key(app)] = (result.ok, apt_message)
             except (HelperUnavailable, OSError) as error:
                 fail_group(
                     [app for app in apt_valid_apps
@@ -2178,9 +2225,19 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
         results.append((app, success, message))
 
     success_count = sum(1 for _, success, _ in results if success)
-    failed_count = len(results) - success_count
+    cancelled_count = sum(
+        1
+        for _, success, message in results
+        if not success and (message or "").startswith(CANCELLED_MESSAGE)
+    )
+    failed_count = len(results) - success_count - cancelled_count
 
     summary = f"{success_count} removed, {failed_count} failed."
+    if cancelled_count:
+        summary = (
+            f"{success_count} removed, {failed_count} failed, "
+            f"{cancelled_count} cancelled."
+        )
 
     _log_action(f"BATCH_REMOVAL_FINISHED {summary}")
 
@@ -2245,7 +2302,7 @@ def get_apt_autoremove_preview():
         return False, [], "", str(e), None
 
 
-def execute_apt_autoremove(output_callback=None, plan=None):
+def execute_apt_autoremove(output_callback=None, plan=None, cancel=None):
     """
     Executes apt-get autoremove with pkexec.
 
@@ -2278,7 +2335,7 @@ def execute_apt_autoremove(output_callback=None, plan=None):
     _log_action("APT_AUTOREMOVE_START helper=apt-autoremove")
     try:
         result = helper_client.apt_autoremove(
-            plan, output_callback=output_callback
+            plan, output_callback=output_callback, cancel=cancel
         )
     except HelperUnavailable as error:
         return False, f"{error}"

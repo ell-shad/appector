@@ -13,6 +13,7 @@ import tempfile
 import textwrap
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -219,6 +220,82 @@ class HelperClientCancelTests(unittest.TestCase):
             result = self._run("old", cancel=threading.Event())
         self.assertTrue(result.ok)
         self.assertFalse(result.cancelled)
+
+
+class OperationCancelTests(unittest.TestCase):
+    """The token reaches the operation layer and partial results are reported."""
+
+    def test_helper_wrappers_forward_the_cancel_token(self):
+        cancel = threading.Event()
+        with patch.object(
+            helper_client,
+            "run_helper",
+            return_value=helper_client.HelperResult(ok=True, message="ok"),
+        ) as run:
+            helper_client.remove_snap(["firefox"], cancel=cancel)
+            helper_client.remove_flatpak_system(
+                ["org.example.App"], installation="system", cancel=cancel
+            )
+            helper_client.remove_apt(["vim"], plan=None, cancel=cancel)
+            helper_client.apt_upgrade(["vim"], plan=None, cancel=cancel)
+            helper_client.apt_autoremove(None, cancel=cancel)
+            helper_client.flatpak_update_system(["org.example.App"], cancel=cancel)
+
+        for call in run.call_args_list:
+            self.assertIs(call.kwargs["cancel"], cancel)
+
+    def test_pre_cancelled_batch_marks_every_item_cancelled(self):
+        apps = [
+            types.SimpleNamespace(
+                manager="AppImage",
+                name=f"App {index}",
+                package_id=f"app-{index}",
+                installation="",
+                details="",
+                removal_paths=[],
+            )
+            for index in range(2)
+        ]
+        cancel = threading.Event()
+        cancel.set()
+
+        from appector import actions
+
+        with patch.object(actions, "execute_removal") as remove:
+            results, summary = actions.execute_batch_removal(
+                apps, cancel=cancel
+            )
+
+        remove.assert_not_called()
+        self.assertEqual(len(results), 2)
+        self.assertTrue(all(not success for _, success, _ in results))
+        self.assertTrue(
+            all(message.startswith(actions.CANCELLED_MESSAGE) for _, _, message in results)
+        )
+        self.assertEqual(summary, "0 removed, 0 failed, 2 cancelled.")
+
+    def test_cancelled_privileged_update_is_reported_and_stops_later_groups(self):
+        from appector import actions
+
+        cancel = threading.Event()
+        cancel.set()
+        updates = [
+            {"manager": "APT", "scope": None, "id": "vim"},
+            {"manager": "Snap", "scope": None, "id": "firefox"},
+        ]
+        with (
+            patch.object(actions, "prepare_available_updates", return_value=({}, [])),
+            patch.object(actions.helper_client, "apt_upgrade") as upgrade,
+            patch.object(actions.helper_client, "run_helper") as run,
+        ):
+            success, summary = actions.execute_available_updates(
+                updates, cancel=cancel
+            )
+
+        upgrade.assert_not_called()
+        run.assert_not_called()
+        self.assertFalse(success)
+        self.assertIn("cancelled before this group ran", summary)
 
 
 class _Stdin:
