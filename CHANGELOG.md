@@ -34,6 +34,13 @@ therefore cannot see pre-releases.
 
 ### Changed
 
+- Snap entries are classified from the snap's own metadata instead of its
+  name. Appector reads the `apps` block of `snap.yaml`: a snap that declares
+  no apps is a component, a snap with a desktop entry is a GUI app, and a
+  snap whose apps have no desktop entry is a CLI tool listed under System.
+  Real apps such as `gnome-calculator` and `gnome-text-editor` are no longer
+  mistaken for components and hidden from the Apps scope. If the metadata
+  cannot be read, the snap stays in Apps rather than disappearing.
 - Flatpak installs are now judged by exit codes. A non-zero `flatpak install`
   is reported as a failure even when its output contains "already installed",
   so the result no longer depends on flatpak's translated wording. Apps that
