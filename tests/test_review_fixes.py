@@ -158,7 +158,7 @@ class FlatpakBatchGroupingTests(unittest.TestCase):
         calls = []
 
         def fake_remove_flatpak_system(
-            package_ids, installation=None, output_callback=None
+            package_ids, installation=None, output_callback=None, cancel=None
         ):
             calls.append((tuple(package_ids), installation))
             return SimpleNamespace(
@@ -203,7 +203,7 @@ class FlatpakBatchGroupingTests(unittest.TestCase):
         calls = []
 
         def fake_remove_flatpak_system(
-            package_ids, installation=None, output_callback=None
+            package_ids, installation=None, output_callback=None, cancel=None
         ):
             calls.append((tuple(package_ids), installation))
             return SimpleNamespace(
@@ -287,7 +287,9 @@ class DebReviewScratchDirTests(unittest.TestCase):
                 os.environ,
                 {"HOME": str(home), "XDG_CACHE_HOME": str(xdg_cache)},
             ):
-                scratch = actions._deb_review_scratch_dir()
+                from appector.managers import deb as deb_module
+
+                scratch = deb_module._deb_review_scratch_dir()
             self.assertEqual(scratch, xdg_cache / "appector" / "deb-review")
             self.assertTrue(scratch.is_dir())
 
@@ -324,18 +326,18 @@ class AppImageCopyIntegrityTests(unittest.TestCase):
             with (
                 patch("pathlib.Path.home", return_value=home),
                 patch(
-                    "appector.actions.appimage_dir",
+                    "appector.managers.appimage.appimage_dir",
                     side_effect=appimage_dir_swapping_source,
                 ),
                 patch(
-                    "appector.actions.legacy_appimage_dir",
+                    "appector.managers.appimage.legacy_appimage_dir",
                     return_value=home / ".local/share/app-manager/appimages",
                 ),
             ):
-                success, message = actions.install_appimage(source)
+                result = actions.install_appimage(source)
 
-            self.assertFalse(success)
-            self.assertIn("changed while it was being installed", message)
+            self.assertEqual(result.status, "failed")
+            self.assertIn("changed while it was being installed", result.message)
             installed = (
                 list(app_dir.glob("*.AppImage")) if app_dir.exists() else []
             )

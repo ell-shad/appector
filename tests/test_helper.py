@@ -8,9 +8,13 @@ fakes; the real privileged run happens in the VM integration job.
 import hashlib
 import io
 import json
+import os
+import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from appector import helper, helper_client
@@ -222,6 +226,104 @@ class ProcessRequestTests(unittest.TestCase):
         self.assertIn("surprise-pkg", result["message"])
 
 
+class AutoremoveNonInteractiveTests(unittest.TestCase):
+    """S-05: autoremove inherits the non-interactive dpkg options."""
+
+    def test_autoremove_runs_through_apt_command(self):
+        request = {"packages": [], "plan": _plan(action="autoremove")}
+        stream = io.StringIO()
+        with (
+            patch("appector.helper.shutil.which", return_value="/usr/bin/apt-get"),
+            patch("appector.helper._simulate_apt") as simulate,
+            patch("appector.helper._critical_apt_gate", return_value=(True, "")),
+            patch("appector.helper._run_streaming") as run,
+        ):
+            simulate.return_value = (0, "Remv demo-pkg", ["demo-pkg"])
+            run.return_value = SimpleNamespace(
+                success=True, output="", returncode=0
+            )
+            result = helper.handle_apt_autoremove(request, stream)
+
+        command = run.call_args.args[1]
+        joined = " ".join(command)
+        self.assertIn("autoremove", command)
+        self.assertIn("--force-confold", joined)
+        self.assertIn("--force-confdef", joined)
+        self.assertIn("-y", command)
+        self.assertTrue(result["ok"])
+
+
+class RemovePurgeBackupTests(unittest.TestCase):
+    """S-01: a purge makes the promised conffile backup first."""
+
+    def _run(self, purge, backup_result=None, backup_error=None, user=None):
+        stream = io.StringIO()
+        events = []
+        stream.emit = lambda kind, **fields: events.append((kind, fields))
+        commands = []
+
+        def fake_stream(_stream, command, uses_apt=True):
+            commands.append(command)
+            return SimpleNamespace(success=True, output="", returncode=0)
+
+        request = {"packages": ["demo-pkg"], "plan": _plan(), "purge": purge}
+        backup_kwargs = (
+            {"return_value": backup_result}
+            if backup_error is None
+            else {"side_effect": backup_error}
+        )
+        with (
+            patch("appector.helper.shutil.which", return_value="/usr/bin/apt-get"),
+            patch(
+                "appector.helper._simulate_apt",
+                return_value=(0, "Remv demo-pkg", ["demo-pkg"]),
+            ),
+            patch("appector.helper._critical_apt_gate", return_value=(True, "")),
+            patch(
+                "appector.residual._backup_residual_conffiles", **backup_kwargs
+            ) as backup,
+            patch("appector.residual.prune_old_purge_backups"),
+            patch("appector.helper._run_streaming", side_effect=fake_stream),
+            patch("appector.helper._target_user", return_value=user),
+            patch("appector.helper._chown_tree"),
+            patch.dict(os.environ),
+        ):
+            result = helper.handle_remove_apt(request, stream)
+        return result, commands, events, backup
+
+    def test_purge_backs_up_before_execution(self):
+        result, commands, _events, backup = self._run(
+            True, backup_result=(Path("/tmp/backup"), 3)
+        )
+        backup.assert_called_once_with(["demo-pkg"])
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(commands), 1)
+        self.assertIn("purge", commands[0])
+
+    def test_remove_does_not_back_up(self):
+        _result, commands, _events, backup = self._run(False)
+        backup.assert_not_called()
+        self.assertEqual(len(commands), 1)
+
+    def test_failed_backup_refuses_the_purge(self):
+        result, commands, _events, _backup = self._run(
+            True, backup_error=OSError("disk full")
+        )
+        self.assertFalse(result["ok"])
+        self.assertIn("Backup failed", result["message"])
+        self.assertEqual(commands, [])
+
+    def test_backup_event_is_emitted_for_the_invoking_user(self):
+        user = SimpleNamespace(
+            pw_dir="/tmp", pw_uid=os.getuid(), pw_gid=os.getgid()
+        )
+        _result, _commands, events, _backup = self._run(
+            True, backup_result=(Path("/tmp/backup"), 2), user=user
+        )
+        self.assertEqual(events[0][0], "backup")
+        self.assertEqual(events[0][1]["files"], 2)
+
+
 class InstallDebSwapTests(unittest.TestCase):
     """S1 acceptance: a swapped staged file results in refusal."""
 
@@ -238,6 +340,7 @@ class InstallDebSwapTests(unittest.TestCase):
                 patch("appector.helper.shutil.which", return_value="/usr/bin/apt-get"),
                 patch("appector.helper.HELPER_STAGING_ROOT",
                       Path(temporary) / "staging"),
+                patch.dict(os.environ, {"PKEXEC_UID": "", "SUDO_UID": ""}),
             ):
                 stream = io.StringIO()
                 result = helper.process_request(
@@ -265,6 +368,7 @@ class InstallDebSwapTests(unittest.TestCase):
                 patch("appector.helper.HELPER_STAGING_ROOT",
                       Path(temporary) / "staging"),
                 patch("appector.helper._run_streaming") as run,
+                patch.dict(os.environ, {"PKEXEC_UID": "", "SUDO_UID": ""}),
             ):
                 run_result = type("R", (), {
                     "success": True, "output": "installed", "returncode": 0,
@@ -292,6 +396,392 @@ class InstallDebSwapTests(unittest.TestCase):
             )
 
 
+class AptUpdateHelperTests(unittest.TestCase):
+    """F-03: the update check refreshes the APT lists through the helper."""
+
+    def test_apt_update_runs_apt_get_update_as_root(self):
+        with (
+            patch("appector.helper.shutil.which", return_value="/usr/bin/apt-get"),
+            patch("appector.helper._run_streaming") as run,
+        ):
+            run.return_value = type("R", (), {
+                "success": True, "output": "", "returncode": 0,
+            })()
+            result = helper.process_request(
+                {"version": 1, "action": "apt-update", "nonce": _nonce()},
+                stream=io.StringIO(),
+            )
+        self.assertTrue(result["ok"])
+        command = run.call_args.args[1]
+        self.assertEqual(command[0], "/usr/bin/apt-get")
+        self.assertEqual(command[1], "update")
+
+    def test_events_carry_nonce_and_increasing_sequence(self):
+        with (
+            patch("appector.helper.shutil.which", return_value="/usr/bin/apt-get"),
+            patch("appector.helper._run_streaming") as run,
+            patch("appector.helper.syslog.syslog"),
+            patch("appector.helper.syslog.openlog"),
+        ):
+            run.return_value = type("R", (), {
+                "success": True, "output": "", "returncode": 0,
+            })()
+            stream = io.StringIO()
+            helper.process_request(
+                {"version": 1, "action": "apt-update", "nonce": _nonce()},
+                stream=stream,
+            )
+        events = [json.loads(line) for line in stream.getvalue().splitlines()]
+        self.assertEqual([event["seq"] for event in events], [1, 2])
+        self.assertTrue(all(event["nonce"] == _nonce() for event in events))
+
+    def test_rejection_echoes_the_nonce_and_sequence(self):
+        stream = io.StringIO()
+        helper.process_request(
+            {"version": 1, "action": "nope", "nonce": _nonce()}, stream=stream
+        )
+        events = [json.loads(line) for line in stream.getvalue().splitlines()]
+        self.assertEqual(events[-1]["seq"], 1)
+        self.assertEqual(events[-1]["nonce"], _nonce())
+
+    def test_rejection_without_a_parseable_nonce_omits_it(self):
+        stream = io.StringIO()
+        helper.process_request(
+            {"version": 1, "action": "nope", "nonce": "bad"}, stream=stream
+        )
+        event = json.loads(stream.getvalue().splitlines()[-1])
+        self.assertEqual(event["seq"], 1)
+        self.assertNotIn("nonce", event)
+
+    def test_apt_update_without_apt_get_fails_cleanly(self):
+        with patch("appector.helper.shutil.which", return_value=None):
+            result = helper.process_request(
+                {"version": 1, "action": "apt-update", "nonce": _nonce()},
+                stream=io.StringIO(),
+            )
+        self.assertFalse(result["ok"])
+        self.assertIn("apt-get", result["message"])
+
+
+class HelperStdinLimitTests(unittest.TestCase):
+    """S-08: the helper reads at most 1 MiB of request before parsing."""
+
+    def _run_main(self, payload):
+        stdin = SimpleNamespace(buffer=io.BytesIO(payload))
+        stdout = io.StringIO()
+        with (
+            patch("appector.helper.os.geteuid", return_value=0),
+            patch("appector.helper.sys.stdin", stdin),
+            patch("appector.helper.sys.stdout", stdout),
+        ):
+            returncode = helper.main(["apt-update"])
+        events = [json.loads(line) for line in stdout.getvalue().splitlines()]
+        return returncode, events
+
+    def test_oversized_request_is_rejected_before_parsing(self):
+        payload = b"{" + b" " * (helper.MAX_REQUEST_BYTES + 10)
+        returncode, events = self._run_main(payload)
+        self.assertEqual(returncode, 1)
+        self.assertFalse(events[-1]["ok"])
+        self.assertIn("1 MiB", events[-1]["message"])
+
+    def test_normal_request_is_still_accepted(self):
+        payload = json.dumps(
+            {"version": 1, "action": "apt-update", "nonce": _nonce()}
+        ).encode("utf-8")
+        with patch("appector.helper.shutil.which", return_value=None):
+            returncode, events = self._run_main(payload)
+        # No apt-get here, but the request was parsed, not rejected for size.
+        self.assertEqual(events[0]["type"], "start")
+        self.assertNotIn("1 MiB", events[-1]["message"])
+        self.assertEqual(returncode, 1)
+
+
+class HelperDeadlineTests(unittest.TestCase):
+    """HELPER_TIMEOUT: a stalled helper is killed and reported."""
+
+    def test_stalled_helper_is_stopped_at_the_deadline(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            script = Path(temporary) / "stall-helper"
+            script.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
+            script.chmod(0o755)
+            spawned = []
+            real_popen = helper_client.subprocess.Popen
+
+            def capture_popen(*args, **kwargs):
+                process = real_popen(*args, **kwargs)
+                spawned.append(process)
+                return process
+            with (
+                patch.object(helper_client, "helper_path", return_value=script),
+                # The override is the documented developer path and skips
+                # the installed-helper ownership/mode verification.
+                patch.dict(os.environ, {"APECTOR_HELPER": str(script)}),
+                patch.object(helper_client, "HELPER_TIMEOUT", 0.2),
+                patch.object(helper_client.os, "geteuid", return_value=0),
+                patch.object(
+                    helper_client.subprocess, "Popen", side_effect=capture_popen
+                ),
+            ):
+                started = time.monotonic()
+                with self.assertRaises(
+                    helper_client.HelperProtocolError
+                ) as caught:
+                    helper_client.run_helper("apt-update")
+                elapsed = time.monotonic() - started
+        self.assertIn("did not finish", str(caught.exception))
+        self.assertLess(elapsed, 10)
+        # The deadline must actually stop the stalled helper, not merely
+        # report it: its process is reaped and gone once the session returns.
+        self.assertEqual(len(spawned), 1)
+        self.assertIsNotNone(spawned[0].returncode)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(spawned[0].pid, 0)
+
+
+class MetadataGateTests(unittest.TestCase):
+    """META-1: root re-queries dpkg metadata before changing packages."""
+
+    def test_essential_package_is_refused(self):
+        with patch(
+            "appector.apt_metadata.get_apt_metadata_map",
+            return_value={
+                "demo-pkg": {
+                    "essential": "yes", "priority": "optional", "section": "admin"
+                }
+            },
+        ):
+            ok, message = helper._metadata_gate(["demo-pkg"])
+        self.assertFalse(ok)
+        self.assertIn("Essential", message)
+
+    def test_required_priority_is_refused(self):
+        with patch(
+            "appector.apt_metadata.get_apt_metadata_map",
+            return_value={
+                "demo-pkg": {
+                    "essential": "no", "priority": "required", "section": "admin"
+                }
+            },
+        ):
+            ok, message = helper._metadata_gate(["demo-pkg"])
+        self.assertFalse(ok)
+        self.assertIn("required", message)
+
+    def test_unanswerable_query_fails_closed(self):
+        from appector.apt_metadata import MetadataUnavailable
+
+        with patch(
+            "appector.apt_metadata.get_apt_metadata_map",
+            side_effect=MetadataUnavailable("dpkg-query is missing"),
+        ):
+            ok, message = helper._metadata_gate(["demo-pkg"])
+        self.assertFalse(ok)
+        self.assertIn("nothing was changed", message)
+
+    def test_package_dpkg_does_not_describe_falls_back_to_static_lists(self):
+        with patch(
+            "appector.apt_metadata.get_apt_metadata_map", return_value={}
+        ):
+            ok, message = helper._metadata_gate(["demo-pkg"])
+        self.assertTrue(ok)
+        self.assertEqual(message, "")
+
+    def test_strict_query_raises_when_dpkg_cannot_run(self):
+        from appector import apt_metadata
+
+        with patch("appector.apt_metadata.subprocess.run",
+                   side_effect=OSError("no dpkg")):
+            with self.assertRaises(apt_metadata.MetadataUnavailable):
+                apt_metadata.get_apt_metadata_map(["demo-pkg"], strict=True)
+            self.assertEqual(apt_metadata.get_apt_metadata_map(["demo-pkg"]), {})
+
+    def test_upgrade_of_an_important_package_is_not_gated(self):
+        with (
+            patch("appector.helper.shutil.which", return_value="/usr/bin/apt-get"),
+            patch("appector.helper._simulate_apt", return_value=(0, "", [])),
+            patch("appector.helper._metadata_gate") as gate,
+            patch("appector.helper._run_streaming") as run,
+        ):
+            run.return_value = SimpleNamespace(
+                success=True, output="", returncode=0
+            )
+            result = helper.handle_apt_upgrade(
+                {
+                    "packages": ["demo-pkg"],
+                    "plan": _plan(action="apt-upgrade", removed=()),
+                },
+                None,
+            )
+        self.assertTrue(result["ok"])
+        gate.assert_not_called()
+
+    def test_autoremove_refuses_before_running_anything(self):
+        plan = _plan(action="autoremove", removed=("demo-pkg",))
+        with (
+            patch("appector.helper.shutil.which", return_value="/usr/bin/apt-get"),
+            patch("appector.helper._simulate_apt",
+                  return_value=(0, "", ["demo-pkg"])),
+            patch(
+                "appector.apt_metadata.get_apt_metadata_map",
+                return_value={
+                    "demo-pkg": {
+                        "essential": "yes", "priority": "optional",
+                        "section": "admin"
+                    }
+                },
+            ),
+            patch("appector.helper._run_streaming") as run,
+        ):
+            result = helper.handle_apt_autoremove({"plan": plan}, None)
+        self.assertFalse(result["ok"])
+        self.assertIn("Essential", result["message"])
+        run.assert_not_called()
+
+    def test_remove_apt_refuses_before_running_anything(self):
+        plan = _plan()
+        request = {
+            "packages": ["demo-pkg"],
+            "plan": plan,
+            "purge": False,
+        }
+        with (
+            patch("appector.helper.shutil.which", return_value="/usr/bin/apt-get"),
+            patch("appector.helper._simulate_apt",
+                  return_value=(0, "", ["demo-pkg"])),
+            patch(
+                "appector.apt_metadata.get_apt_metadata_map",
+                return_value={
+                    "demo-pkg": {
+                        "essential": "yes", "priority": "optional",
+                        "section": "admin"
+                    }
+                },
+            ),
+            patch("appector.helper._run_streaming") as run,
+        ):
+            result = helper.handle_remove_apt(request, None)
+        self.assertFalse(result["ok"])
+        self.assertIn("Essential", result["message"])
+        run.assert_not_called()
+
+
+class InstallSourceRestrictionTests(unittest.TestCase):
+    """S-09: install-deb only accepts the invoking user's own files."""
+
+    def _install(self, source):
+        result = helper.process_request(
+            {
+                "version": 1,
+                "action": "install-deb",
+                "nonce": _nonce(),
+                "files": [{
+                    "path": str(source),
+                    "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                }],
+            },
+            stream=io.StringIO(),
+        )
+        return result
+
+    def test_source_owned_by_another_user_is_refused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "demo.deb"
+            source.write_bytes(b"reviewed")
+            with (
+                patch("appector.helper.shutil.which", return_value="/usr/bin/apt-get"),
+                patch("appector.helper.HELPER_STAGING_ROOT",
+                      Path(temporary) / "staging"),
+                patch(
+                    "appector.helper._target_user",
+                    return_value=SimpleNamespace(
+                        pw_uid=os.getuid() + 1, pw_dir="/home/someone-else"
+                    ),
+                ),
+                patch("appector.helper._run_streaming"),
+            ):
+                result = self._install(source)
+        self.assertFalse(result["ok"])
+        self.assertIn("not owned by the invoking user", result["message"])
+
+    def test_source_outside_allowed_roots_is_refused(self):
+        root = Path(tempfile.mkdtemp(prefix="appector-src-", dir=Path(__file__).parent))
+        staging = Path(tempfile.mkdtemp(prefix="appector-staging-"))
+        try:
+            source = root / "demo.deb"
+            source.write_bytes(b"reviewed")
+            with (
+                patch("appector.helper.shutil.which", return_value="/usr/bin/apt-get"),
+                patch("appector.helper.HELPER_STAGING_ROOT", staging),
+                patch(
+                    "appector.helper._target_user",
+                    return_value=SimpleNamespace(
+                        pw_uid=os.getuid(), pw_dir="/home/current-user"
+                    ),
+                ),
+                patch("appector.helper._run_streaming"),
+            ):
+                result = self._install(source)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+            shutil.rmtree(staging, ignore_errors=True)
+        self.assertFalse(result["ok"])
+        self.assertIn("outside the invoking user's home", result["message"])
+
+
+class HelperVerificationTests(unittest.TestCase):
+    """HELPER-1: a helper others can edit is never executed."""
+
+    def test_group_or_world_writable_helper_is_refused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            script = Path(temporary) / "appector-helper"
+            script.write_text("#!/bin/sh\n", encoding="utf-8")
+            script.chmod(0o777)
+            with (
+                patch.object(helper_client, "helper_path", return_value=script),
+                patch.dict(os.environ, {"APECTOR_HELPER": ""}),
+            ):
+                with self.assertRaises(helper_client.HelperUnavailable) as caught:
+                    helper_client.require_helper()
+        self.assertIn("Refusing to run", str(caught.exception))
+        self.assertIn("writable", str(caught.exception))
+
+
+class HelperJournalTests(unittest.TestCase):
+    """S-06: one syslog line per executed handler."""
+
+    def test_executed_handler_is_journalled(self):
+        with (
+            patch("appector.helper.shutil.which", return_value="/usr/bin/apt-get"),
+            patch("appector.helper._run_streaming") as run,
+            patch("appector.helper.syslog.syslog") as journal,
+            patch("appector.helper.syslog.openlog"),
+            patch.dict(os.environ, {"PKEXEC_UID": "1000"}),
+        ):
+            run.return_value = type("R", (), {
+                "success": True, "output": "", "returncode": 0,
+            })()
+            helper.process_request(
+                {"version": 1, "action": "apt-update", "nonce": _nonce()},
+                stream=io.StringIO(),
+            )
+        line = journal.call_args.args[1]
+        self.assertIn("action=apt-update", line)
+        self.assertIn("ok=yes", line)
+        self.assertIn("uid=1000", line)
+
+    def test_rejected_request_is_not_journalled_as_executed(self):
+        with (
+            patch("appector.helper.syslog.syslog") as journal,
+            patch("appector.helper.syslog.openlog"),
+        ):
+            helper.process_request(
+                {"version": 1, "action": "not-an-action", "nonce": _nonce()},
+                stream=io.StringIO(),
+            )
+        journal.assert_not_called()
+
+
 class HelperClientTests(unittest.TestCase):
     def test_helper_unavailable_raises_with_instructions(self):
         with patch.object(
@@ -301,25 +791,58 @@ class HelperClientTests(unittest.TestCase):
                 helper_client.require_helper()
         self.assertIn("appector-helper", str(caught.exception))
 
-    def test_nonce_mismatching_events_are_dropped(self):
-        """S6: spoofed events cannot forge a result."""
+    def test_foreign_nonce_ends_the_session(self):
+        """S-04: a spoofed event is a protocol violation, not noise."""
         fake = self._fake_helper_process(
             output_lines=[
-                json.dumps({"type": "output", "nonce": "f" * 32, "line": "noise"}),
-                json.dumps({"type": "result", "nonce": "f" * 32, "ok": True,
-                            "message": "spoofed"}),
-                json.dumps({"type": "result", "nonce": None, "ok": False,
-                            "message": "real"}),
+                json.dumps({"type": "output", "nonce": "f" * 32, "seq": 1,
+                            "line": "noise"}),
             ]
         )
         with patch.object(helper_client, "require_helper", return_value=Path("/x")):
             with patch("appector.helper_client.subprocess.Popen", return_value=fake):
                 with patch("appector.helper_client.shutil.which",
                            return_value="/usr/bin/pkexec"):
-                    result = helper_client.run_helper("remove-snap",
-                                                      packages=["firefox"])
-        self.assertFalse(result.ok)
-        self.assertEqual(result.message, "real")
+                    with self.assertRaises(helper_client.HelperProtocolError) as caught:
+                        helper_client.run_helper("remove-snap",
+                                                 packages=["firefox"])
+        self.assertIn("nonce", str(caught.exception))
+
+    def test_sequence_gap_ends_the_session(self):
+        fake = self._fake_helper_process(
+            output_lines=[
+                json.dumps({"type": "start", "nonce": "a" * 32, "seq": 1,
+                            "action": "remove-snap"}),
+                json.dumps({"type": "output", "nonce": "a" * 32, "seq": 3,
+                            "line": "skipped one"}),
+            ]
+        )
+        with (
+            patch("secrets.token_hex", return_value="a" * 32),
+            patch.object(helper_client, "require_helper", return_value=Path("/x")),
+            patch("appector.helper_client.subprocess.Popen", return_value=fake),
+            patch("appector.helper_client.shutil.which", return_value="/usr/bin/pkexec"),
+        ):
+            with self.assertRaises(helper_client.HelperProtocolError) as caught:
+                helper_client.run_helper("remove-snap", packages=["firefox"])
+        self.assertIn("sequence broke", str(caught.exception))
+
+    def test_unsequenced_events_point_at_an_old_package(self):
+        fake = self._fake_helper_process(
+            output_lines=[
+                json.dumps({"type": "start", "nonce": "a" * 32,
+                            "action": "remove-snap"}),
+            ]
+        )
+        with (
+            patch("secrets.token_hex", return_value="a" * 32),
+            patch.object(helper_client, "require_helper", return_value=Path("/x")),
+            patch("appector.helper_client.subprocess.Popen", return_value=fake),
+            patch("appector.helper_client.shutil.which", return_value="/usr/bin/pkexec"),
+        ):
+            with self.assertRaises(helper_client.HelperProtocolError) as caught:
+                helper_client.run_helper("remove-snap", packages=["firefox"])
+        self.assertIn("older than this version", str(caught.exception))
 
     @staticmethod
     def _fake_helper_process(output_lines):
@@ -340,6 +863,74 @@ class HelperClientTests(unittest.TestCase):
 
         return FakeProcess()
 
+    def test_denied_newer_action_points_at_a_package_upgrade(self):
+        class FakeProcess:
+            def __init__(self):
+                import io as _io
+
+                self.stdin = _io.StringIO()
+                self.stdout = _io.StringIO("")
+                self.stderr = _io.StringIO(
+                    "Error executing command as another user: Not authorized\n"
+                )
+                self.returncode = 126
+
+            def wait(self, timeout=None):
+                return 126
+
+            def kill(self):
+                pass
+
+        with patch.object(helper_client, "require_helper", return_value=Path("/x")):
+            with patch("appector.helper_client.subprocess.Popen",
+                       return_value=FakeProcess()):
+                with patch("appector.helper_client.shutil.which",
+                           return_value="/usr/bin/pkexec"):
+                    with self.assertRaises(
+                        helper_client.HelperProtocolError
+                    ) as caught:
+                        helper_client.run_helper("apt-update")
+        message = str(caught.exception)
+        self.assertIn("apt-update", message)
+        self.assertIn("upgrade the appector package", message.lower())
+
+    def test_cancelled_prompt_is_not_blamed_on_an_old_package(self):
+        class FakeProcess:
+            def __init__(self):
+                import io as _io
+
+                self.stdin = _io.StringIO()
+                self.stdout = _io.StringIO("")
+                self.stderr = _io.StringIO(
+                    "Error executing command as another user: Request dismissed\n"
+                )
+                self.returncode = 126
+
+            def wait(self, timeout=None):
+                return 126
+
+            def kill(self):
+                pass
+
+        with patch.object(helper_client, "require_helper", return_value=Path("/x")):
+            with patch("appector.helper_client.subprocess.Popen",
+                       return_value=FakeProcess()):
+                with patch("appector.helper_client.shutil.which",
+                           return_value="/usr/bin/pkexec"):
+                    with self.assertRaises(
+                        helper_client.HelperProtocolError
+                    ) as caught:
+                        helper_client.run_helper("apt-update")
+        message = str(caught.exception)
+        self.assertIn("cancelled", message)
+        self.assertNotIn("older", message)
+        self.assertNotIn("Upgrade the Appector package", message)
+
+    def test_apt_update_sends_the_apt_update_action(self):
+        with patch.object(helper_client, "run_helper", return_value="sent") as send:
+            helper_client.apt_update()
+        send.assert_called_once_with("apt-update", output_callback=None)
+
     def test_pkexec_argv_carries_env_for_older_runner(self):
         """S5 acceptance: the client passes the helper path through pkexec."""
         captured = {}
@@ -350,8 +941,9 @@ class HelperClientTests(unittest.TestCase):
 
                 self.stdin = _io.StringIO()
                 self.stdout = _io.StringIO(
-                    json.dumps({"type": "result", "nonce": None, "ok": True,
-                                "message": "done"}) + "\n"
+                    json.dumps({"type": "result", "nonce": "a" * 32,
+                                "seq": 1, "ok": True, "message": "done"})
+                    + "\n"
                 )
                 self.stderr = _io.StringIO("")
                 self.returncode = 0
@@ -366,7 +958,11 @@ class HelperClientTests(unittest.TestCase):
             captured["command"] = command
             return FakeProcess()
 
-        with patch.object(helper_client, "require_helper", return_value=Path("/usr/lib/appector/appector-helper")):
+        with (
+            patch("secrets.token_hex", return_value="a" * 32),
+            patch.object(helper_client, "require_helper",
+                         return_value=Path("/usr/lib/appector/appector-helper")),
+        ):
             with patch("appector.helper_client.subprocess.Popen",
                        side_effect=fake_popen):
                 with patch("appector.helper_client.shutil.which",

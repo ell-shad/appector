@@ -9,7 +9,6 @@ user-only permissions and replace symlinks instead of following them.
 import csv
 import json
 import os
-import stat
 import tempfile
 from pathlib import Path
 
@@ -103,17 +102,3 @@ def write_app_export(path, apps, file_format="csv", only_visible_of=None) -> int
             except OSError:
                 pass
     return len(rows)
-
-
-def export_summary(count: int, file_format: str, path) -> str:
-    format_name = file_format.upper()
-    return (
-        f"Exported {count} installed app(s) as {format_name} to:\n{path}"
-    )
-
-
-def is_regular_non_symlink(path) -> bool:
-    try:
-        return stat.S_ISREG(os.lstat(path).st_mode)
-    except OSError:
-        return False

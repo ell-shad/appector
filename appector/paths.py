@@ -8,6 +8,7 @@ from then on. XDG_STATE_HOME / XDG_CACHE_HOME are honoured when set to an
 absolute path.
 """
 
+import json
 import logging
 import os
 import shutil
@@ -34,6 +35,38 @@ def state_dir() -> Path:
     preferred = _preferred_state_dir()
     _migrate_legacy_state(_legacy_state_dir(), preferred)
     return _ensure_private(preferred)
+
+
+def write_private_json(path, data) -> None:
+    """Atomically replace *path* with JSON that only this user can read.
+
+    The temporary file is created beside the target with O_EXCL (so a
+    planted symlink at that name is refused) and 0600, then renamed over the
+    target: a crash cannot leave a half-written file, and the old file keeps
+    its content until the new one is complete. A-05 applies this to ui.json.
+    """
+    path = Path(path)
+    parent = path.parent
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temporary = parent / f".{path.name}.{os.urandom(8).hex()}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    descriptor = os.open(temporary, flags, 0o600)
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(
+                json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+            )
+            output.write(b"\n")
+        os.replace(temporary, path)
+        os.chmod(path, 0o600)
+    except Exception:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
 
 
 def _preferred_state_dir() -> Path:

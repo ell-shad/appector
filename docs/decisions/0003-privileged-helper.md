@@ -45,11 +45,13 @@ so prompts are specific and reviewable:
 | Action id | Operation |
 |---|---|
 | `com.appector.appector.install-deb` | install reviewed local .deb files |
+| `com.appector.appector.install-flatpak-ref` | install one reviewed system `.flatpakref` from a root-owned copy |
 | `com.appector.appector.remove-apt` | apt-get remove/purge |
 | `com.appector.appector.purge-residual` | purge residual configurations (incl. the root-side conffile backup) |
 | `com.appector.appector.remove-snap` | snap remove |
 | `com.appector.appector.remove-flatpak-system` | flatpak uninstall (system scope) |
 | `com.appector.appector.apt-autoremove` | apt-get autoremove |
+| `com.appector.appector.apt-update` | apt-get update (refresh the package lists) |
 | `com.appector.appector.apt-upgrade` | apt-get install --only-upgrade |
 | `com.appector.appector.flatpak-update-system` | flatpak update (system scope) |
 
@@ -64,7 +66,8 @@ Protocol:
   (streamed process output), action-specific events (e.g. `backup`), and a
   final mandatory `result`. Every event echoes the nonce, so spoofed
   `output` lines from maintainer scripts cannot inject a fake result —
-  the client drops any event whose nonce mismatches.
+  a missing or mismatched nonce, or a non-consecutive sequence number, ends
+  the session instead of being ignored.
 - Fail fast: if the helper or pkexec is unavailable, the operation is
   refused with an explicit message *before* any backup or partial work; the
   old "run unprivileged and fail late" fallback is gone.
@@ -100,6 +103,61 @@ checked is attacker-controllable up to the moment root acts:
 
 The helper runs only as root (`os.geteuid() != 0` → refuse), reads the
 request once from stdin, and exits after one action.
+
+## The simulate-to-execute window (S-07)
+
+The helper never trusts the client's simulation. It re-runs
+`apt-get --simulate` itself, recomputes the plan hash and refuses when the
+result no longer matches the confirmed preview. That still leaves a window:
+between the helper's simulation and its real `apt-get` call, another package
+manager can change the package database, and apt offers no way to hold the
+dpkg lock across "verify, then execute".
+
+Appector therefore fails loudly instead of pretending to be atomic:
+
+- if the world changed, apt/dpkg's own dependency resolver refuses or
+  resolves differently and exits non-zero; the helper returns that exit code
+  and output as a failure, and nothing is retried automatically;
+- the plan binding protects against the helper executing *more* than the user
+  approved, not against apt legitimately resolving the approved operation
+  against newer data; the user sees the failure and must re-preview;
+- the metadata gate re-reads `Essential`/`Priority` from dpkg immediately
+  before a removal and fails closed, so the most consequential part of the
+  decision is made as late as possible;
+- the APT/dpkg lock is not probed in advance and never waited on. If another
+  manager holds it, the command fails immediately with apt's own lock
+  message; the update-check refresh recognises that message and names the
+  lock holder instead of echoing raw output.
+
+## Consent boundaries for snap and Flatpak (S-03)
+
+The plan binding above applies to APT, where one confirmed action can remove a
+cascade of dependencies: the hash proves the helper executes exactly the
+previewed transaction. Snap and Flatpak actions have no such cascade — they
+name exact refs — so the **polkit prompt is recorded as the consent boundary**
+for `remove-snap`, `remove-flatpak-system` and `flatpak-update-system`:
+
+- the ids come from the scanned inventory, and the helper validates every one
+  against its own grammar (`SNAP_NAME_RE`, `FLATPAK_REF_RE`) before acting, so
+  a request cannot smuggle a ref the prompt did not name;
+- each of those operations has its own polkit action id with an `argv1`
+  binding, and its message names the operation being authorized;
+- the helper journals action, outcome, invoking UID and package ids (S-06), so
+  the authorized set is recorded after the fact;
+- what the user approves is exactly “these refs, in this scope”. A server-side
+  plan hash would add no information the prompt does not already carry, because
+  for these managers the preview *is* the selected ref list.
+
+This resolution covers exact-ref operations only. A future snap or Flatpak
+action with cascading effects (for example removing a runtime other apps still
+use) must adopt the APT-style plan binding before it ships.
+
+`install-flatpak-ref` is the one file-carrying system action: the user
+reviews a `.flatpakref`, the client sends the staged copy's SHA-256, and the
+helper copies the source into root-owned staging while hashing it, refuses a
+digest mismatch, and runs `flatpak install --system` against the root-owned
+copy only. Its consent boundary is therefore both the polkit prompt and the
+digest, which binds the prompt to the exact reviewed bytes.
 
 ## Consequences
 
