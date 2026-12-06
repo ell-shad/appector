@@ -346,7 +346,13 @@ follows them. Pair every extraction with tests first — one seam per change, AD
 *From R3; safe to parallelize as separate small PRs.*
 
 - [x] **F-04** — use `app.installation` / `--installation=NAME` for size estimates.
-- [ ] **F-05** — metadata-driven snap classification (snap.yaml `apps`) replacing name heuristics.
+- [x] **F-05** — metadata-driven snap classification (snap.yaml `apps`) replacing name heuristics.
+      `appector/snap_meta.py` reads `<root>/<snap>/current/meta/snap.yaml` (no YAML dependency;
+      only the `apps` mapping subset is parsed) and classifies: no apps → component; apps with a
+      `desktop:` entry → GUI app; apps without one → CLI tool (`Other`, non-GUI, System scope —
+      user decision 2026-12-06); unreadable metadata → kept visible in Apps. The `gnome-`/`gtk-`/
+      `-ffmpeg`/`-platform`/note heuristics are gone; the runtime skip list and the `base` note
+      still apply. `gnome-calculator` is pinned as an app by test.
 - [x] **F-06** — tighten duplicate strong key (name + exec); scope weak-name fallback.
       Decision (2026-12-05): within one manager both display name and executable must match;
       across managers only the display name is compared, and only across different managers.

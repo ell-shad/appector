@@ -27,6 +27,7 @@ from urllib.parse import unquote, urlsplit
 from .models import AppEntry
 from .paths import appimage_dir, legacy_appimage_dir
 from .policy import SNAP_SKIP_NAMES, _base_package_name
+from .snap_meta import classify_snap, read_snap_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -1078,12 +1079,14 @@ def scan_snap() -> list[AppEntry]:
             continue
 
         revisions[name] = revision
-        component_snap = (
-            "content" in notes.lower()
-            or "daemon" in notes.lower()
-            or normalized_name.startswith(("gnome-", "gtk-"))
-            or normalized_name.endswith(("-ffmpeg", "-platform"))
-        )
+
+        # F-05: snap.yaml decides what a snap is. Name prefixes used to do
+        # this and misclassified real apps (`gnome-calculator`) as
+        # components; unknown metadata now keeps the snap visible instead.
+        metadata = read_snap_metadata(name)
+        category, is_gui_app, details = classify_snap(metadata)
+        if category == "Component" and notes:
+            details = f"{details}; notes: {notes}"
 
         icon = find_snap_icon(name)
 
@@ -1095,13 +1098,9 @@ def scan_snap() -> list[AppEntry]:
                 package_id=name,
                 version=version,
                 installed_at=None,
-                category="Component" if component_snap else "Apps",
-                is_gui_app=not component_snap,
-                details=(
-                    f"Snap component; notes: {notes or 'none'}"
-                    if component_snap
-                    else "Detected from snap list"
-                ),
+                category=category,
+                is_gui_app=is_gui_app,
+                details=details,
                 icon=icon,
                 exec_name=name.lower(),
             )
