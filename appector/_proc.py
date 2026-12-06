@@ -28,11 +28,11 @@ import logging
 import os
 import re
 import selectors
-import shlex
 import shutil
 import signal
 import subprocess
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -42,6 +42,18 @@ from .paths import is_acceptable_private_dir, state_dir
 ANSI_ESCAPE_RE = re.compile(r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
 APT_COMMAND_LOCK = threading.Lock()
 APT_COMMAND_NAMES = {"apt", "apt-get", "dpkg"}
+
+# CANCEL-1 (decision 2026-12-06): a cancelled APT command is signalled with
+# SIGTERM to apt itself, never to its group. apt finishes the package dpkg is
+# working on and exits before the next one, so dpkg is not killed in the
+# middle of a transaction. Only if apt has not exited after this grace is the
+# group killed, which leaves the documented `dpkg --configure -a` recovery.
+APT_CANCEL_GRACE_SECONDS = 90
+# A package operation can legitimately take longer than the grace above (slow
+# postinst, initramfs rebuild). Waiting for dpkg is the decision, but a hung
+# maintainer script must not block Cancel forever, so even a running dpkg is
+# abandoned after this hard cap.
+APT_CANCEL_HARD_CAP_SECONDS = 1800
 
 _ACTIVITY_LOG_NAME = "actions.log"
 _ACTIVITY_LOG_MAX_BYTES = 1024 * 1024
@@ -127,6 +139,67 @@ def _apt_lock_busy_message() -> str:
         "Another APT/dpkg operation is already running in Appector. "
         "Wait for it to finish, then try again."
     )
+
+
+def _signal_process(process, sig):
+    """Signal the direct child only, leaving its children alone."""
+    try:
+        process.send_signal(sig)
+        return True
+    except (PermissionError, ProcessLookupError, OSError, ValueError):
+        return False
+
+
+def _process_table():
+    """Map ppid -> child pids and pid -> command name from /proc, or None."""
+    children = {}
+    names = {}
+    try:
+        entries = [entry for entry in os.listdir("/proc") if entry.isdigit()]
+    except OSError:
+        return None
+    for entry in entries:
+        try:
+            with open(f"/proc/{entry}/stat", encoding="utf-8",
+                      errors="replace") as handle:
+                stat = handle.read()
+        except OSError:
+            continue
+        open_paren = stat.find("(")
+        close_paren = stat.rfind(")")
+        if open_paren < 0 or close_paren <= open_paren:
+            continue
+        fields = stat[close_paren + 2:].split()
+        if len(fields) < 2:
+            continue
+        try:
+            pid = int(entry)
+            ppid = int(fields[1])
+        except ValueError:
+            continue
+        names[pid] = stat[open_paren + 1:close_paren]
+        children.setdefault(ppid, []).append(pid)
+    return children, names
+
+
+def _has_dpkg_descendant(pid):
+    """True while a dpkg process runs under ``pid``.
+
+    When /proc cannot be read the answer is conservatively True, so a
+    cancel waits until the hard cap instead of killing a package that
+    might be mid-transaction.
+    """
+    table = _process_table()
+    if table is None:
+        return True
+    children, names = table
+    stack = list(children.get(pid, []))
+    while stack:
+        child = stack.pop()
+        if names.get(child, "").startswith("dpkg"):
+            return True
+        stack.extend(children.get(child, []))
+    return False
 
 
 def _kill_process_tree(process, *, graceful_first=True):
@@ -259,6 +332,9 @@ def run(
     selector = None
     timer = None
     timed_out = threading.Event()
+    cancel_sent = False
+    cancel_deadline = 0.0
+    cancel_hard_deadline = 0.0
     result = RunResult()
 
     try:
@@ -327,10 +403,32 @@ def run(
                     continue
                 break
 
-            if cancel is not None and cancel.is_set():
+            if cancel is not None and cancel.is_set() and not cancel_sent:
                 result.cancelled = True
-                _kill_process_tree(process)
-                break
+                cancel_sent = True
+                if uses_apt:
+                    # Graceful: apt stops between package operations. dpkg
+                    # keeps running until the current one completes.
+                    _signal_process(process, signal.SIGTERM)
+                    cancel_deadline = time.monotonic() + APT_CANCEL_GRACE_SECONDS
+                    cancel_hard_deadline = (
+                        time.monotonic() + APT_CANCEL_HARD_CAP_SECONDS
+                    )
+                else:
+                    _kill_process_tree(process)
+                    break
+            if cancel_sent and uses_apt:
+                now = time.monotonic()
+                if now >= cancel_deadline:
+                    if _has_dpkg_descendant(process.pid) and now < cancel_hard_deadline:
+                        # dpkg is still configuring a package: keep waiting,
+                        # because killing it is what the decision forbids.
+                        cancel_deadline = now + APT_CANCEL_GRACE_SECONDS
+                    else:
+                        # apt ignored SIGTERM: last resort, with a note.
+                        _kill_process_tree(process, graceful_first=False)
+                        result.exited_cleanly = False
+                        break
             if timed_out.is_set():
                 break
 
@@ -340,7 +438,7 @@ def run(
             if stream_cb is not None:
                 try:
                     stream_cb(line)
-                except Exception:
+                except Exception:  # a display callback must not kill the run
                     pass
 
         try:
@@ -364,10 +462,17 @@ def run(
             ).strip()
         elif result.cancelled:
             result.returncode = 130
-            result.output = (
+            cancelled_text = (
                 f"{result.output}\nCommand was cancelled." if result.output
                 else "Command was cancelled."
             ).strip()
+            if uses_apt:
+                cancelled_text += (
+                    "\napt finishes the package it is working on before it "
+                    "stops. If it reports an inconsistent dpkg state, run "
+                    "sudo dpkg --configure -a and retry."
+                )
+            result.output = cancelled_text
 
         return result
     except FileNotFoundError as error:
@@ -389,7 +494,8 @@ def run(
             APT_COMMAND_LOCK.release()
 
 
-def _run_command_raw(cmd, timeout=900, env_overrides=None, uses_apt=None):
+def _run_command_raw(cmd, timeout=900, env_overrides=None, uses_apt=None,
+                     cancel=None):
     """Run a command and return (returncode, combined output).
 
     Kept as a thin compatibility wrapper over :func:`run`; new code should
@@ -400,6 +506,7 @@ def _run_command_raw(cmd, timeout=900, env_overrides=None, uses_apt=None):
         timeout=timeout,
         env_overrides=env_overrides,
         uses_apt=uses_apt,
+        cancel=cancel,
     )
     output = result.output
     if result.returncode:
@@ -515,6 +622,3 @@ def _log_action(message: str):
             os.close(descriptor)
 
 
-def shlex_join(cmd) -> str:
-    """Logging-safe rendering of a command line."""
-    return shlex.join(str(part) for part in cmd)

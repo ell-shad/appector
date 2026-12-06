@@ -14,6 +14,35 @@ therefore cannot see pre-releases.
 
 ### Added
 
+- Cancelling a running operation: the progress dialog stays on
+  "Cancelling…" until the worker reports a terminal state, cannot be closed
+  while work runs, and batch removal, available updates, orphaned-package
+  cleanup and single-item APT, Flatpak and AppImage removals pass a cancel
+  token down to the helper or command runner. Single-item Flatpak removal
+  from the details card now actually runs (user installs directly, system
+  installs through the helper) instead of telling the user to use batch
+  removal, and every details-card removal opens a cancellable progress
+  dialog before its card can become non-closable. A helper cancel
+  message stops apt between package operations (SIGTERM to apt only, so dpkg
+  finishes its current package; a running dpkg extends the wait, up to a
+  hard cap) and reports a terminal `cancelled`; the client stops the helper
+  group if it does not answer within 15 seconds, with a `dpkg --configure -a`
+  hint. A partial batch is reported as "Stopped" with completed, failed,
+  cancelled and not-started counts, never as fully cancelled.
+- Executed GUI lifecycle tests (`tests/test_ui_lifecycle.py`) run under Xvfb
+  in CI: they build the real `MainWindow` and drive startup, refresh, a
+  finished and a failed scan, the search debounce, view switching and close
+  (state written to `ui.json`), application activation, and the cancellable
+  progress dialog's lifecycle (Close blocked while running, Cancel waits for
+  the worker, partial stops read "Stopped (partial).", closing a running
+  dialog cancels it). They skip where GTK or a display is unavailable.
+- A disposable `vm-integration` CI job installs the built `.deb` in a
+  throwaway Ubuntu container and runs `tests/test_vm_integration.py`
+  (`APPECTOR_VM_INTEGRATION=1`): it checks the installed helper, policy and
+  launcher, drives the real helper over its protocol, and cancels a real
+  `apt-get remove` during a fixture package's `prerm`, asserting apt is
+  signalled rather than dpkg, the maintainer script finishes, the result is
+  `cancelled`, and `dpkg --audit` is clean. The module skips everywhere else.
 - The table can show an optional Installed column, toggled from the View
   menu and remembered in `ui.json`.
 - The primary menu has a Quit item backed by an application action.
@@ -27,15 +56,196 @@ therefore cannot see pre-releases.
   the real release assets, builds a signed copy, runs the pre-publish
   verify gate, and drives `apt-get update` against the result in an
   isolated apt root, so a repository apt cannot use fails at PR time.
+- APT risk decisions now use real dpkg metadata: a scan attaches one batched
+  `dpkg-query` result (Essential/Priority/Section) to every APT entry, so the
+  details and batch-confirmation risk badges block essential and base-system
+  packages by their actual metadata instead of by name lists alone.
 
 ### Changed
 
+- CI now runs on pushes to `freebuff/**` working branches as well as `main` and pull
+  requests, so the Xvfb lifecycle job and the disposable `vm-integration` container job run
+  before an agent branch is merged instead of only when a pull request opens.
+- The built `.deb` is now verified as an installation would see it:
+  `scripts/verify-deb-package.sh` (run by CI) checks that the helper ships at
+  `/usr/lib/appector/appector-helper` owned by `root/root` with mode 0755,
+  that the launcher and polkit policy have the expected permissions, that
+  nothing is group- or world-writable, that no `__pycache__`/`.pyc` ships,
+  and that the packaged helper and policy are byte-identical to the reviewed
+  sources. `tests/test_packaging.py` pins every polkit action ID to the
+  helper's allowlist and fails if any action could be authorized without
+  authentication.
+- Internal: CI's coverage gate rose from 42% to 52% (the suite measures 55%
+  on a headless runner). `main.py` is now measured too — it is GTK-free and
+  tested — and the four GUI modules still excluded from the report are
+  documented in `pyproject.toml` with the reason (they import `gi` at module
+  level and are built for real by the `ui-smoke` job under Xvfb).
+- The batch confirmation dialog now explains each risk instead of only
+  badging it: every blocked, high, medium or low item shows the policy's
+  reason underneath, and the dialog says how many selected items have no
+  elevated risk instead of dropping them silently. The rows come from the
+  new GTK-free `policy.removal_risk_rows()`.
+- Internal: removed code that nothing referenced — an unused shell-join helper,
+  an unused export summary and regular-file check, an unused package-owner
+  wrapper, an unused field-code pattern, a `Plan` identity helper, a
+  documented-but-never-implemented reverse-dependency placeholder, and the
+  legacy batch-confirmation dialog handler. No behaviour changes.
+- Snap entries are classified from the snap's own metadata instead of its
+  name. Appector reads the `apps` block of `snap.yaml`: a snap that declares
+  no apps is a component, a snap with a desktop entry is a GUI app, and a
+  snap whose apps have no desktop entry is a CLI tool listed under System.
+  Real apps such as `gnome-calculator` and `gnome-text-editor` are no longer
+  mistaken for components and hidden from the Apps scope. If the metadata
+  cannot be read, the snap stays in Apps rather than disappearing.
+- Flatpak installs are now judged by exit codes. A non-zero `flatpak install`
+  is reported as a failure even when its output contains "already installed",
+  so the result no longer depends on flatpak's translated wording. Apps that
+  are already installed are recognized first with `flatpak info` — for app
+  IDs, for `.flatpakref` files (which name their ref) and in the batch
+  summary. Installing a remote `.flatpakref` *URL* for an app that is already
+  installed now shows flatpak's own error rather than a silent success.
+- AppImage installs report a structured status: `install_appimage` returns an
+  `AppImageInstallResult` whose `status` is `installed`, `already-installed`
+  or `failed`, and the batch summary is built from that status instead of
+  matching a message prefix.
+- Internal: unexpected failures in the engine no longer disappear silently.
+  Scanner lookups catch only the errors they can raise (missing or
+  unreadable files, a package that left the apt cache, an unexpected
+  metadata shape), and failures at the scanner boundary, in the helper's
+  action handler, the Flatpak-remote probe, the needrestart hint reader and
+  backup pruning are logged at WARNING instead of being dropped.
+- `.flatpakref` installs now use the bytes that were reviewed: the file is
+  copied to private staging while being hashed at review time, user installs
+  use that copy, and system installs go through a new `install-flatpak-ref`
+  helper action that copies it again as root, verifies the digest and
+  installs only the root-owned file. The confirmation shows the GPG key, and
+  `Url`/`RuntimeRepo`/`GPGKey` endpoints must be plain HTTPS without
+  embedded credentials.
+- Internal: the `.deb` review/install and AppImage install code moved out of
+  `actions.py` into `appector/managers/deb.py` and
+  `appector/managers/appimage.py`, with the shared install-source Trash helper
+  in `appector/managers/shared.py`; the window imports the manager modules
+  directly (ADR-0002).
+- Keyboard and screen-reader access: the scope buttons and package-source
+  filter chips can be reached with Tab again, the mark checkbox is keyboard
+  focusable and labelled "Mark for removal", the check column header reads
+  "Marked" instead of a bare ✓, and both view toggles have accessible
+  labels.
 - The Version column sorts with Debian version rules instead of plain text,
   so `1.10` follows `1.9` and epochs, revisions, and `~` pre-releases order
   correctly.
 
 ### Fixed
 
+- The in-app update check no longer fails when `dpkg` is not installed. The
+  release tag is validated by shape and compared with Appector's own Debian
+  version comparator, and the fallback is noted in the log; a real `dpkg`
+  failure still reports an error.
+- A batch purge now makes the conffile backup the confirmation dialog has
+  always promised: the helper copies dpkg-registered configuration files as
+  root into the invoking user's `purge-backups` directory, refuses the purge
+  when a file cannot be backed up, and reports the backup path in the result.
+- The update check no longer runs `apt-get update` without root (it could
+  never write the package lists). When the cached APT lists are measurably
+  old it now refreshes them through the privileged helper's new `apt-update`
+  action (one polkit prompt), and still falls back to naming their age when
+  no refresh happens.
+- When the installed Appector package is older than the app, the helper
+  client now says its polkit policy has no authorization for the requested
+  action and that the package needs upgrading, instead of reporting a bare
+  protocol error. A cancelled authentication prompt is reported as a
+  cancellation, with no upgrade advice.
+- A refresh blocked by another package manager's lock is reported as such,
+  naming the APT lists lock and asking to retry, rather than echoing raw
+  `apt-get` output.
+- The helper now reads at most 1 MiB of request from stdin and rejects
+  anything larger before parsing, instead of reading it all into memory.
+- The helper client now stops a helper that runs past `HELPER_TIMEOUT`
+  (an hour) and says so, killing its process group so a stuck `apt`/`dpkg`
+  goes with it, instead of waiting on it indefinitely.
+- APT operations check for a running package manager (apt, apt-get, aptitude,
+  dpkg, unattended-upgrades) before asking for authorization, so
+  a busy system no longer prompts for a password only to fail on the lock. A
+  lock failure after authentication says nothing was changed and to retry.
+- Failed installs and leftover purges now report their error on the progress
+  dialog instead of raising `AttributeError`: those paths called a
+  `finish_batch_results` method the dialog did not define.
+- Internal cleanup: the dead `progress.py` windows are gone, the `details.py`
+  shim is folded into `appector/ui/details_window.py`, and progress-dialog
+  attributes are named `*_progress_dialog`.
+- Removed the unused gettext scaffolding (`appector/i18n.py` and its startup
+  call): the UI is English-only, so it no longer implies translated strings
+  that no catalog provides. The shipped German `.desktop`, metainfo and
+  polkit descriptions are static files and remain.
+- Update checks: Flatpak `remote-ls` lines without all four columns (headers,
+  "No updates.") are no longer listed as updates, every needrestart hint is
+  shown instead of only the first, the stale-list note points at a helper
+  refresh rather than `sudo`, and a desktop entry's TryExec hides it only
+  when the executable really cannot be found.
+- Duplicate detection no longer pairs apps just because they share an
+  executable name: within one manager both the display name and the
+  executable must match, while across managers (e.g. APT vs Flatpak) the
+  display name remains the signal.
+- Flatpak removal size estimates use the app's recorded installation
+  (`--installation=NAME`), so apps from a non-default installation are no
+  longer measured with the wrong scope; the details-text guess remains only
+  for entries the scanner left without one.
+- Conffile lines are parsed up to their trailing 32-hex digest, so
+  configuration paths containing spaces are recognised in the leftover
+  preview and the size estimate instead of being treated as unparsable.
+- The helper re-queries dpkg metadata immediately before removing, purging
+  or autoremoving packages and refuses `Essential: yes` or
+  `Priority: required/important` ones; a query that cannot be run at all
+  fails closed, while a package dpkg does not describe still falls back to
+  the static policy lists. Upgrades are exempt from this gate, because
+  upgrading core packages is routine security work.
+- The leftover-purge dialog no longer hardcodes "10" or the retired
+  `~/.local/state/app-manager` path: the summary, prune tooltip and prune
+  button all use `RESIDUAL_PURGE_BACKUP_KEEP` and the real backup directory.
+- `ui.json` is now written atomically with mode 0600 (temporary file
+  beside the target, `os.replace`), so a crash cannot truncate the saved
+  view state and a failed save is recorded in the activity log.
+- Every helper event now carries a mandatory nonce and a strictly increasing
+  sequence number; the client stops the session on a foreign nonce, a
+  sequence gap, or a helper too old to send sequence numbers, instead of
+  silently ignoring the line.
+- `install-deb` only accepts files owned by the invoking user and located
+  under their home, `/tmp` or `/var/tmp`; the polkit actions no longer set
+  `allow_gui`, since the helper never needs a display.
+- The helper writes one syslog line per executed handler
+  (`action=… ok=… uid=… packages=…`), so privileged actions are
+  auditable with `journalctl`; a rejected request writes none.
+- The client refuses to run a packaged helper that is not a root-owned
+  regular file with mode ≤ 0755, explaining how to reinstall; the
+  `APECTOR_HELPER` development override is exempt.
+- A refresh that partially succeeded no longer claims the lists are stale:
+  the age is measured again after every attempt, and the failing line is
+  still reported.
+- The update check only asks for root when the user started it:
+  `check_available_updates(interactive=False)` skips the refresh for future
+  background checks and keeps the stale-lists warning.
+- The install dialog no longer runs `flatpak remotes` on every keystroke: the
+  Flathub check is cached per scope and warmed in the background, and the
+  leftover-purge preview collects its size estimate and conffile counts in the
+  worker instead of on the GTK thread.
+- `apt-get autoremove` runs through the same helper command as every other
+  APT transaction, so it inherits the non-interactive dpkg conffile options
+  instead of prompting or failing with stdin closed.
+- Batch removal now enforces the safety policy for user-installed Flatpak
+  apps as well as system ones, and results are tracked per installation, so
+  the same ref installed for both a user and a system no longer causes one
+  removal to be skipped or misreported.
+- The grid view keeps its 40 px icons instead of the shared icon helper
+  shrinking them to the 16 px list size, **Unmark all visible** now clears the
+  visible marks instead of reporting "not implemented", and the residual
+  selection dialog keeps one return contract on every path.
+- The APT removal preview names the polkit helper that actually runs the
+  transaction instead of showing a `sudo` command the user never types.
+- Committed test scratch files were removed and `.gitignore` now covers
+  them, so probe artifacts cannot land in the tree again.
+- Flatpak update listings are parsed from the tab-separated
+  `flatpak --columns` output instead of on whitespace, so a version or remote
+  name containing a space no longer shifts the listed fields.
 - The APT repository no longer expires between releases. Its metadata now
   carries a 30-day `Valid-Until` and a scheduled workflow re-signs and
   republishes it weekly, so `apt update` stops failing with "Release file …

@@ -2,8 +2,9 @@
 
 Spawns `pkexec /usr/lib/appector/appector-helper <action>`, writes one JSON
 request to its stdin and reads JSON-lines events from its stdout. Events
-whose nonce does not match the request's are dropped, so spoofed output
-from package maintainer scripts cannot forge a result.
+whose nonce does not match the request's, or whose sequence number is not
+consecutive, end the session, so spoofed output from package maintainer
+scripts cannot forge a result.
 
 Fails fast with a clear error when pkexec or the helper is unavailable —
 the old code paths silently ran unprivileged and failed late, after
@@ -11,9 +12,13 @@ backups had already been made.
 """
 
 import json
+import logging
 import os
 import shutil
+import signal
+import stat
 import subprocess
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from collections.abc import Callable
@@ -24,6 +29,52 @@ HELPER_PATH = Path("/usr/lib/appector/appector-helper")
 HELPER_ENV_OVERRIDE = "APECTOR_HELPER"
 
 HELPER_TIMEOUT = 3600
+
+# CANCEL-1 (decision 2026-12-06): after asking the helper to cancel, wait
+# this long for its terminal result before stopping the pkexec/helper group.
+CANCEL_GRACE_SECONDS = 15
+
+# An installed helper that predates the cancel protocol reads stdin to EOF
+# before it runs anything. When a cancel token is supplied the pipe must stay
+# open, so if no start event arrives within this window the pipe is closed to
+# let such a helper run; cancellation then falls back to stopping the group.
+CANCEL_HANDSHAKE_SECONDS = 45
+
+# pkexec exits 126 when it refuses to run the helper: no matching policy
+# action, or the authentication prompt was dismissed. Older installs whose
+# policy lacks a newer action show up exactly this way.
+_AUTHORIZATION_DENIED_EXIT_CODES = (126, 127)
+
+# polkit reports a dismissed prompt differently from a refusal: a cancel is
+# "dismissed", while a policy that has no action for argv1 is "Not
+# authorized". They need different advice, so keep the markers apart.
+_PROMPT_DISMISSED_MARKERS = (
+    "request dismissed",
+    "dismissed",
+    "authentication cancelled",
+    "authentication canceled",
+)
+
+_MISSING_POLICY_MARKERS = (
+    "not authorized",
+    "not allowed",
+    "not permitted",
+    "no authority",
+)
+
+
+def _prompt_was_dismissed(detail: str) -> bool:
+    lowered = (detail or "").lower()
+    return any(marker in lowered for marker in _PROMPT_DISMISSED_MARKERS)
+
+
+def _looks_like_missing_policy_action(detail: str, returncode: int | None) -> bool:
+    lowered = (detail or "").lower()
+    if any(marker in lowered for marker in _MISSING_POLICY_MARKERS):
+        return True
+    if _prompt_was_dismissed(detail):
+        return False
+    return returncode in _AUTHORIZATION_DENIED_EXIT_CODES
 
 
 class HelperUnavailable(RuntimeError):
@@ -40,6 +91,7 @@ class HelperResult:
     message: str
     events: list[dict] = field(default_factory=list)
     returncode: int | None = None
+    cancelled: bool = False
 
 
 def helper_path() -> Path | None:
@@ -58,6 +110,68 @@ def helper_path() -> Path | None:
     return None
 
 
+def _kill_process_group(process) -> None:
+    """Stop the helper and anything it spawned (apt-get, dpkg)."""
+    pid = getattr(process, "pid", None)
+    if pid is not None:
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+            return
+        except OSError:
+            pass
+    try:
+        process.kill()
+    except (OSError, AttributeError):
+        pass
+
+
+def _fail_session(process, message) -> None:
+    """Stop a protocol-violating helper session and report why."""
+    _kill_process_group(process)
+    # Reap it: a killed-but-unwaited child would linger as a zombie until
+    # the garbage collector ran, and the next session should not inherit it.
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+    raise HelperProtocolError(message)
+
+
+def _verify_helper_installation(path: Path) -> None:
+    """HELPER-1: refuse a helper that root did not install, or others can edit.
+
+    A helper that replaced, or that the invoking user can write, is exactly
+    the binary root should not execute. The APECTOR_HELPER override is an
+    explicit developer choice and is not subject to these checks.
+    """
+    try:
+        info = path.stat()
+    except OSError as error:
+        raise HelperUnavailable(
+            f"Could not inspect the Appector helper at {path}: {error}"
+        ) from error
+
+    problems = []
+    if not stat.S_ISREG(info.st_mode):
+        problems.append("is not a regular file")
+    if info.st_uid != 0:
+        problems.append("is not owned by root")
+    if info.st_mode & 0o7777 & ~0o755:
+        problems.append(
+            "is writable by group or others, or carries set-id/setgid bits"
+        )
+    if not info.st_mode & stat.S_IXUSR:
+        problems.append("is not executable")
+    if problems:
+        raise HelperUnavailable(
+            f"Refusing to run the Appector helper at {path}: it "
+            + ", ".join(problems)
+            + ". Reinstall the package (sudo apt install --reinstall "
+            "appector) and try again."
+        )
+
+
 def require_helper() -> Path:
     path = helper_path()
     if path is None:
@@ -67,6 +181,8 @@ def require_helper() -> Path:
             "and the polkit policy), or set APECTOR_HELPER to the helper's "
             "path for development."
         )
+    if not os.environ.get(HELPER_ENV_OVERRIDE):
+        _verify_helper_installation(path)
     if shutil.which("pkexec") is None and os.geteuid() != 0:
         raise HelperUnavailable(
             "pkexec is required to run privileged Appector operations, but it "
@@ -97,6 +213,7 @@ def run_helper(
     installation: str | None = None,
     options: dict | None = None,
     output_callback: Callable[[str], None] | None = None,
+    cancel: threading.Event | None = None,
 ) -> HelperResult:
     """Run one helper action and return its result.
 
@@ -149,6 +266,21 @@ def run_helper(
     except OSError as error:
         raise HelperUnavailable(f"Could not start the Appector helper: {error}") from error
 
+    timed_out = threading.Event()
+
+    def _on_deadline():
+        timed_out.set()
+        # start_new_session made the helper its own group leader.
+        _kill_process_group(process)
+
+    watchdog = threading.Timer(HELPER_TIMEOUT, _on_deadline)
+    watchdog.daemon = True
+    watchdog.start()
+
+    started = threading.Event()
+    acknowledged = threading.Event()
+    cancel_requested = threading.Event()
+
     try:
         if process.stdin is None or process.stdout is None:
             raise HelperProtocolError(
@@ -156,14 +288,69 @@ def run_helper(
             )
         try:
             process.stdin.write(json.dumps(request) + "\n")
-            process.stdin.close()
+            process.stdin.flush()
+            if cancel is None:
+                process.stdin.close()
         except (BrokenPipeError, OSError):
             # The helper rejected the request before reading everything, or
             # refused to run; the result event tells us which.
             pass
 
+        if cancel is not None:
+            def _wait_for_start():
+                if started.wait(CANCEL_HANDSHAKE_SECONDS):
+                    return
+                logging.getLogger(__name__).warning(
+                    "The installed Appector helper did not announce a start "
+                    "event; assuming it predates cancellation and closing its "
+                    "request pipe so it can run."
+                )
+                try:
+                    process.stdin.close()
+                except (BrokenPipeError, OSError, ValueError):
+                    pass
+
+            threading.Thread(
+                target=_wait_for_start,
+                name="appector-helper-handshake",
+                daemon=True,
+            ).start()
+
+            def _watch_cancel():
+                while process.poll() is None:
+                    if not cancel.wait(0.2):
+                        continue
+                    cancel_requested.set()
+                    # Give a just-arriving start event a moment to be read:
+                    # otherwise a cancel racing the first event would kill
+                    # the group while apt is already running, bypassing the
+                    # graceful stop between packages.
+                    if not started.wait(1.0):
+                        # No start event yet: nothing has run, so stopping the
+                        # group only dismisses the authorization prompt. For
+                        # an older helper the handshake has already closed the
+                        # pipe and this group stop is the only fallback.
+                        _kill_process_group(process)
+                        return
+                    try:
+                        process.stdin.write(json.dumps({"cancel": True}) + "\n")
+                        process.stdin.flush()
+                    except (BrokenPipeError, OSError, ValueError):
+                        _kill_process_group(process)
+                        return
+                    if not acknowledged.wait(CANCEL_GRACE_SECONDS):
+                        # The helper did not report a terminal state; stop the
+                        # whole group rather than leave apt running unseen.
+                        _kill_process_group(process)
+                    return
+
+            threading.Thread(
+                target=_watch_cancel, name="appector-helper-cancel", daemon=True
+            ).start()
+
         events: list[dict] = []
         result_event = None
+        expected_seq = 1
         for line in process.stdout:
             line = line.strip()
             if not line:
@@ -174,16 +361,39 @@ def run_helper(
                 continue  # non-JSON noise cannot be a protocol event
             if not isinstance(event, dict):
                 continue
-            if event.get("nonce") not in (None, nonce):
-                continue  # spoofed or foreign event (S6): drop it
+            # S-04: a missing or foreign nonce is a protocol violation, not
+            # noise to ignore; the session stops instead of guessing.
+            if event.get("nonce") != nonce:
+                _fail_session(
+                    process,
+                    "The Appector helper sent an event with a missing or foreign "
+                    "nonce. The session was stopped; nothing further was run.",
+                )
+            seq = event.get("seq")
+            if not isinstance(seq, int) or isinstance(seq, bool):
+                _fail_session(
+                    process,
+                    "The installed Appector package is older than this version "
+                    "of the app: its helper sends no event sequence numbers. "
+                    "Upgrade the Appector package and retry.",
+                )
+            if seq != expected_seq:
+                _fail_session(
+                    process,
+                    f"The Appector helper's event sequence broke at {seq} "
+                    f"(expected {expected_seq}); refusing the session.",
+                )
+            expected_seq += 1
+            started.set()
             if event.get("type") == "output" and output_callback is not None:
                 try:
                     output_callback(str(event.get("line", "")))
-                except Exception:
+                except Exception:  # a display callback must not kill the reader
                     pass
             events.append(event)
             if event.get("type") == "result":
                 result_event = event
+                acknowledged.set()
                 break
 
         try:
@@ -196,20 +406,67 @@ def run_helper(
             process.kill()
             returncode = process.wait()
 
+        if result_event is None and cancel_requested.is_set():
+            return HelperResult(
+                ok=False,
+                message=(
+                    "Cancellation was requested and the helper was stopped "
+                    "without reporting a terminal state, so the operation "
+                    "may be incomplete. If apt reports an inconsistent dpkg "
+                    "state, run sudo dpkg --configure -a and retry."
+                ),
+                events=events,
+                cancelled=True,
+            )
+
+        if result_event is None and timed_out.is_set():
+            raise HelperProtocolError(
+                f"The Appector helper did not finish within {HELPER_TIMEOUT:g} "
+                "seconds and was stopped. The operation may be incomplete; "
+                "check for a stuck apt or dpkg process before retrying."
+            )
+
         if result_event is None:
             detail = (stderr or "").strip()
+            if _prompt_was_dismissed(detail):
+                raise HelperProtocolError(
+                    f"Authentication for {action!r} was cancelled, so nothing "
+                    "ran. Run it again and approve the prompt."
+                    + (f"\n{detail}" if detail else "")
+                )
+            # A newer app against an older package: the installed helper and
+            # its polkit policy predate this action, so pkexec refuses to run
+            # it. Say that instead of reporting a bare protocol error.
+            if _looks_like_missing_policy_action(detail, returncode):
+                raise HelperProtocolError(
+                    f"The installed Appector helper did not run {action!r}: "
+                    "its polkit policy has no authorization for that action. "
+                    "The installed Appector package is older than this "
+                    "version of the app; upgrade the Appector package and "
+                    "retry."
+                    + (f"\n{detail}" if detail else "")
+                )
             raise HelperProtocolError(
                 "The Appector helper did not return a result."
                 + (f"\n{detail}" if detail else "")
             )
 
+        # Only the helper's own terminal flag means cancelled. If it finished
+        # before acting on the request, that is a completed operation, not a
+        # cancellation the UI should claim.
+        cancelled = bool(result_event.get("cancelled"))
         return HelperResult(
-            ok=bool(result_event.get("ok")),
+            ok=bool(result_event.get("ok")) and not cancelled,
             message=str(result_event.get("message", "")),
             events=events,
             returncode=result_event.get("returncode", returncode),
+            cancelled=cancelled,
         )
     finally:
+        watchdog.cancel()
+        # Released by the reader thread once it stops; also unblocks a
+        # cancel watcher that is waiting on the grace period.
+        acknowledged.set()
         for stream in (process.stdin, process.stdout, process.stderr):
             if stream is not None:
                 try:
@@ -223,6 +480,15 @@ def run_helper(
 # ---------------------------------------------------------------------------
 
 
+def install_flatpak_ref(path, sha256, output_callback=None) -> HelperResult:
+    """FLATPAK-1: install one reviewed .flatpakref as root from a copy."""
+    return run_helper(
+        "install-flatpak-ref",
+        files=[{"path": str(path), "sha256": str(sha256)}],
+        output_callback=output_callback,
+    )
+
+
 def install_deb(files, output_callback=None) -> HelperResult:
     """files: list of {"path": absolute path, "sha256": reviewed digest}."""
     return run_helper(
@@ -232,13 +498,15 @@ def install_deb(files, output_callback=None) -> HelperResult:
     )
 
 
-def remove_apt(packages, plan, purge=False, output_callback=None) -> HelperResult:
+def remove_apt(packages, plan, purge=False, output_callback=None,
+               cancel=None) -> HelperResult:
     return run_helper(
         "remove-apt",
         packages=packages,
         plan=plan,
         purge=purge,
         output_callback=output_callback,
+        cancel=cancel,
     )
 
 
@@ -253,30 +521,47 @@ def purge_residual(packages, plan, skip_unreadable_backup=False,
     )
 
 
-def remove_snap(packages, output_callback=None) -> HelperResult:
-    return run_helper("remove-snap", packages=packages, output_callback=output_callback)
+def remove_snap(packages, output_callback=None, cancel=None) -> HelperResult:
+    return run_helper(
+        "remove-snap",
+        packages=packages,
+        output_callback=output_callback,
+        cancel=cancel,
+    )
 
 
-def remove_flatpak_system(packages, installation=None, output_callback=None) -> HelperResult:
+def remove_flatpak_system(packages, installation=None, output_callback=None,
+                          cancel=None) -> HelperResult:
     return run_helper(
         "remove-flatpak-system",
         packages=packages,
         installation=installation,
         output_callback=output_callback,
+        cancel=cancel,
     )
 
 
-def apt_autoremove(plan, output_callback=None) -> HelperResult:
-    return run_helper("apt-autoremove", plan=plan, output_callback=output_callback)
-
-
-def apt_upgrade(packages, plan, output_callback=None) -> HelperResult:
+def apt_autoremove(plan, output_callback=None, cancel=None) -> HelperResult:
     return run_helper(
-        "apt-upgrade", packages=packages, plan=plan, output_callback=output_callback
+        "apt-autoremove", plan=plan, output_callback=output_callback,
+        cancel=cancel,
     )
 
 
-def flatpak_update_system(packages, output_callback=None) -> HelperResult:
+def apt_update(output_callback=None) -> HelperResult:
+    """Refresh the APT package lists as root (the update check)."""
+    return run_helper("apt-update", output_callback=output_callback)
+
+
+def apt_upgrade(packages, plan, output_callback=None, cancel=None) -> HelperResult:
     return run_helper(
-        "flatpak-update-system", packages=packages, output_callback=output_callback
+        "apt-upgrade", packages=packages, plan=plan,
+        output_callback=output_callback, cancel=cancel,
+    )
+
+
+def flatpak_update_system(packages, output_callback=None, cancel=None) -> HelperResult:
+    return run_helper(
+        "flatpak-update-system", packages=packages,
+        output_callback=output_callback, cancel=cancel,
     )

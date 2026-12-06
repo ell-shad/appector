@@ -485,3 +485,19 @@ def get_removal_risk(app, metadata=None):
         return "normal", ""
 
     return "normal", ""
+
+
+def removal_risk_rows(apps):
+    """One ``(name, risk, reason)`` row per app for the confirmation dialog.
+
+    The confirmation UI must explain *why* an item is risky, not only badge
+    it, so the policy's reason travels with the level. Kept here (GTK-free)
+    so the data the dialog shows is testable; the dialog only renders it.
+    """
+    rows = []
+    for app in apps or []:
+        risk, reason = get_removal_risk(
+            app, metadata=getattr(app, "apt_metadata", None)
+        )
+        rows.append((str(getattr(app, "name", "") or "?"), risk, reason))
+    return rows

@@ -39,10 +39,16 @@ Split by *concern*, not by size:
 | `appector/policy.py` | Pure decisions: blocked/critical package lists, name validation, `is_blocked`, `can_remove*`, `get_removal_risk`. No I/O. |
 | `appector/_proc.py` | Process and logging primitives: apt lock serialisation, ANSI stripping, `_run_command*`, `_log_action`. |
 | `appector/residual.py` | The residual purge subsystem end to end: previews, gates, backup, purge. |
-| `appector/actions.py` | Remaining package-manager operations (install, update, remove, Flatpak/AppImage handling). |
+| `appector/managers/flatpak.py` | Flatpak remotes, installs, `.flatpakref` review, unused-runtime cleanup. |
+| `appector/managers/deb.py` | `.deb` review (staging, hashes, control fields, simulation) and batch install. |
+| `appector/managers/appimage.py` | AppImage validation, install and batch install. |
+| `appector/managers/shared.py` | The small install-source Trash helper used by more than one manager. |
+| `appector/actions.py` | Facade composing the managers for the UI plus APT/Snap/removal flows. |
 
 Dependency direction is one-way and acyclic:
-`window` → `actions` → `residual` → `policy` / `_proc`.
+`window` → `actions` / `managers.*` → `residual` → `policy` / `_proc`,
+with `managers.*` → `shared` / `policy` / `_proc`. The manager modules
+never import `actions`, `window` or `ui`.
 
 The single exception is `CONFFILE_LINE_RE`, a dpkg output-format constant
 shared by the residual preview and the size estimator in `actions`. It lives
@@ -61,6 +67,30 @@ duplicated or moved into a grab-bag module.
   cohesive enough to move wholesale.
 - `_proc.py` is a private module by the leading underscore: its helpers are
   shared internally but are not a supported external API.
+
+## The window as composition root (A-07)
+
+The dependency sentence above understates `window.py`: `MainWindow` imports
+`policy`, `_proc`, `residual` and `actions` directly and drives them, rather
+than reaching them only through `actions`. That is deliberate, not drift.
+
+The window is the composition root. It owns user intent, selection and the
+sequencing of a flow, and it needs the policy predicates and the activity
+log without an extra forwarding layer. The rule that matters is the other
+direction:
+
+- policy, process, residual, package-manager and `ui` modules never import
+  `appector.window`;
+- decisions stay out of widget code: a GTK module may present a policy
+  answer, but does not compute one;
+- new subprocess, parsing or policy code goes into the module that owns the
+  concern, and the window calls it; the window does not grow it.
+
+Enforcing this with import-linter was considered and rejected for now: it
+adds a dependency for one direction check that the package layout makes
+easy to review, and the remaining extraction work (A-03, A-01) would
+reshape the edges it pinned. Revisit if the window ever imports a module
+that itself imports UI.
 
 ## Verification
 

@@ -8,10 +8,16 @@ events to stdout. Never uses a shell; never installs a user-writable path.
 This module is importable so the validation and handlers can be unit-tested
 without root (tests inject subprocess fakes); the `main()` entry point is
 what the installed program runs.
+
+Execution deliberately fails loudly rather than pretending to be atomic:
+the helper's own re-simulation and the real apt call cannot share the dpkg
+lock, so a changed package database surfaces as apt's failure and the user
+re-previews. See "The simulate-to-execute window" in ADR-0003 (S-07).
 """
 
 import hashlib
 import json
+import logging
 import os
 import pwd
 import re
@@ -19,7 +25,9 @@ import shutil
 import stat
 import subprocess
 import sys
+import syslog
 import tempfile
+import threading
 from pathlib import Path
 
 from ._proc import APT_NONINTERACTIVE_OPTIONS, _run_command_raw
@@ -41,11 +49,13 @@ MAX_PACKAGES = {
 
 ALLOWED_ACTIONS = {
     "install-deb",
+    "install-flatpak-ref",
     "remove-apt",
     "purge-residual",
     "remove-snap",
     "remove-flatpak-system",
     "apt-autoremove",
+    "apt-update",
     "apt-upgrade",
     "flatpak-update-system",
 }
@@ -55,9 +65,14 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 SNAP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 FLATPAK_REF_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9._-]+)*$")
 DEB_PATH_RE = re.compile(r"^/[^\n]+\.[Dd][Ee][Bb]$")
+FLATPAKREF_PATH_RE = re.compile(r"^/[^\n]+\.[Ff][Ll][Aa][Tt][Pp][Aa][Kk][Rr][Ee][Ff]$")
 
 MAX_STRING_LENGTH = 4096
 MAX_OUTPUT_EVENTS = 100000
+
+# S-08: bound what root reads before parsing. Real requests are a few KB;
+# anything larger is a mistake or an attempt to exhaust the helper.
+MAX_REQUEST_BYTES = 1024 * 1024
 
 HELPER_STAGING_ROOT = Path("/var/lib/appector/staging")
 
@@ -221,6 +236,27 @@ def validate_request(request):
         )
         normalized["installation"] = installation
 
+    if action == "install-flatpak-ref":
+        files = request.get("files")
+        _require(
+            isinstance(files, list) and len(files) == 1,
+            "Exactly one .flatpakref file is required.",
+        )
+        item = files[0]
+        _require(isinstance(item, dict), "Each file entry must be an object.")
+        _require(
+            set(item) == {"path", "sha256"},
+            "Each file entry must have exactly 'path' and 'sha256'.",
+        )
+        path = _string(item["path"], "files.path")
+        _require(
+            FLATPAKREF_PATH_RE.match(path) and os.path.isabs(path),
+            f"Not an absolute .flatpakref path: {path!r}",
+        )
+        sha256 = _string(item["sha256"], "files.sha256")
+        _require(SHA256_RE.match(sha256), "sha256 must be 64 hex characters.")
+        normalized["files"] = [{"path": path, "sha256": sha256}]
+
     if action == "install-deb":
         files = request.get("files")
         _require(isinstance(files, list) and files, "At least one file is required.")
@@ -297,23 +333,33 @@ def _simulate_apt(apt_get, arguments, packages):
 class EventStream:
     """Writes JSON-lines events as they happen, with a hard cap."""
 
-    def __init__(self, stream, nonce, cap=MAX_OUTPUT_EVENTS):
+    def __init__(self, stream, nonce, cap=MAX_OUTPUT_EVENTS, cancel=None):
         self._stream = stream
         self._nonce = nonce
         self._cap = cap
         self.emitted = 0
+        # CANCEL-1: the event the stdin watcher sets; handlers pass it to
+        # their command runner, which then stops apt between packages.
+        self.cancel = cancel if cancel is not None else threading.Event()
+        self.cancelled = False
 
     def emit(self, event_type, **fields):
+        """Write one event and return it; None once the cap is reached."""
         if self.emitted >= self._cap:
-            return
+            return None
         self.emitted += 1
-        payload = {"type": event_type, "nonce": self._nonce}
+        payload = {
+            "type": event_type,
+            "nonce": self._nonce,
+            "seq": self.emitted,
+        }
         payload.update(fields)
         try:
             self._stream.write(json.dumps(payload, ensure_ascii=False) + "\n")
             self._stream.flush()
         except (OSError, ValueError):
             pass
+        return payload
 
 
 def _run_streaming(stream, cmd, uses_apt):
@@ -328,8 +374,11 @@ def _run_streaming(stream, cmd, uses_apt):
         stream_cb=lambda line: stream.emit(
             "output", line=line[:MAX_STRING_LENGTH]
         ),
+        cancel=getattr(stream, "cancel", None),
         uses_apt=uses_apt,
     )
+    if result.cancelled:
+        stream.cancelled = True
     return result
 
 
@@ -348,6 +397,39 @@ def _critical_apt_gate(packages, plan, actual_removed, residual=False):
 # ---------------------------------------------------------------------------
 
 
+# S-09: directories a reviewed .deb may come from. S108 is about creating
+# files here, not about naming them as accepted source roots.
+_TEMP_SOURCE_ROOTS = (Path("/tmp"), Path("/var/tmp"))  # noqa: S108
+
+
+def _reviewed_source_problem(path):
+    """S-09: install only .deb files the invoking user owns and can own.
+
+    Returns a problem description, or None when the source is acceptable.
+    With no invoking user (direct root invocation, unit tests) there is
+    nothing to compare against, so the check is skipped.
+    """
+    user = _target_user()
+    if user is None:
+        return None
+    try:
+        info = path.lstat()
+    except OSError as error:
+        return f"cannot be inspected ({error})"
+    if info.st_uid != user.pw_uid:
+        return "is not owned by the invoking user"
+    try:
+        parent = path.parent.resolve(strict=True)
+    except OSError:
+        return "does not exist"
+    allowed = set(_TEMP_SOURCE_ROOTS)
+    if user.pw_dir:
+        allowed.add(Path(user.pw_dir))
+    if not any(parent == root or root in parent.parents for root in allowed):
+        return "is outside the invoking user's home, /tmp and /var/tmp"
+    return None
+
+
 def _stage_deb_sources(files, staging_dir):
     """S1: copy each source into root-owned staging while hashing.
 
@@ -359,6 +441,12 @@ def _stage_deb_sources(files, staging_dir):
     staged = []
     for entry in files:
         source_path = Path(entry["path"])
+        problem = _reviewed_source_problem(source_path)
+        if problem:
+            raise RequestError(
+                f"Reviewed package {source_path} {problem}; copy it into your "
+                "home or /tmp and review it again."
+            )
         expected = entry["sha256"]
         flags = os.O_RDONLY
         if hasattr(os, "O_NOFOLLOW"):
@@ -450,6 +538,85 @@ def handle_install_deb(request, stream):
         return {"ok": True, "message": "Installed reviewed packages.", "staged": len(staged)}
 
 
+def _metadata_gate(package_ids):
+    """META-1: re-check dpkg metadata as root before changing packages.
+
+    The user-side risk decision can be stale or skipped; root re-queries the
+    only authority (dpkg) immediately before acting. A query that cannot be
+    run fails closed. A package dpkg does not describe is left to the static
+    policy lists, which stay the complement, not the substitute.
+    """
+    from .apt_metadata import MetadataUnavailable, get_apt_metadata_map
+
+    try:
+        metadata = get_apt_metadata_map(list(package_ids), strict=True)
+    except MetadataUnavailable as error:
+        return False, (
+            "Could not verify package safety metadata, so nothing was "
+            f"changed:\n{error}"
+        )
+    for package_id in package_ids:
+        entry = metadata.get(package_id)
+        if not entry:
+            continue
+        if (entry.get("essential") or "").lower() == "yes":
+            return False, (
+                f"Refusing to change {package_id}: dpkg marks it Essential."
+            )
+        priority = (entry.get("priority") or "").lower()
+        if priority in {"required", "important"}:
+            return False, (
+                f"Refusing to change {package_id}: its dpkg priority is "
+                f"{entry.get('priority')}."
+            )
+    return True, ""
+
+
+def handle_install_flatpak_ref(request, stream):
+    flatpak = shutil.which("flatpak")
+    if not flatpak:
+        return {"ok": False, "message": "flatpak is not available."}
+
+    try:
+        HELPER_STAGING_ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(HELPER_STAGING_ROOT, 0o700)
+    except OSError as error:
+        return {"ok": False, "message": f"Could not create staging area: {error}"}
+    with tempfile.TemporaryDirectory(
+        prefix="flatpakref-", dir=str(HELPER_STAGING_ROOT)
+    ) as tmp:
+        staging_dir = Path(tmp)
+        os.chmod(staging_dir, 0o700)
+        try:
+            staged = _stage_deb_sources(request["files"], staging_dir)
+        except RequestError as error:
+            return {"ok": False, "message": str(error)}
+
+        # FLATPAK-1: root installs only the root-owned copy, after verifying
+        # the digest of the bytes it copied, so a source file swapped after
+        # review cannot change the installed payload.
+        command = [
+            flatpak,
+            "install",
+            "-y",
+            "--system",
+            "--noninteractive",
+            "--",
+            str(staged[0]),
+        ]
+        result = _run_streaming(stream, command, uses_apt=False)
+        if not result.success:
+            return {
+                "ok": False,
+                "message": result.output or "flatpak install failed.",
+                "returncode": result.returncode,
+            }
+        return {
+            "ok": True,
+            "message": "Installed the reviewed Flatpak reference.",
+        }
+
+
 def handle_remove_apt(request, stream):
     apt_get = shutil.which("apt-get")
     if not apt_get:
@@ -467,11 +634,52 @@ def handle_remove_apt(request, stream):
     if not ok:
         return {"ok": False, "message": message}
 
+    ok, message = _metadata_gate(actual_removed or packages)
+    if not ok:
+        return {"ok": False, "message": message}
+
+    backup_note = ""
+    if request.get("purge"):
+        # S-01: the confirmation dialog promises that configuration files
+        # are backed up as root before a purge, so make that true instead of
+        # running apt-get purge with no copy.
+        from . import residual as residual_module
+
+        user = _target_user()
+        if user is not None:
+            os.environ["HOME"] = user.pw_dir
+            os.environ.pop("XDG_STATE_HOME", None)
+        try:
+            backup_dir, backed_up_count = (
+                residual_module._backup_residual_conffiles(packages)
+            )
+        except OSError as error:
+            return {
+                "ok": False,
+                "message": f"Backup failed; purge not run:\n{error}",
+            }
+        if user is not None and backup_dir is not None:
+            _chown_tree(backup_dir, user.pw_uid, user.pw_gid)
+            backup_note = (
+                f"Pre-purge configuration backup written to {backup_dir} "
+                f"({backed_up_count} file(s))."
+            )
+            stream.emit("backup", path=str(backup_dir), files=backed_up_count)
+        try:
+            residual_module.prune_old_purge_backups()
+        except OSError:
+            pass
+
     command = _apt_command(apt_get, [action], packages)
     result = _run_streaming(stream, command, uses_apt=True)
+    message = result.output or (
+        "Removed." if result.success else "Removal failed."
+    )
+    if backup_note:
+        message = f"{message}\n\n{backup_note}"
     return {
         "ok": result.success,
-        "message": result.output or ("Removed." if result.success else "Removal failed."),
+        "message": message,
         "returncode": result.returncode,
     }
 
@@ -669,11 +877,40 @@ def handle_apt_autoremove(request, stream):
     if not ok:
         return {"ok": False, "message": message}
 
+    ok, message = _metadata_gate(actual_removed)
+    if not ok:
+        return {"ok": False, "message": message}
+
+    # S-05: route autoremove through the same helper as every other APT
+    # transaction, so it inherits the non-interactive dpkg conffile options
+    # instead of prompting (or failing) with stdin closed.
     result = _run_streaming(
-        stream, [apt_get, "autoremove", "-y"], uses_apt=True
+        stream, _apt_command(apt_get, ["autoremove"], []), uses_apt=True
     )
     return {"ok": result.success, "message": result.output or "Autoremove finished.",
             "returncode": result.returncode}
+
+
+def handle_apt_update(request, stream):
+    """F-03: refresh the APT package lists as root.
+
+    `apt-get update` writes /var/lib/apt/lists, which only root can do; the
+    unprivileged attempt always failed. The update check asks for this
+    refresh when the cached lists are old, so it can actually refresh
+    instead of only warning about stale data.
+    """
+    apt_get = shutil.which("apt-get")
+    if not apt_get:
+        return {"ok": False, "message": "apt-get is not available."}
+    result = _run_streaming(
+        stream, _apt_command(apt_get, ["update"], []), uses_apt=True
+    )
+    return {
+        "ok": result.success,
+        "message": result.output
+        or ("Package lists refreshed." if result.success else "apt-get update failed."),
+        "returncode": result.returncode,
+    }
 
 
 def handle_apt_upgrade(request, stream):
@@ -693,6 +930,8 @@ def handle_apt_upgrade(request, stream):
     if sorted(packages) != sorted(request["plan"].package_ids):
         return {"ok": False, "message": "Upgrade set no longer matches the confirmed plan."}
 
+    # No metadata gate here: upgrading an essential or important package
+    # (bash, coreutils, libc) is routine security work, not a removal risk.
     command = _apt_command(apt_get, ["install", "--only-upgrade"], packages)
     result = _run_streaming(stream, command, uses_apt=True)
     return {
@@ -719,11 +958,13 @@ def handle_flatpak_update_system(request, stream):
 
 HANDLERS = {
     "install-deb": handle_install_deb,
+    "install-flatpak-ref": handle_install_flatpak_ref,
     "remove-apt": handle_remove_apt,
     "purge-residual": handle_purge_residual,
     "remove-snap": handle_remove_snap,
     "remove-flatpak-system": handle_remove_flatpak_system,
     "apt-autoremove": handle_apt_autoremove,
+    "apt-update": handle_apt_update,
     "apt-upgrade": handle_apt_upgrade,
     "flatpak-update-system": handle_flatpak_update_system,
 }
@@ -734,7 +975,7 @@ HANDLERS = {
 # ---------------------------------------------------------------------------
 
 
-def process_request(request, stream=sys.stdout, authorized_action=None):
+def process_request(request, stream=None, authorized_action=None, cancel=None):
     """Validate and execute one request; returns the result event dict.
 
     ``authorized_action`` is the action pkexec authorized (argv[1] of the
@@ -742,6 +983,8 @@ def process_request(request, stream=sys.stdout, authorized_action=None):
     execute a different, more privileged operation than the one the user
     approved.
     """
+    if stream is None:
+        stream = sys.stdout
     try:
         if (
             authorized_action is not None
@@ -753,36 +996,110 @@ def process_request(request, stream=sys.stdout, authorized_action=None):
             )
         normalized = validate_request(request)
     except RequestError as error:
-        result_event = {
-            "type": "result",
-            "ok": False,
-            "message": f"Rejected: {error}",
-        }
+        result_event = _rejection_event(request, str(error))
         _write_event(stream, result_event)
         return result_event
 
     nonce = normalized["nonce"]
-    _write_event(
-        stream, {"type": "start", "nonce": nonce, "action": normalized["action"]}
-    )
-    event_stream = EventStream(stream, nonce)
+    # S-04: the stream's first event is the start marker, sequence 1;
+    # handler output continues from 2 and the result closes the sequence.
+    event_stream = EventStream(stream, nonce, cancel=cancel)
+    event_stream.emit("start", action=normalized["action"])
+
+    if cancel is not None and cancel.is_set():
+        # The user cancelled before the handler began: do not start work a
+        # handler that never streams output would otherwise finish anyway.
+        result_event = _result_event(
+            nonce,
+            event_stream.emitted + 1,
+            False,
+            "Cancelled before the action started.",
+            cancelled=True,
+        )
+        _journal(normalized["action"], normalized, False)
+        _write_event(stream, result_event)
+        return result_event
 
     handler = HANDLERS[normalized["action"]]
     try:
         result = handler(normalized, event_stream)
     except Exception as error:  # a helper crash must still emit a result
+        logging.getLogger(__name__).warning(
+            "Helper action %s raised: %s",
+            normalized["action"],
+            error,
+            exc_info=True,
+        )
         result = {"ok": False, "message": f"Helper error: {error}"}
 
-    result_event = {
-        "type": "result",
-        "nonce": nonce,
-        "ok": bool(result.get("ok")),
-        "message": str(result.get("message", ""))[:65536],
-    }
-    if "returncode" in result:
-        result_event["returncode"] = result["returncode"]
+    cancelled = event_stream.cancelled
+    result_event = _result_event(
+        nonce,
+        event_stream.emitted + 1,
+        result.get("ok") and not cancelled,
+        result.get("message", ""),
+        result.get("returncode"),
+        cancelled=cancelled,
+    )
+    _journal(normalized["action"], normalized, result_event["ok"])
     _write_event(stream, result_event)
     return result_event
+
+
+def _journal(action, request, ok):
+    """S-06: one syslog line per executed handler, at the root side.
+
+    Never raises: losing an audit line must not turn a successful action
+    into a failure.
+    """
+    try:
+        package_ids = list(request.get("packages") or [])
+        uid = (
+            os.environ.get("PKEXEC_UID")
+            or os.environ.get("SUDO_UID")
+            or str(os.geteuid())
+        )
+        ids = ""
+        if package_ids:
+            shown = ",".join(package_ids[:20])
+            more = f"+{len(package_ids) - 20}" if len(package_ids) > 20 else ""
+            ids = f" packages={len(package_ids)} ids={shown}{more}"
+        syslog.openlog("appector-helper", syslog.LOG_PID, syslog.LOG_AUTH)
+        syslog.syslog(
+            syslog.LOG_NOTICE,
+            f"action={action} ok={'yes' if ok else 'no'} uid={uid}{ids}",
+        )
+    except Exception:
+        pass
+
+
+def _result_event(nonce, seq, ok, message, returncode=None, cancelled=False):
+    """Build a result event; a missing nonce is simply omitted."""
+    event = {
+        "type": "result",
+        "seq": seq,
+        "ok": bool(ok),
+        "message": str(message)[:65536],
+    }
+    if nonce is not None:
+        event["nonce"] = nonce
+    if returncode is not None:
+        event["returncode"] = returncode
+    if cancelled:
+        event["cancelled"] = True
+    return event
+
+
+def _rejection_event(request, message):
+    """The result for a request rejected before any handler ran.
+
+    S-04: echo the request's nonce when it parsed, so a genuine rejection is
+    distinguishable from unrelated output on the helper's stdout.
+    """
+    nonce = request.get("nonce") if isinstance(request, dict) else None
+    if not (isinstance(nonce, str) and NONCE_RE.match(nonce)):
+        nonce = None
+    return _result_event(nonce, 1, False, f"Rejected: {message}")
 
 
 def _write_event(stream, event):
@@ -803,8 +1120,28 @@ def main(argv=None):
         return 2
 
     try:
-        request = json.loads(sys.stdin.read())
-    except (json.JSONDecodeError, ValueError) as error:
+        # CANCEL-1: one line holds the request. The client keeps the pipe
+        # open afterwards so a cancel message can arrive while a privileged
+        # action runs; an older client simply closes it, which ends the
+        # watcher below and does not disable anything else.
+        raw = sys.stdin.buffer.readline(MAX_REQUEST_BYTES + 1)
+    except (OSError, ValueError) as error:
+        _write_event(sys.stdout, {
+            "type": "result",
+            "ok": False,
+            "message": f"Rejected: could not read the request: {error}",
+        })
+        return 1
+    if len(raw) > MAX_REQUEST_BYTES:
+        _write_event(sys.stdout, {
+            "type": "result",
+            "ok": False,
+            "message": "Rejected: request exceeds the 1 MiB limit.",
+        })
+        return 1
+    try:
+        request = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
         _write_event(sys.stdout, {
             "type": "result",
             "ok": False,
@@ -814,8 +1151,39 @@ def main(argv=None):
 
     request = dict(request)
     request.setdefault("action", argv[0])
-    result = process_request(request, authorized_action=argv[0])
+
+    cancel = _watch_stdin_for_cancel()
+    result = process_request(
+        request, authorized_action=argv[0], cancel=cancel
+    )
     return 0 if result.get("ok") else 1
+
+
+def _watch_stdin_for_cancel():
+    """Read `{"cancel": true}` lines while the action runs (CANCEL-1).
+
+    The watcher is a daemon thread reading the same private pipe the client
+    wrote the request on; only the caller can write there, so no nonce is
+    needed. Malformed lines are ignored, and EOF (an older client that
+    closes stdin) simply ends the watcher.
+    """
+    cancel = threading.Event()
+
+    def watch():
+        for raw_line in sys.stdin.buffer:
+            try:
+                message = json.loads(raw_line.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if isinstance(message, dict) and message.get("cancel") is True:
+                cancel.set()
+                return
+
+    thread = threading.Thread(
+        target=watch, name="appector-helper-cancel", daemon=True
+    )
+    thread.start()
+    return cancel
 
 
 if __name__ == "__main__":

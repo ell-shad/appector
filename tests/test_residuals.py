@@ -18,6 +18,32 @@ except Exception:  # pragma: no cover - exercised on headless runners
     GTK_AVAILABLE = False
 
 
+class ResidualBackupSymlinkTests(unittest.TestCase):
+    """BACKUP-1: a planted symlink cannot redirect the pre-purge backup."""
+
+    def test_symlinked_purge_backups_directory_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            state = home / ".local" / "state" / "appector"
+            state.mkdir(parents=True)
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            (state / "purge-backups").symlink_to(outside)
+            with (
+                patch.object(Path, "home", return_value=home),
+                patch.dict(os.environ, {"XDG_STATE_HOME": ""}),
+                patch(
+                    "appector.residual._dpkg_conffile_entries",
+                    return_value=[],
+                ),
+            ):
+                with self.assertRaises(OSError) as caught:
+                    residual._backup_residual_conffiles(["demo-pkg"])
+            self.assertIn("not private", str(caught.exception))
+            self.assertEqual(list(outside.iterdir()), [])
+
+
 class ResidualValidationTests(unittest.TestCase):
     def test_purge_simulation_passes_packages_after_terminator(self):
         """The purge simulation must terminate options before package names."""
@@ -65,6 +91,13 @@ class ResidualValidationTests(unittest.TestCase):
             [m.group(1) for m in residual.CONFFILE_LINE_RE.finditer(output)],
             ["/etc/a.conf", "/etc/b.conf", "/etc/c.conf"],
         )
+
+    def test_conffile_line_regex_accepts_spaces_in_the_path(self):
+        match = residual.CONFFILE_LINE_RE.match(
+            "/etc/my app/conf file.conf 0123456789abcdef0123456789abcdef"
+        )
+        self.assertIsNotNone(match)
+        self.assertEqual(match.group(1), "/etc/my app/conf file.conf")
 
     def test_conffile_line_regex_ignores_indented_noise(self):
         output = "  not-a-conffile-line\n/etc/ok.conf 0123456789abcdef0123456789abcdef\n"
@@ -257,6 +290,36 @@ class ResidualValidationTests(unittest.TestCase):
             actions.get_removal_size_estimate([fake_app])
         first = run.call_args_list[0].args[0]
         self.assertEqual(first[-2:], ["--", "demo"])
+
+    def test_flatpak_size_estimate_uses_the_installation_field(self):
+        fake_app = type("A", (), {
+            "manager": "Flatpak",
+            "package_id": "org.gimp.GIMP",
+            "installation": "fedora",
+            "details": "Installation: user",
+        })()
+        with patch("appector.actions.subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess(
+                args=[], returncode=0, stdout="", stderr=""
+            )
+            actions.get_removal_size_estimate([fake_app])
+        cmd = run.call_args_list[0].args[0]
+        self.assertIn("--installation=fedora", cmd)
+        self.assertNotIn("--user", cmd)
+
+    def test_flatpak_size_estimate_falls_back_to_details(self):
+        fake_app = type("A", (), {
+            "manager": "Flatpak",
+            "package_id": "org.gimp.GIMP",
+            "details": "Installation: user",
+        })()
+        with patch("appector.actions.subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess(
+                args=[], returncode=0, stdout="", stderr=""
+            )
+            actions.get_removal_size_estimate([fake_app])
+        cmd = run.call_args_list[0].args[0]
+        self.assertIn("--user", cmd)
 
     def test_apt_size_query_passes_ids_after_terminator(self):
         with patch("appector.actions.subprocess.run") as run:

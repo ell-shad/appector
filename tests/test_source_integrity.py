@@ -24,6 +24,51 @@ class SourceIntegrityTests(unittest.TestCase):
             }
             self.assertEqual(duplicates, {}, f"Duplicate methods in {node.name}")
 
+    def test_every_blocking_removal_offers_a_cancel_dialog(self):
+        """A confirm handler may block closing only if it opens a Cancel UI.
+
+        Blocking close without a cancellable dialog leaves the user with a
+        modal they can neither stop nor dismiss, which is exactly the trap
+        the non-APT flow had before it got its own progress dialog.
+        """
+        module = ast.parse(
+            (ROOT / "appector" / "ui" / "details_window.py").read_text(
+                encoding="utf-8"
+            )
+        )
+        blocking = []
+        dialog_parents = []
+
+        def walk(node, enclosing=""):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                enclosing = f"{enclosing}.{node.name}" if enclosing else node.name
+            if isinstance(node, ast.Call):
+                func = node.func
+                if (
+                    isinstance(func, ast.Attribute)
+                    and func.attr == "set_can_close"
+                    and node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and node.args[0].value is False
+                ):
+                    blocking.append(enclosing)
+                if isinstance(func, ast.Name) and func.id == "TaskProgressDialog":
+                    dialog_parents.append(enclosing.rsplit(".", 1)[0])
+            for child in ast.iter_child_nodes(node):
+                walk(child, enclosing)
+
+        walk(module)
+        self.assertTrue(blocking, "no removal flow blocks closing any more")
+        for name in blocking:
+            parent = name.rsplit(".", 1)[0]
+            self.assertIn(
+                parent,
+                dialog_parents,
+                f"{name} blocks closing without opening a cancellable dialog",
+            )
+        self.assertIn("show_non_apt_confirm", dialog_parents)
+        self.assertIn("on_apt_simulation_finished", dialog_parents)
+
     def test_helpers_are_not_duplicated_across_modules(self):
         """F16: shared helpers had up to three copies in the codebase.
 

@@ -44,11 +44,15 @@ class TaskProgressDialog(Adw.Dialog):
         self._pending_lines = []
         self._flush_source = None
         self._finished = False
+        self._cancel_requested = False
         self._pulse_source = None
 
         self.set_content_width(640)
         self.set_content_height(380)
-        self.set_can_close(True)
+        # CANCEL-1 (decision 2026-12-06): a running task cannot be closed
+        # away. Close becomes available only in a terminal state, after the
+        # worker has reported what happened.
+        self.set_can_close(False)
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         box.set_margin_top(16)
@@ -103,7 +107,7 @@ class TaskProgressDialog(Adw.Dialog):
 
         self._pulse_source = GLib.timeout_add(120, self._on_pulse)
         self._flush_source = GLib.timeout_add(_FLUSH_INTERVAL_MS, self._on_flush)
-        # Whatever closes the dialog (Close button, ESC, close_window(),
+        # Whatever closes the dialog (Close button, ESC, close(),
         # the parent tearing down), the timer sources must stop with it —
         # otherwise they keep firing forever on a dead dialog.
         self.connect("closed", self._on_closed)
@@ -121,10 +125,15 @@ class TaskProgressDialog(Adw.Dialog):
         return not self._finished
 
     def _on_cancel_clicked(self, _button):
+        if self._finished or self._cancel_requested:
+            return
+        self._cancel_requested = True
+        self._cancel_button.set_sensitive(False)
+        # The dialog stays open on "Cancelling…" until the worker reports a
+        # terminal state; it must never say "Cancelled" while apt is running.
+        self.set_status("Cancelling…")
         if self._cancel_token is not None:
             self._cancel_token.cancel()
-            self.set_status("Cancelling…")
-        self._finish_ui(cancelled=True)
 
     # -- Public API --------------------------------------------------------
 
@@ -168,9 +177,14 @@ class TaskProgressDialog(Adw.Dialog):
         return False
 
     def _on_closed(self, _dialog):
+        if not self._finished:
+            # Something closed the dialog despite can_close(False); stop the
+            # work rather than leave it running unseen.
+            if self._cancel_token is not None:
+                self._cancel_token.cancel()
         self._finish_ui()
 
-    def _finish_ui(self, cancelled=False, success=True):
+    def _finish_ui(self, cancelled=False, success=True, partial=False):
         if self._finished:
             return
         self._finished = True
@@ -182,10 +196,11 @@ class TaskProgressDialog(Adw.Dialog):
             self._flush_source = None
         self._cancel_button.set_visible(False)
         self._close_button.set_visible(True)
+        self.set_can_close(True)
         self._details_expander.set_expanded(True)
         if cancelled:
             self._progress_bar.set_fraction(0.0)
-            self.set_status("Cancelled.")
+            self.set_status("Stopped (partial)." if partial else "Cancelled.")
         else:
             self._progress_bar.set_fraction(1.0 if success else 0.0)
 
@@ -212,6 +227,20 @@ class TaskProgressDialog(Adw.Dialog):
         self.flush_output()
         return False
 
+    def finish_cancelled(self, message="Cancelled.", partial=False):
+        """Finish after a confirmed cancellation (worker reported terminal).
+
+        ``partial`` marks a run where some work completed or failed before
+        the stop took effect; the status then says "Stopped", never
+        "Cancelled", so a partial batch is not mislabelled.
+        """
+        self.flush_output()
+        self._finish_ui(cancelled=True, partial=partial)
+        if message:
+            self.append_output(message)
+            self.flush_output()
+        return False
+
     def finish_results(self, message):
         """Complete with a results summary shown in the details view."""
         self.flush_output()
@@ -220,28 +249,3 @@ class TaskProgressDialog(Adw.Dialog):
         self.append_output(message)
         self.flush_output()
         return False
-
-    # -- compatibility shims for the replaced progress windows -------------
-
-    def start_indeterminate(self, message):
-        """Compat: the dialog always shows an indeterminate pulse."""
-        self.set_status(message)
-
-    def start_pulse(self):
-        """Compat: the dialog pulses itself until finished."""
-
-    def stop_pulse(self):
-        """Compat: `_finish_ui` already stops the pulse."""
-
-    def close_window(self):
-        """Compat: close after finishing the UI (stops both timers)."""
-        self.flush_output()
-        self._finish_ui()
-        self.close()
-
-    def finish_update_results(self, message, success):
-        """Compat for the old updates flow."""
-        if success:
-            self.finish_results(message)
-        else:
-            self.finish_failure(message)
