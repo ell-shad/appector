@@ -499,6 +499,9 @@ class MarkPersistenceTests(unittest.TestCase):
         stub = SimpleNamespace()
         stub.marked_keys = {"APT::vim", "Snap::firefox"}
         stub._state_dir = lambda: MainWindow._state_dir(stub)
+        stub._write_private_json = lambda path, payload: (
+            MainWindow._write_private_json(stub, path, payload)
+        )
         stub.load_marked_keys = lambda: MainWindow.load_marked_keys(stub)
         stub.save_marked_keys = lambda: MainWindow.save_marked_keys(stub)
         return stub
@@ -732,6 +735,67 @@ class ResidualBackupLimitTests(unittest.TestCase):
         self.assertIn("limit is", message)
         rc.assert_not_called()
         backup.assert_not_called()
+
+
+class BackupSymlinkRefusalTests(unittest.TestCase):
+    """BACKUP-1 / D5: the backup writer refuses planted symlinks.
+
+    Phase 0 verified that the `O_EXCL|O_NOFOLLOW` discipline and
+    symlink-refusing parent creation are already present (R1 §3.9's claim
+    was stale; R3 §6.2 correct). These tests pin that discipline so it
+    cannot silently regress.
+    """
+
+    def test_ensure_backup_parents_refuses_planted_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files_dir = root / "files"
+            files_dir.mkdir()
+            outside = root / "outside"
+            outside.mkdir()
+            (files_dir / "etc").symlink_to(outside, target_is_directory=True)
+
+            with self.assertRaises(OSError) as caught:
+                residual._ensure_backup_parents(
+                    files_dir / "etc" / "demo.conf", files_dir
+                )
+            self.assertIn("symlinked directory", str(caught.exception))
+            # Nothing was written through the link.
+            self.assertEqual(list(outside.iterdir()), [])
+
+    def test_ensure_backup_parents_refuses_dangling_symlink(self):
+        # A link whose target does not exist yet is still a link: a later
+        # mkdir or create could retarget it between check and use.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files_dir = root / "files"
+            files_dir.mkdir()
+            (files_dir / "etc").symlink_to(root / "does-not-exist")
+
+            with self.assertRaises(OSError) as caught:
+                residual._ensure_backup_parents(
+                    files_dir / "etc" / "demo.conf", files_dir
+                )
+            self.assertIn("symlinked directory", str(caught.exception))
+
+    def test_purge_backups_symlink_is_refused_before_any_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_root = Path(tmp) / "state"
+            state_root.mkdir(mode=0o700)
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            (state_root / "purge-backups").symlink_to(
+                outside, target_is_directory=True
+            )
+
+            with (
+                patch.object(residual, "state_dir", return_value=state_root),
+                patch("appector.residual._log_action"),
+            ):
+                with self.assertRaises(OSError) as caught:
+                    residual._backup_residual_conffiles(["demo-pkg"])
+            self.assertIn("not private", str(caught.exception))
+            self.assertEqual(list(outside.iterdir()), [])
 
 
 class ManualRemovalSymlinkTests(unittest.TestCase):

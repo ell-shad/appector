@@ -620,5 +620,3 @@ def _log_action(message: str):
     finally:
         if descriptor is not None:
             os.close(descriptor)
-
-
