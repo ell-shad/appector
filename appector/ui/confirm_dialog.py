@@ -9,7 +9,9 @@ One reusable ``ConfirmPlanDialog(Adw.Dialog)`` replaces the text-wall
   dependency cascade comes right after the selection, is expanded by
   default, is never truncated, and is selectable for copying;
 - an exact "files that will be deleted" list for Manual/AppImage items;
-- a risk-badge row from the policy module;
+- a risk section from the policy module: each elevated-risk item's badge
+  with the reason the policy gave, plus a count of items without elevated
+  risk;
 - an async "disk freed" row (spinner while a worker computes it, U2) — the
   estimate never blocks the dialog;
 - the confirm button starts disabled and stays that way while anything is
@@ -138,41 +140,61 @@ class ConfirmPlanDialog(Adw.Dialog):
             body.append(_section_title("Files that will be deleted"))
             body.append(_selectable_list(files_to_delete))
 
-        # 4. Risk badges from the policy module.
+        # 4. Risk badges from the policy module, each with the policy's
+        # reason so the dialog explains a risk instead of only labelling it.
         if risk_rows:
             body.append(_section_title("Risk assessment"))
-            badge_box = Gtk.Box(
-                orientation=Gtk.Orientation.HORIZONTAL, spacing=8
-            )
-            badge_box.set_halign(Gtk.Align.START)
-            badge_box.set_wrap_mode(1)  # GTK_WRAP_WORD if supported
-            shown = 0
-            for row in risk_rows:
-                # Accept both (name, risk) and (name, risk, reason) tuples.
-                if len(row) == 3:
-                    app_name, risk, reason = row
-                else:
-                    app_name, risk = row
-                    reason = ""
+            elevated = []
+            ordinary = 0
+            hidden = 0
+            for app_name, risk, reason in risk_rows:
                 css_class, caption = _RISK_BADGE_CSS.get(risk, ("", risk))
                 if not caption:
+                    ordinary += 1
                     continue
-                badge_text = f"{app_name}: {caption}"
-                badge = Gtk.Label(label=badge_text)
+                if len(elevated) >= 12:
+                    hidden += 1
+                    continue
+                entry = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                badge = Gtk.Label(label=f"{app_name}: {caption}")
+                badge.set_xalign(0.0)
                 badge.add_css_class("pill")
                 if css_class:
                     badge.add_css_class(css_class)
-                # META-1: surface the reason as a tooltip when it's available.
-                if reason and risk in {"high", "blocked"}:
-                    badge.set_tooltip_text(str(reason))
-                badge_box.append(badge)
-                shown += 1
-                if shown >= 12:
-                    break
-            if shown == 0:
-                body.remove(body.get_last_child())
-            else:
+                entry.append(badge)
+                if reason and caption.lower() not in reason.lower():
+                    why = Gtk.Label(label=reason)
+                    why.set_xalign(0.0)
+                    why.set_wrap(True)
+                    why.add_css_class("dim-label")
+                    entry.append(why)
+                elevated.append(entry)
+
+            def _risk_note(text):
+                note = Gtk.Label(label=text)
+                note.set_xalign(0.0)
+                note.set_wrap(True)
+                note.add_css_class("dim-label")
+                body.append(note)
+
+            if elevated:
+                badge_box = Gtk.Box(
+                    orientation=Gtk.Orientation.VERTICAL, spacing=8
+                )
+                badge_box.set_halign(Gtk.Align.START)
+                for entry in elevated:
+                    badge_box.append(entry)
                 body.append(badge_box)
+            if ordinary:
+                _risk_note(
+                    f"{ordinary} item(s) have no elevated removal risk."
+                )
+            if hidden:
+                _risk_note(
+                    f"{hidden} more elevated-risk item(s) are not listed here."
+                )
+            if not elevated and not ordinary and not hidden:
+                body.remove(body.get_last_child())
 
         # 5. Warnings (dependency cascade sizes, etc.).
         if warnings:

@@ -44,8 +44,8 @@ class DebInstallReviewTests(unittest.TestCase):
             self.fail(f"Unexpected command: {command!r}")
 
         return (
-            patch("appector.actions.shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
-            patch("appector.actions._run_command_raw", side_effect=run_command),
+            patch("appector.managers.deb.shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
+            patch("appector.managers.deb._run_command_raw", side_effect=run_command),
         )
 
     def test_review_stages_package_and_includes_metadata_hash_and_simulation(self):
@@ -107,7 +107,7 @@ class DebInstallReviewTests(unittest.TestCase):
         self.assertEqual(error, "")
         self.addCleanup(review.close)
         package.write_bytes(b"changed after review")
-        with patch("appector.actions._maybe_delete_source_file") as trash:
+        with patch("appector.managers.deb._maybe_delete_source_file") as trash:
             result = review.trash_unchanged_sources()
 
         trash.assert_not_called()
@@ -122,7 +122,7 @@ class DebInstallReviewTests(unittest.TestCase):
         self.assertEqual(error, "")
         self.addCleanup(review.close)
         with patch(
-            "appector.actions._maybe_delete_source_file",
+            "appector.managers.deb._maybe_delete_source_file",
             return_value="Moved installation file to Trash after successful installation.",
         ) as trash:
             result = review.trash_unchanged_sources()
@@ -138,7 +138,7 @@ class DebInstallReviewTests(unittest.TestCase):
 
     def test_install_cannot_bypass_review(self):
         package = self._make_package()
-        with patch("appector.actions._run_command_stream") as install:
+        with patch("appector.managers.deb.helper_client.install_deb") as install:
             success, message = actions.install_deb_batch([str(package)])
 
         self.assertFalse(success)
@@ -154,12 +154,12 @@ class DebInstallReviewTests(unittest.TestCase):
         self.assertEqual(error, "")
         self.addCleanup(review.close)
         with (
-            patch("appector.actions.shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
+            patch("appector.managers.deb.shutil.which", side_effect=lambda name: f"/usr/bin/{name}"),
             patch(
-                "appector.actions._run_command_raw",
+                "appector.managers.deb._run_command_raw",
                 return_value=(0, "Inst different-package [1.0]"),
             ),
-            patch("appector.actions._run_command_stream") as install,
+            patch("appector.managers.deb.helper_client.install_deb") as install,
         ):
             success, message = actions.install_deb_batch(
                 review.staged_paths,
@@ -191,13 +191,13 @@ class DebReviewResilienceTests(unittest.TestCase):
 
     def _which(self):
         return patch(
-            "appector.actions.shutil.which",
+            "appector.managers.deb.shutil.which",
             side_effect=lambda name: f"/usr/bin/{name}",
         )
 
     def _field(self):
         return patch(
-            "appector.actions._run_command_raw",
+            "appector.managers.deb._run_command_raw",
             side_effect=lambda command, **kwargs: (
                 (0, "amd64")
                 if command[1:] == ["--print-architecture"]
@@ -243,7 +243,7 @@ class DebReviewResilienceTests(unittest.TestCase):
             self._which(),
             self._field(),
             patch(
-                "appector.actions._run_command_raw",
+                "appector.managers.deb._run_command_raw",
                 side_effect=lambda command, **kwargs: (
                     (0, "amd64")
                     if command[1:] == ["--print-architecture"]
@@ -251,7 +251,7 @@ class DebReviewResilienceTests(unittest.TestCase):
                 ),
             ),
             patch(
-                "appector.actions.helper_client.install_deb",
+                "appector.managers.deb.helper_client.install_deb",
                 return_value=fake,
             ) as install,
         ):
@@ -273,7 +273,7 @@ class DebReviewResilienceTests(unittest.TestCase):
         # silently install different content.
         Path(review.original_paths[0]).write_bytes(b"tampered bytes")
 
-        with self._which(), patch("appector.actions._run_command_stream") as install:
+        with self._which(), patch("appector.managers.deb.helper_client.install_deb") as install:
             success, message = actions.install_deb_batch(
                 review.staged_paths, review=review
             )
@@ -287,7 +287,7 @@ class DebReviewResilienceTests(unittest.TestCase):
         shutil.rmtree(Path(review.staged_paths[0]).parent)
         Path(review.original_paths[0]).unlink()
 
-        with self._which(), patch("appector.actions._run_command_stream") as install:
+        with self._which(), patch("appector.managers.deb.helper_client.install_deb") as install:
             success, message = actions.install_deb_batch(
                 review.staged_paths, review=review
             )

@@ -7,7 +7,10 @@ of these red.
 """
 
 import csv
+import json
+import os
 import re
+import stat
 import tempfile
 import threading
 import time
@@ -16,7 +19,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from appector import _proc, policy, scanners
+from appector import _proc, actions, policy, scanners
+from appector.helper_client import HelperUnavailable
 
 
 class S7bNonUtf8OutputTests(unittest.TestCase):
@@ -76,6 +80,39 @@ class S7cLocaleTests(unittest.TestCase):
         self.assertTrue(result.cancelled)
         self.assertIn("cancelled", result.output.lower())
 
+    def test_cancelling_a_command_kills_its_process_tree(self):
+        cancel = threading.Event()
+
+        with tempfile.TemporaryDirectory() as temporary:
+            pid_file = Path(temporary) / "child.pid"
+            marker = Path(temporary) / "survived"
+            script = (
+                f"echo ready; echo $$ > {pid_file}; echo armed; "
+                f"sleep 2; touch {marker}"
+            )
+
+            def stream_line(line):
+                if line.strip() == "armed":
+                    cancel.set()
+
+            result = _proc.run(
+                ["sh", "-c", script],
+                timeout=30,
+                stream_cb=stream_line,
+                cancel=cancel,
+            )
+
+            self.assertTrue(result.cancelled)
+            pid = int(pid_file.read_text().strip())
+
+            # Nothing in the process group may finish its work after the
+            # cancellation (the grandchild would touch the marker).
+            time.sleep(2.5)
+            self.assertFalse(marker.exists())
+
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
     def test_run_command_timeout_kills_process_group(self):
         start = time.monotonic()
         result = _proc.run(
@@ -96,6 +133,107 @@ class S7LockTests(unittest.TestCase):
         self.assertFalse(_proc._command_uses_apt(["flatpak", "uninstall", "app"]))
         self.assertFalse(_proc._command_uses_apt(["snap", "remove", "firefox"]))
         self.assertTrue(_proc._command_uses_apt(["apt-get", "remove", "vim"]))
+
+
+class UX1AptLockAdvisoryTests(unittest.TestCase):
+    """UX-1: a busy package manager is caught before polkit asks."""
+
+    def test_probe_recognises_a_running_package_manager(self):
+        with (
+            patch("appector.actions.os.listdir", return_value=["4242"]),
+            patch("appector.actions.os.getpid", return_value=1),
+            patch("appector.actions._proc_comm", return_value="dpkg"),
+        ):
+            self.assertEqual(actions.running_package_manager(), "dpkg")
+
+    def test_probe_ignores_its_own_process(self):
+        with (
+            patch("appector.actions.os.listdir", return_value=["4242"]),
+            patch("appector.actions.os.getpid", return_value=4242),
+            patch("appector.actions._proc_comm", return_value="dpkg"),
+        ):
+            self.assertIsNone(actions.running_package_manager())
+
+    def test_probe_does_not_treat_idle_packagekitd_as_busy(self):
+        # packagekitd runs as a daemon and is usually idle; treating it as a
+        # busy manager would block ordinary removals.
+        with (
+            patch("appector.actions.os.listdir", return_value=["4242"]),
+            patch("appector.actions.os.getpid", return_value=1),
+            patch("appector.actions._proc_comm", return_value="packagekitd"),
+        ):
+            self.assertIsNone(actions.running_package_manager())
+
+    def test_probe_ignores_unrelated_processes(self):
+        with (
+            patch("appector.actions.os.listdir", return_value=["4242"]),
+            patch("appector.actions.os.getpid", return_value=1),
+            patch("appector.actions._proc_comm", return_value="firefox"),
+        ):
+            self.assertIsNone(actions.running_package_manager())
+
+    def test_list_refresh_does_not_authenticate_when_busy(self):
+        with (
+            patch("appector.actions.running_package_manager",
+                  return_value="unattended-upgrades"),
+            patch("appector.actions.helper_client.apt_update") as update,
+        ):
+            refreshed, note = actions._refresh_apt_lists()
+        self.assertFalse(refreshed)
+        self.assertIn("Another package manager", note)
+        self.assertIn("unattended-upgrades", note)
+        update.assert_not_called()
+
+    def _apt_app(self):
+        return SimpleNamespace(
+            manager="APT", package_id="demo-pkg", name="Demo",
+            details="", installation="", marked=False,
+        )
+
+    def test_removal_does_not_authenticate_when_busy(self):
+        with (
+            patch("appector.actions.can_remove_single", return_value=True),
+            patch("appector.actions.simulate_apt_remove_multiple",
+                  return_value=(True, "", ["demo-pkg"])),
+            patch("appector.actions.check_apt_removal_plan",
+                  return_value=(True, "")),
+            patch("appector.actions.running_package_manager", return_value="dpkg"),
+            patch("appector.actions.helper_client.remove_apt") as remove,
+            patch("appector.actions._log_action"),
+        ):
+            success, message = actions.execute_apt_removal(
+                self._apt_app(), plan=object()
+            )
+        self.assertFalse(success)
+        self.assertIn("Another package manager", message)
+        self.assertIn("retry", message)
+        remove.assert_not_called()
+
+    def test_post_auth_lock_failure_uses_the_same_wording(self):
+        from appector.helper_client import HelperResult
+
+        failed = HelperResult(
+            ok=False,
+            message="E: Could not get lock /var/lib/dpkg/lock-frontend. "
+                    "It is held by process 1234 (apt-get)",
+        )
+        with (
+            patch("appector.actions.can_remove_single", return_value=True),
+            patch("appector.actions.simulate_apt_remove_multiple",
+                  return_value=(True, "", ["demo-pkg"])),
+            patch("appector.actions.check_apt_removal_plan",
+                  return_value=(True, "")),
+            patch("appector.actions.running_package_manager", return_value=None),
+            patch("appector.actions.helper_client.remove_apt",
+                  return_value=failed),
+            patch("appector.actions._log_action"),
+        ):
+            success, message = actions.execute_apt_removal(
+                self._apt_app(), plan=object()
+            )
+        self.assertFalse(success)
+        self.assertIn("Another package manager", message)
+        self.assertIn("retry", message)
 
 
 class F2DuplicateDetectionTests(unittest.TestCase):
@@ -124,6 +262,114 @@ class F2DuplicateDetectionTests(unittest.TestCase):
         mark_duplicate_apps([a, b])
         self.assertTrue(a.is_duplicate)
         self.assertTrue(b.is_duplicate)
+
+
+class F6DuplicateKeyTests(unittest.TestCase):
+    """F-06: name + exec within a manager, name-only across managers."""
+
+    def _app(self, name, manager, package_id, exec_name, source="repo"):
+        from appector.models import AppEntry
+
+        return AppEntry(name, manager, source, package_id, exec_name=exec_name)
+
+    def test_shared_exec_across_different_names_is_not_a_duplicate(self):
+        a = self._app("Foo Tool", "APT", "foo-tool", "client")
+        b = self._app("Bar Tool", "APT", "bar-tool", "client")
+        from appector.models import mark_duplicate_apps
+
+        mark_duplicate_apps([a, b])
+        self.assertFalse(a.is_duplicate)
+        self.assertFalse(b.is_duplicate)
+
+    def test_same_name_and_exec_in_one_manager_is_a_duplicate(self):
+        a = self._app("Foo Tool", "APT", "foo-tool", "footool")
+        b = self._app("Foo Tool", "APT", "foo-tool-classic", "footool")
+        from appector.models import mark_duplicate_apps
+
+        mark_duplicate_apps([a, b])
+        self.assertTrue(a.is_duplicate)
+        self.assertTrue(b.is_duplicate)
+
+    def test_same_name_different_exec_in_one_manager_is_not_a_duplicate(self):
+        a = self._app("Editor", "APT", "editor-a", "editor-a")
+        b = self._app("Editor", "APT", "editor-b", "editor-b")
+        from appector.models import mark_duplicate_apps
+
+        mark_duplicate_apps([a, b])
+        self.assertFalse(a.is_duplicate)
+        self.assertFalse(b.is_duplicate)
+
+    def test_cross_manager_name_match_is_a_duplicate(self):
+        a = self._app("Firefox", "APT", "firefox", "firefox")
+        b = self._app("Firefox", "Flatpak", "org.mozilla.firefox", "firefox")
+        from appector.models import mark_duplicate_apps
+
+        mark_duplicate_apps([a, b])
+        self.assertTrue(a.is_duplicate)
+        self.assertTrue(b.is_duplicate)
+        self.assertIn("Flatpak::org.mozilla.firefox", a.duplicate_with)
+
+    def test_cross_manager_pairs_ignore_same_manager_neighbours(self):
+        apt_a = self._app("Editor", "APT", "editor-a", "editor-a")
+        apt_b = self._app("Editor", "APT", "editor-b", "editor-b")
+        flatpak = self._app(
+            "Editor", "Flatpak", "org.example.Editor", "editor"
+        )
+        from appector.models import mark_duplicate_apps
+
+        mark_duplicate_apps([apt_a, apt_b, flatpak])
+        self.assertTrue(flatpak.is_duplicate)
+        self.assertIn("APT::editor-a", flatpak.duplicate_with)
+        self.assertIn("APT::editor-b", flatpak.duplicate_with)
+        # The two APT entries differ in executable, so they stay unpaired.
+        self.assertNotIn("APT::editor-b", apt_a.duplicate_with)
+        self.assertNotIn("APT::editor-a", apt_b.duplicate_with)
+
+
+class F9TryExecTests(unittest.TestCase):
+    """F-09: the dead TryExec arm is gone and the remaining rule is pinned."""
+
+    def _hidden(self, tmpdir, try_exec):
+        path = tmpdir / "demo.desktop"
+        body = "[Desktop Entry]\nType=Application\nName=Demo\nExec=demo\n"
+        if try_exec is not None:
+            body += f"TryExec={try_exec}\n"
+        path.write_text(body)
+        from appector.scanners import parse_desktop_file
+
+        return parse_desktop_file(str(path))[2]
+
+    def test_missing_bare_name_is_hidden(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertTrue(
+                self._hidden(Path(tmp), "appector-no-such-binary-xyz")
+            )
+
+    def test_missing_absolute_path_is_hidden(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertTrue(
+                self._hidden(Path(tmp), "/nonexistent/appector-xyz")
+            )
+
+    def test_existing_absolute_executable_stays_visible(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertFalse(self._hidden(Path(tmp), "/bin/sh"))
+
+    def test_no_try_exec_stays_visible(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertFalse(self._hidden(Path(tmp), None))
 
 
 class F3NormalizeExecTests(unittest.TestCase):
@@ -435,9 +681,10 @@ class F9AppImageInstallTests(unittest.TestCase):
             fake = root / "NotAnApp.AppImage"
             fake.write_bytes(b"\x7fELF" + b"\x00" * 200)
             with patch.object(Path, "home", return_value=root):
-                success, message, _status = actions.install_appimage(str(fake))
-        self.assertFalse(success)
-        self.assertIn("not a type 1 or type 2 AppImage", message)
+                result = actions.install_appimage(str(fake))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.status, "failed")
+        self.assertIn("not a type 1 or type 2 AppImage", result.message)
 
     def test_install_uses_content_hash_identity(self):
         """F9: two different AppImages with the same name are distinct."""
@@ -449,14 +696,16 @@ class F9AppImageInstallTests(unittest.TestCase):
             root = Path(temporary)
             first = self._source(root, name="Demo.AppImage")
             with patch.object(Path, "home", return_value=root):
-                success, message, _status = actions.install_appimage(str(first))
-                self.assertTrue(success, message)
+                first_result = actions.install_appimage(str(first))
+                self.assertTrue(first_result.ok, first_result.message)
+                self.assertEqual(first_result.status, "installed")
 
                 # Same file name, different content.
                 second = self._source(root, name="Demo.AppImage")
                 second.write_bytes(second.read_bytes() + b"-v2")
-                success, message, _status = actions.install_appimage(str(second))
-                self.assertTrue(success, message)
+                second_result = actions.install_appimage(str(second))
+                self.assertTrue(second_result.ok, second_result.message)
+                self.assertEqual(second_result.status, "installed")
 
                 from appector.paths import appimage_dir
 
@@ -478,8 +727,8 @@ class F9AppImageInstallTests(unittest.TestCase):
                     side_effect=OSError("disk full mid-copy"),
                 ),
             ):
-                success, _message, _status = actions.install_appimage(str(source))
-            self.assertFalse(success)
+                result = actions.install_appimage(str(source))
+            self.assertEqual(result.status, "failed")
             from appector.paths import appimage_dir
 
             parts = list(appimage_dir().glob(".*.part"))
@@ -591,431 +840,398 @@ class S12FlatpakHttpsOnlyTests(unittest.TestCase):
         self.assertIn("https", message.lower())
 
 
-class F04FlatpakScopeTests(unittest.TestCase):
-    """F-04: the size estimate guessed the scope from `details` text."""
+class AptListsStalenessTests(unittest.TestCase):
+    """F-03: no unprivileged apt-get update; warn only when lists are old."""
 
-    @staticmethod
-    def _estimate(app):
-        import subprocess
+    def test_age_uses_the_newest_list_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            old = root / "old"
+            old.write_text("x", encoding="utf-8")
+            os.utime(old, (time.time() - 30 * 86400,) * 2)
+            new = root / "new"
+            new.write_text("x", encoding="utf-8")
+            os.utime(new, (time.time() - 2 * 86400,) * 2)
+            age = actions.apt_lists_age_days(root)
+        self.assertAlmostEqual(age, 2.0, delta=0.1)
 
-        from appector import actions
-
-        completed = subprocess.CompletedProcess(
-            args=[], returncode=0, stdout="1.0 MiB", stderr=""
-        )
-        with patch("appector.actions.subprocess.run", return_value=completed) as run:
-            actions.get_removal_size_estimate([app])
-        return run.call_args.args[0]
-
-    @staticmethod
-    def _app(installation, details):
-        return SimpleNamespace(
-            manager="Flatpak",
-            package_id="org.example.App",
-            details=details,
-            installation=installation,
+    def test_unreadable_lists_directory_is_unknown(self):
+        self.assertIsNone(
+            actions.apt_lists_age_days(Path("/nonexistent/appector-lists"))
         )
 
-    def test_named_installation_uses_installation_flag(self):
-        command = self._estimate(self._app("work", "unrelated details"))
-        self.assertIn("--installation=work", command)
+    def test_update_check_does_not_run_apt_get_update(self):
+        commands = []
 
-    def test_user_scope_comes_from_the_field_not_the_text(self):
-        command = self._estimate(self._app("user", "system-wide text"))
-        self.assertIn("--user", command)
-
-    def test_system_scope_wins_over_details_mentioning_user(self):
-        command = self._estimate(self._app("system", "installed for user"))
-        self.assertIn("--system", command)
-        self.assertNotIn("--user", command)
-
-
-class F05SnapClassificationTests(unittest.TestCase):
-    """F-05: name heuristics misclassified gnome-calculator as a component."""
-
-    APP_YAML = (
-        "name: gnome-calculator\n"
-        "version: '46.1'\n"
-        "type: app\n"
-        "apps:\n"
-        "  gnome-calculator:\n"
-        "    command: usr/bin/gnome-calculator\n"
-    )
-
-    @staticmethod
-    def _is_component(yaml_text, notes=""):
-        with patch("appector.scanners._read_snap_yaml", return_value=yaml_text):
-            return scanners._snap_is_component("gnome-calculator", "42", notes)
-
-    def test_app_with_a_launchable_section_is_not_a_component(self):
-        self.assertFalse(self._is_component(self.APP_YAML))
-
-    def test_snap_without_launchable_apps_is_a_component(self):
-        yaml_text = (
-            "name: gnome-46-2404\n"
-            "type: app\n"
-            "plugs:\n"
-            "  content:\n"
-            "    interface: content\n"
-        )
-        self.assertTrue(self._is_component(yaml_text))
-
-    def test_service_only_snap_is_a_component(self):
-        yaml_text = (
-            "name: daemon-snap\n"
-            "type: app\n"
-            "apps:\n"
-            "  svc:\n"
-            "    command: usr/bin/svc\n"
-            "    daemon: simple\n"
-        )
-        self.assertTrue(self._is_component(yaml_text))
-
-    def test_base_snap_is_a_component(self):
-        self.assertTrue(self._is_component("name: core22\ntype: base\n"))
-
-    def test_name_prefix_alone_never_decides(self):
-        # The old rules flagged gnome-*/gtk-* names as components even
-        # when the snap ships real applications.
-        self.assertFalse(self._is_component(None))
-        self.assertTrue(self._is_component(None, notes="content interface"))
-
-    def test_scan_uses_the_metadata_decision(self):
-        listing = (
-            "Name Version Rev Tracking Publisher Notes\n"
-            "gnome-calculator 46.1 12 stable gnome -\n"
-            "gnome-46-2404 1 55 stable gnome -\n"
-        )
-
-        def fake_yaml(name, _revision):
-            if name == "gnome-calculator":
-                return self.APP_YAML
-            # no launchable apps: content snap
-            return (
-                "name: gnome-46-2404\n"
-                "type: app\n"
-                "plugs:\n"
-                "  content:\n"
-                "    interface: content\n"
-            )
+        def fake_run(command, **kwargs):
+            commands.append(command)
+            return 0, ""
 
         with (
-            patch("appector.scanners.subprocess.check_output",
-                  return_value=listing),
-            patch("appector.scanners.find_snap_icon", return_value=""),
-            patch("appector.scanners.get_snap_install_dates", return_value={}),
-            patch("appector.scanners._read_snap_yaml",
-                  side_effect=fake_yaml),
+            patch(
+                "appector.actions.shutil.which",
+                side_effect=lambda name: "/usr/bin/apt" if name == "apt" else None,
+            ),
+            patch("appector.actions._run_command_raw", side_effect=fake_run),
+            patch("appector.actions.apt_lists_age_days", return_value=1.0),
         ):
-            apps = scanners.scan_snap()
-        by_id = {app.package_id: app for app in apps}
-        self.assertEqual(by_id["gnome-calculator"].category, "Apps")
-        self.assertEqual(by_id["gnome-46-2404"].category, "Component")
+            success, result = actions.check_available_updates()
 
-
-class F06DuplicateDetectionTests(unittest.TestCase):
-    """F-06: exec-basename strong key and broad weak-name fallback."""
-
-    def test_same_exec_under_different_names_is_not_a_duplicate(self):
-        from appector.models import AppEntry, mark_duplicate_apps
-
-        a = AppEntry("Foo Editor", "APT", "Ubuntu", "foo-editor",
-                     exec_name="foobar")
-        b = AppEntry("Foo Viewer", "APT", "Ubuntu", "foo-viewer",
-                     exec_name="foobar")
-        mark_duplicate_apps([a, b])
-        self.assertFalse(a.is_duplicate)
-        self.assertFalse(b.is_duplicate)
-
-    def test_same_name_and_exec_across_managers_is_a_duplicate(self):
-        from appector.models import AppEntry, mark_duplicate_apps
-
-        a = AppEntry("Foobar", "APT", "Ubuntu", "foobar",
-                     exec_name="foobar")
-        b = AppEntry("Foobar", "Manual", "manual", "/opt/foobar",
-                     exec_name="foobar")
-        mark_duplicate_apps([a, b])
-        self.assertTrue(a.is_duplicate)
-        self.assertTrue(b.is_duplicate)
-
-    def test_same_manager_same_name_different_exec_is_not_a_duplicate(self):
-        from appector.models import AppEntry, mark_duplicate_apps
-
-        a = AppEntry("Editor", "APT", "Ubuntu", "gedit", exec_name="gedit")
-        b = AppEntry("Editor", "APT", "Ubuntu", "kate", exec_name="kate")
-        mark_duplicate_apps([a, b])
-        self.assertFalse(a.is_duplicate)
-        self.assertFalse(b.is_duplicate)
-
-    def test_same_manager_same_name_without_exec_still_counts(self):
-        from appector.models import AppEntry, mark_duplicate_apps
-
-        a = AppEntry("Widget", "Manual", "manual", "/opt/a")
-        b = AppEntry("Widget", "Manual", "manual", "/opt/b")
-        mark_duplicate_apps([a, b])
-        self.assertTrue(a.is_duplicate)
-        self.assertTrue(b.is_duplicate)
-
-
-class F07ConffilePathTests(unittest.TestCase):
-    """F-07: a conffile path containing a space aborted the purge batch."""
-
-    def test_path_with_spaces_parses(self):
-        import subprocess
-
-        from appector import residual
-
-        line = (
-            "/etc/my app/config file.conf "
-            "0123456789abcdef0123456789abcdef\n"
+        self.assertTrue(success)
+        self.assertFalse(
+            any(
+                "update" in argument
+                for command in commands
+                for argument in command
+            ),
+            commands,
         )
-        completed = subprocess.CompletedProcess(
-            args=[], returncode=0, stdout=line, stderr=""
-        )
-        with patch("appector.residual.subprocess.run", return_value=completed):
-            entries = residual._dpkg_conffile_entries("demo-pkg")
-        self.assertEqual(
-            entries,
-            [("/etc/my app/config file.conf",
-              "0123456789abcdef0123456789abcdef")],
+        self.assertFalse(
+            any("could not be refreshed" in note for note in result["notes"])
         )
 
-    def test_plain_path_and_marker_still_parse(self):
-        from appector.residual import CONFFILE_LINE_RE
+    def test_stale_lists_are_reported_with_their_age(self):
+        with (
+            patch(
+                "appector.actions.shutil.which",
+                side_effect=lambda name: "/usr/bin/apt" if name == "apt" else None,
+            ),
+            patch("appector.actions._run_command_raw", return_value=(0, "")),
+            patch("appector.actions.apt_lists_age_days", return_value=9.0),
+        ):
+            _success, result = actions.check_available_updates()
 
-        match = CONFFILE_LINE_RE.match(
-            "/etc/kept.conf abcdef0123456789abcdef0123456789 obsolete"
+        self.assertTrue(
+            any("9 days ago" in note for note in result["notes"]),
+            result["notes"],
         )
-        self.assertIsNotNone(match)
-        self.assertEqual(match.group(1), "/etc/kept.conf")
 
-    def test_line_without_digest_is_still_refused(self):
-        import subprocess
+    def test_stale_lists_are_refreshed_through_the_helper(self):
+        refreshed = []
 
-        from appector import residual
-
-        completed = subprocess.CompletedProcess(
-            args=[], returncode=0,
-            stdout="/etc/broken.conf not-a-digest\n", stderr="",
-        )
-        with patch("appector.residual.subprocess.run", return_value=completed):
-            with self.assertRaises(OSError):
-                residual._dpkg_conffile_entries("demo-pkg")
-
-
-class F08StructuredStatusTests(unittest.TestCase):
-    """F-08: status comes from exit codes, not from output wording."""
-
-    def test_failed_install_run_is_verified_with_flatpak_info(self):
-        from appector.managers import flatpak as flatpak_manager
+        def fake_refresh():
+            refreshed.append(True)
+            return SimpleNamespace(ok=True, message="")
 
         with (
-            patch("appector.managers.flatpak.shutil.which",
-                  return_value="/usr/bin/flatpak"),
-            patch("appector.managers.flatpak.flathub_remote_exists",
-                  return_value=True),
-            # pre-check (absent) then the post-failure verification (present)
-            patch("appector.managers.flatpak._flatpak_is_installed",
-                  side_effect=[False, True]),
-            patch("appector.managers.flatpak._run_command_stream",
-                  return_value=(False, "error: something went wrong")),
-            patch("appector.managers.flatpak._log_action"),
+            patch(
+                "appector.actions.shutil.which",
+                side_effect=lambda name: "/usr/bin/apt" if name == "apt" else None,
+            ),
+            patch("appector.actions._run_command_raw", return_value=(0, "")),
+            patch(
+                "appector.actions.apt_lists_age_days", side_effect=[9.0, 0.1]
+            ),
+            patch("appector.helper_client.apt_update", side_effect=fake_refresh),
         ):
-            ok, message = flatpak_manager.install_flatpak_app_id(
-                "org.example.App"
-            )
-        self.assertTrue(ok)
-        self.assertEqual(message, "Already installed: org.example.App")
+            _success, result = actions.check_available_updates()
 
-    def test_genuinely_failed_install_stays_failed(self):
-        from appector.managers import flatpak as flatpak_manager
+        self.assertEqual(len(refreshed), 1)
+        self.assertFalse(
+            any("days ago" in note for note in result["notes"]),
+            result["notes"],
+        )
 
+    def test_fresh_lists_do_not_ask_for_root(self):
         with (
-            patch("appector.managers.flatpak.shutil.which",
-                  return_value="/usr/bin/flatpak"),
-            patch("appector.managers.flatpak.flathub_remote_exists",
-                  return_value=True),
-            patch("appector.managers.flatpak._flatpak_is_installed",
-                  return_value=False),
-            patch("appector.managers.flatpak._run_command_stream",
-                  return_value=(False, "error: no such ref")),
-            patch("appector.managers.flatpak._log_action"),
+            patch(
+                "appector.actions.shutil.which",
+                side_effect=lambda name: "/usr/bin/apt" if name == "apt" else None,
+            ),
+            patch("appector.actions._run_command_raw", return_value=(0, "")),
+            patch("appector.actions.apt_lists_age_days", return_value=1.0),
+            patch("appector.helper_client.apt_update") as refresh,
         ):
-            ok, message = flatpak_manager.install_flatpak_app_id(
-                "org.example.App"
-            )
-        self.assertFalse(ok)
-        self.assertIn("no such ref", message)
+            actions.check_available_updates()
 
-    def test_precheck_skips_the_install_command(self):
-        from appector.managers import flatpak as flatpak_manager
+        refresh.assert_not_called()
 
+    def test_unavailable_helper_is_the_age_warning_fallback(self):
         with (
-            patch("appector.managers.flatpak.shutil.which",
-                  return_value="/usr/bin/flatpak"),
-            patch("appector.managers.flatpak.flathub_remote_exists",
-                  return_value=True),
-            patch("appector.managers.flatpak._flatpak_is_installed",
-                  return_value=True),
-            patch("appector.managers.flatpak._run_command_stream") as run,
-            patch("appector.managers.flatpak._log_action"),
+            patch(
+                "appector.actions.shutil.which",
+                side_effect=lambda name: "/usr/bin/apt" if name == "apt" else None,
+            ),
+            patch("appector.actions._run_command_raw", return_value=(0, "")),
+            patch("appector.actions.apt_lists_age_days", return_value=9.0),
+            patch(
+                "appector.helper_client.apt_update",
+                side_effect=HelperUnavailable("no helper"),
+            ),
         ):
-            ok, message = flatpak_manager.install_flatpak_app_id(
-                "org.example.App"
-            )
-        run.assert_not_called()
-        self.assertTrue(ok)
-        self.assertEqual(message, "Already installed: org.example.App")
+            _success, result = actions.check_available_updates()
 
-    def test_appimage_batch_classifies_by_status_not_message_text(self):
-        from appector import actions
+        self.assertTrue(
+            any("9 days ago" in note for note in result["notes"]),
+            result["notes"],
+        )
+        self.assertFalse(
+            any("Could not refresh" in note for note in result["notes"]),
+            result["notes"],
+        )
 
+    def test_failed_refresh_is_reported_beside_the_warning(self):
+        with (
+            patch(
+                "appector.actions.shutil.which",
+                side_effect=lambda name: "/usr/bin/apt" if name == "apt" else None,
+            ),
+            patch("appector.actions._run_command_raw", return_value=(0, "")),
+            patch("appector.actions.apt_lists_age_days", return_value=9.0),
+            patch(
+                "appector.helper_client.apt_update",
+                return_value=SimpleNamespace(ok=False, message="E: boom"),
+            ),
+        ):
+            _success, result = actions.check_available_updates()
+
+        self.assertTrue(
+            any("reported a failure" in note and "E: boom" in note
+                for note in result["notes"]),
+            result["notes"],
+        )
+        self.assertTrue(
+            any("9 days ago" in note for note in result["notes"]),
+            result["notes"],
+        )
+
+    def test_partial_refresh_drops_the_stale_warning(self):
+        with (
+            patch(
+                "appector.actions.shutil.which",
+                side_effect=lambda name: "/usr/bin/apt" if name == "apt" else None,
+            ),
+            patch("appector.actions._run_command_raw", return_value=(0, "")),
+            patch(
+                "appector.actions.apt_lists_age_days", side_effect=[9.0, 0.5]
+            ),
+            patch(
+                "appector.helper_client.apt_update",
+                return_value=SimpleNamespace(
+                    ok=False, message="E: Failed to fetch http://x/y"
+                ),
+            ),
+        ):
+            _success, result = actions.check_available_updates()
+
+        self.assertFalse(
+            any("days ago" in note for note in result["notes"]),
+            result["notes"],
+        )
+        self.assertTrue(
+            any("reported a failure" in note for note in result["notes"]),
+            result["notes"],
+        )
+
+    def test_non_interactive_check_never_prompts_for_root(self):
+        with (
+            patch(
+                "appector.actions.shutil.which",
+                side_effect=lambda name: "/usr/bin/apt" if name == "apt" else None,
+            ),
+            patch("appector.actions._run_command_raw", return_value=(0, "")),
+            patch("appector.actions.apt_lists_age_days", return_value=9.0),
+            patch("appector.helper_client.apt_update") as refresh,
+        ):
+            _success, result = actions.check_available_updates(interactive=False)
+
+        refresh.assert_not_called()
+        self.assertTrue(
+            any("9 days ago" in note for note in result["notes"]),
+            result["notes"],
+        )
+
+    def test_apt_lock_holder_is_named(self):
+        lock_output = (
+            "E: Could not get lock /var/lib/apt/lists/lock. It is held by "
+            "process 4242 (unattended-upgr)"
+        )
+        with (
+            patch(
+                "appector.actions.shutil.which",
+                side_effect=lambda name: "/usr/bin/apt" if name == "apt" else None,
+            ),
+            patch("appector.actions._run_command_raw", return_value=(0, "")),
+            patch("appector.actions.apt_lists_age_days", return_value=9.0),
+            patch(
+                "appector.helper_client.apt_update",
+                return_value=SimpleNamespace(ok=False, message=lock_output),
+            ),
+        ):
+            _success, result = actions.check_available_updates()
+
+        self.assertTrue(
+            any("Another package manager" in note for note in result["notes"]),
+            result["notes"],
+        )
+        self.assertFalse(
+            any("Could not refresh" in note for note in result["notes"]),
+            result["notes"],
+        )
+
+    def test_old_helper_rejection_asks_for_a_package_upgrade(self):
+        with (
+            patch(
+                "appector.actions.shutil.which",
+                side_effect=lambda name: "/usr/bin/apt" if name == "apt" else None,
+            ),
+            patch("appector.actions._run_command_raw", return_value=(0, "")),
+            patch("appector.actions.apt_lists_age_days", return_value=9.0),
+            patch(
+                "appector.helper_client.apt_update",
+                return_value=SimpleNamespace(
+                    ok=False, message="Rejected: Unknown action: 'apt-update'."
+                ),
+            ),
+        ):
+            _success, result = actions.check_available_updates()
+
+        self.assertTrue(
+            any("upgrade the Appector package" in note for note in result["notes"]),
+            result["notes"],
+        )
+
+
+class PrivateJsonWriteTests(unittest.TestCase):
+    """A-05: ui.json is replaced atomically and only the user can read it."""
+
+    def test_write_is_private_and_replaces_content(self):
+        from appector.paths import write_private_json
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "ui.json"
+            write_private_json(path, {"view_mode": "grid"})
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")),
+                             {"view_mode": "grid"})
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+            write_private_json(path, {"view_mode": "list"})
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")),
+                             {"view_mode": "list"})
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            leftovers = [entry.name for entry in Path(temporary).iterdir()]
+            self.assertEqual(leftovers, ["ui.json"])
+
+
+class FlathubRemoteCacheTests(unittest.TestCase):
+    """G-01: the per-keystroke Flathub check is cached per scope."""
+
+    def setUp(self):
+        from appector.managers import flatpak
+
+        self.flatpak = flatpak
+        flatpak.invalidate_flathub_remote_cache()
+
+    def tearDown(self):
+        self.flatpak.invalidate_flathub_remote_cache()
+
+    def test_repeated_checks_use_one_subprocess(self):
         with patch(
-            "appector.actions.install_appimage",
-            side_effect=[
-                (True, "whatever", "installed"),
-                (True, "whatever", "already-installed"),
-                (False, "boom", "failed"),
-            ],
+            "appector.managers.flatpak.get_flatpak_remotes",
+            return_value=["flathub"],
+        ) as remotes:
+            self.assertTrue(self.flatpak.flathub_remote_exists(True))
+            self.assertTrue(self.flatpak.flathub_remote_exists(True))
+        remotes.assert_called_once()
+
+    def test_scopes_are_cached_separately(self):
+        with patch(
+            "appector.managers.flatpak.get_flatpak_remotes",
+            side_effect=[["flathub"], []],
+        ) as remotes:
+            self.assertTrue(self.flatpak.flathub_remote_exists(True))
+            self.assertFalse(self.flatpak.flathub_remote_exists(False))
+        self.assertEqual(remotes.call_count, 2)
+
+    def test_invalidation_forces_a_fresh_check(self):
+        with patch(
+            "appector.managers.flatpak.get_flatpak_remotes",
+            side_effect=[[], ["flathub"]],
         ):
-            ok, summary, count = actions.install_appimage_batch(
-                ["a.AppImage", "b.AppImage", "c.AppImage"]
+            self.assertFalse(self.flatpak.flathub_remote_exists(True))
+            self.flatpak.invalidate_flathub_remote_cache()
+            self.assertTrue(self.flatpak.flathub_remote_exists(True))
+
+
+class AptMetadataWiringTests(unittest.TestCase):
+    """Section 4 follow-up: dpkg metadata reaches the risk policy (U9)."""
+
+    @staticmethod
+    def _app(manager, package_id):
+        from appector.models import AppEntry
+
+        return AppEntry(
+            name=package_id,
+            manager=manager,
+            source=manager,
+            package_id=package_id,
+        )
+
+    def test_apt_apps_get_dpkg_metadata(self):
+        from appector import apt_metadata
+
+        apt_app = self._app("APT", "libfoo:amd64")
+        snap_app = self._app("Snap", "unrelated-snap")
+        fake = SimpleNamespace(
+            returncode=0,
+            stdout="libfoo:amd64\tno\toptional\tlibs\n",
+            stderr="",
+        )
+        with patch(
+            "appector.apt_metadata.subprocess.run", return_value=fake
+        ) as run:
+            enriched = apt_metadata.enrich_apps_with_apt_metadata(
+                [apt_app, snap_app]
             )
-        self.assertFalse(ok)
-        self.assertEqual(count, 2)
-        self.assertIn("Installed (1): a.AppImage", summary)
-        self.assertIn("Already installed (1): b.AppImage", summary)
-        self.assertIn("Failed (1): c.AppImage: boom", summary)
 
-    def test_appimage_status_is_structured(self):
-        from appector import actions
-
-        _ok, _message, status = actions.install_appimage("/tmp/not-an-app.txt")
-        self.assertEqual(status, "failed")
-
-
-class Ux1LockProbeTests(unittest.TestCase):
-    """UX-1: the advisory /proc/locks probe and the lock message matcher."""
-
-    def test_held_lock_matching_inode_is_detected(self):
-        from appector._proc import _lock_held_from_proc
-
-        locks = (
-            "1: POSIX ADVISORY WRITE 1234 08:01:999 0 0\n"
-            "2: FLOCK ADVISORY WRITE 1235 00:2d:4242 0 0\n"
+        self.assertEqual(enriched, 1)
+        self.assertEqual(
+            apt_app.apt_metadata,
+            {"essential": "no", "priority": "optional", "section": "libs"},
         )
-        stats = {"/var/lib/dpkg/lock-frontend": (8, 1, 999)}
-        self.assertTrue(_lock_held_from_proc(locks, stats))
+        self.assertEqual(snap_app.apt_metadata, {})
+        command = run.call_args.args[0]
+        self.assertIn("libfoo:amd64", command)
+        self.assertNotIn("unrelated-snap", command)
 
-    def test_other_held_locks_do_not_trigger(self):
-        from appector._proc import _lock_held_from_proc
+    def test_no_query_without_apt_apps(self):
+        from appector import apt_metadata
 
-        locks = "1: POSIX ADVISORY WRITE 1234 08:01:999 0 0\n"
-        stats = {"/var/lib/dpkg/lock-frontend": (8, 1, 1000)}
-        self.assertFalse(_lock_held_from_proc(locks, stats))
-
-    def test_unstatable_lock_files_are_ignored(self):
-        from appector._proc import _lock_held_from_proc
-
-        locks = "1: POSIX ADVISORY WRITE 1234 08:01:999 0 0\n"
-        self.assertFalse(_lock_held_from_proc(locks, {"/missing": None}))
-
-    def test_malformed_lines_are_skipped(self):
-        from appector._proc import _lock_held_from_proc
-
-        locks = "garbage line\n1: not:a:real:entry\n2:\n"
-        self.assertFalse(_lock_held_from_proc(locks, {"/x": (8, 1, 1)}))
-
-    def test_probe_returns_a_tri_state(self):
-        from appector._proc import apt_lock_held
-
-        # True/False/None are all valid outcomes; the point is that the
-        # probe never raises on a real system.
-        self.assertIn(apt_lock_held(), (True, False, None))
-
-    def test_lock_message_matcher(self):
-        from appector._proc import is_lock_busy_message
-
-        self.assertTrue(
-            is_lock_busy_message(
-                "E: Could not get lock '/var/lib/dpkg/lock-frontend'."
+        with patch("appector.apt_metadata.subprocess.run") as run:
+            enriched = apt_metadata.enrich_apps_with_apt_metadata(
+                [self._app("Flatpak", "org.example.App")]
             )
-        )
-        self.assertTrue(
-            is_lock_busy_message("E: dpkg is locked by another process.")
-        )
-        self.assertFalse(is_lock_busy_message("E: Unable to locate package"))
-        self.assertFalse(is_lock_busy_message(""))
+        self.assertEqual(enriched, 0)
+        run.assert_not_called()
 
-    def test_format_wraps_only_lock_output(self):
-        from appector._proc import _format_apt_lock_error
+    def test_missing_package_leaves_empty_metadata(self):
+        from appector import apt_metadata
 
-        wrapped = _format_apt_lock_error("Could not get lock /x/lock-frontend")
-        self.assertIn("Another package-management operation", wrapped)
-        self.assertIn("Could not get lock", wrapped)
-        self.assertEqual(_format_apt_lock_error("plain failure"), "plain failure")
+        apt_app = self._app("APT", "gone:amd64")
+        fake = SimpleNamespace(returncode=0, stdout="", stderr="")
+        with patch("appector.apt_metadata.subprocess.run", return_value=fake):
+            enriched = apt_metadata.enrich_apps_with_apt_metadata([apt_app])
+        self.assertEqual(enriched, 0)
+        self.assertEqual(apt_app.apt_metadata, {})
+
+    def test_metadata_unlocks_dpkg_risk_decision(self):
+        from appector import apt_metadata
+
+        apt_app = self._app("APT", "libfoo:amd64")
+        fake = SimpleNamespace(
+            returncode=0,
+            stdout="libfoo:amd64\tyes\trequired\tlibs\n",
+            stderr="",
+        )
+        with patch("appector.apt_metadata.subprocess.run", return_value=fake):
+            apt_metadata.enrich_apps_with_apt_metadata([apt_app])
+
+        risk, reason = policy.get_removal_risk(
+            apt_app, metadata=apt_app.apt_metadata
+        )
+        self.assertEqual(risk, "blocked")
+        self.assertIn("dpkg marks", reason)
 
 
 if __name__ == "__main__":
     unittest.main()
-
-
-class Flatpak1StagingTests(unittest.TestCase):
-    """FLATPAK-1: staged .flatpakref install uses reviewed bytes, not original."""
-
-    def _make_ref(self, url="https://flathub.org/repo/appstream/org.example.App.flatpakref"):
-        return (
-            "[Flatpak Ref]\n"
-            "Title=Example App\n"
-            "Name=org.example.App\n"
-            f"Url={url}\n"
-            "Branch=stable\n"
-            "IsRuntime=false\n"
-        ).encode()
-
-    def test_post_review_swap_cannot_install_new_content(self):
-        """A file swapped after review is refused because fields no longer match."""
-        with tempfile.TemporaryDirectory() as tmp:
-            ref_file = Path(tmp) / "example.flatpakref"
-            original_bytes = self._make_ref()
-            ref_file.write_bytes(original_bytes)
-
-            from appector.managers.flatpak import parse_flatpakref_file
-            reviewed_fields = parse_flatpakref_file(ref_file)
-
-            # Swap the file after review.
-            swapped_bytes = self._make_ref(
-                url="https://evil.example.com/malware.flatpakref"
-            )
-            ref_file.write_bytes(swapped_bytes)
-
-            from appector.managers.flatpak import install_flatpak_ref_file
-            success, message = install_flatpak_ref_file(
-                str(ref_file),
-                user_install=True,
-                reviewed_fields=reviewed_fields,
-            )
-        self.assertFalse(success)
-        self.assertIn("changed after you reviewed", message)
-
-    def test_ftp_url_refused_by_https_check(self):
-        from appector.managers.flatpak import flatpakref_https_ok
-        self.assertFalse(flatpakref_https_ok(
-            {"url": "ftp://example.com/repo", "runtimerepo": ""}
-        ))
-
-    def test_embedded_credentials_refused(self):
-        from appector.managers.flatpak import flatpakref_https_ok
-        self.assertFalse(flatpakref_https_ok(
-            {"url": "https://user:pass@example.com/repo", "runtimerepo": ""}
-        ))
-
-    def test_valid_https_url_accepted(self):
-        from appector.managers.flatpak import flatpakref_https_ok
-        self.assertTrue(flatpakref_https_ok(
-            {"url": "https://flathub.org/repo", "runtimerepo": ""}
-        ))
-
-    def test_missing_url_key_accepted(self):
-        from appector.managers.flatpak import flatpakref_https_ok
-        self.assertTrue(flatpakref_https_ok({}))

@@ -11,6 +11,7 @@ F7), and APT identities are `name:arch` everywhere (F4, S2).
 
 import configparser
 import gzip
+import logging
 import os
 import re
 import shlex
@@ -26,6 +27,9 @@ from urllib.parse import unquote, urlsplit
 from .models import AppEntry
 from .paths import appimage_dir, legacy_appimage_dir
 from .policy import SNAP_SKIP_NAMES, _base_package_name
+from .snap_meta import classify_snap, read_snap_metadata
+
+logger = logging.getLogger(__name__)
 
 # Per-call timeouts: a hung snapd or flatpak must never freeze the scan.
 SCAN_TIMEOUT = 60
@@ -60,7 +64,6 @@ EXEC_SUBCOMMANDS = {"run", "spread", "launch", "shell"}
 # Shell names whose `-c` argument is itself a command line.
 _EXEC_SHELLS = {"sh", "bash", "dash", "rbash", "zsh"}
 
-FIELD_CODE_RE = re.compile(r"%[a-zA-Z%]")
 ENV_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 
@@ -131,9 +134,12 @@ def _desktop_visible(parser) -> bool:
 
     try_exec = str(entry.get("tryexec", "")).strip()
     if try_exec and not shutil.which(try_exec):
-        # Not on PATH: a TryExec value must resolve to an executable file
-        # itself (a path with a slash, or a name in the working directory)
-        # or the entry is hidden.
+        # Nothing resolved through PATH. A bare name stays hidden; an
+        # absolute/relative path may still be an executable file that PATH
+        # does not contain (F-09 removed the dead `or shutil.which(...)`
+        # arm, which was always true inside this branch).
+        if "/" not in try_exec:
+            return False
         if not (Path(try_exec).is_file() and os.access(try_exec, os.X_OK)):
             return False
 
@@ -241,7 +247,7 @@ def _find_snap_icon_uncached(desktop_dir: Path, snap_name: str) -> str:
                 icon = get_desktop_icon(path)
                 if icon:
                     return icon
-        except Exception:
+        except OSError:  # unreadable directory: try the next pattern
             continue
 
     # Fallback: scan snap desktop entries and match by Exec/content.
@@ -249,7 +255,7 @@ def _find_snap_icon_uncached(desktop_dir: Path, snap_name: str) -> str:
         for path in desktop_dir.glob("*.desktop"):
             try:
                 text = path.read_text(encoding="utf-8", errors="replace")
-            except Exception:
+            except OSError:  # unreadable desktop file: skip it
                 continue
 
             if (
@@ -260,7 +266,7 @@ def _find_snap_icon_uncached(desktop_dir: Path, snap_name: str) -> str:
                 icon = get_desktop_icon(path)
                 if icon:
                     return icon
-    except Exception:
+    except OSError:  # a missing desktop directory is not an error
         pass
 
     return ""
@@ -273,7 +279,7 @@ def get_desktop_icon(path) -> str:
                 line = raw.strip()
                 if line.startswith("Icon="):
                     return line.split("=", 1)[1].strip()
-    except Exception:
+    except OSError:  # an unreadable desktop file has no icon
         pass
     return ""
 
@@ -381,9 +387,6 @@ def get_package_owners(paths) -> dict[str, str]:
             owners[path] = package
     return owners
 
-
-def get_package_owner(path: str) -> str | None:
-    return get_package_owners([path]).get(str(path))
 
 
 # ------------------------------------------------------------
@@ -543,7 +546,7 @@ def get_apt_install_dates(package_ids=None) -> dict[str, str]:
                 if line.startswith("Start-Date:"):
                     try:
                         current_date = line.split(":", 1)[1].strip().split()[0]
-                    except Exception:
+                    except (IndexError, ValueError):  # malformed Start-Date line
                         current_date = None
 
                 elif line.startswith(("Install:", "Upgrade:")) and current_date:
@@ -625,13 +628,17 @@ def get_apt_source_map(package_names: list[str]) -> dict[str, str]:
 
         apt_pkg.init()
         cache = apt_pkg.Cache()
-    except Exception:
+    except (ImportError, OSError, SystemError) as error:
+        logger.warning(
+            "python-apt is unavailable; APT install sources will be incomplete: %s",
+            error,
+        )
         return source_map
 
     for package_name in package_names:
         try:
             pkg = cache[package_name]
-        except Exception:
+        except KeyError:  # the package is not in this cache snapshot
             continue
 
         current_version = getattr(pkg, "current_ver", None)
@@ -644,7 +651,7 @@ def get_apt_source_map(package_names: list[str]) -> dict[str, str]:
 
         try:
             file_list = current_version.file_list
-        except Exception:
+        except AttributeError:  # a version without file metadata
             file_list = []
 
         for entry in file_list:
@@ -655,7 +662,7 @@ def get_apt_source_map(package_names: list[str]) -> dict[str, str]:
                 origin = getattr(file_item, "origin", "") or ""
                 site = getattr(file_item, "site", "") or ""
                 index_label = getattr(file_item, "label", "") or ""
-            except Exception:
+            except (IndexError, TypeError):  # unexpected entry shape
                 continue
 
             if filename == "/var/lib/dpkg/status":
@@ -860,7 +867,7 @@ def scan_apt() -> list[AppEntry]:
 
         try:
             entries = sorted(os.listdir(directory), key=str.lower)
-        except Exception:
+        except OSError:  # unreadable desktop directory
             continue
 
         desktop_files = [name for name in entries if name.endswith(".desktop")]
@@ -964,7 +971,8 @@ def get_snap_install_dates(revisions: dict[str, str]) -> dict[str, str]:
                 timeout=SCAN_TIMEOUT,
                 env=_dpkg_env(),
             )
-        except Exception:
+        except (OSError, subprocess.SubprocessError):
+            # `snap changes` is optional history; fall back to file mtimes.
             continue
 
         for line in out.splitlines():
@@ -1003,7 +1011,7 @@ def get_snap_install_dates(revisions: dict[str, str]) -> dict[str, str]:
                 if exact_file.exists():
                     try:
                         timestamps.append(exact_file.stat().st_mtime)
-                    except Exception:
+                    except OSError:  # the revision file vanished
                         pass
 
             # Also check other revisions and use the earliest timestamp.
@@ -1011,9 +1019,9 @@ def get_snap_install_dates(revisions: dict[str, str]) -> dict[str, str]:
                 for path in snap_dir.glob(f"{snap_name}_*.snap"):
                     try:
                         timestamps.append(path.stat().st_mtime)
-                    except Exception:
+                    except OSError:  # the revision file vanished
                         continue
-            except Exception:
+            except OSError:
                 pass
 
             if timestamps:
@@ -1021,78 +1029,6 @@ def get_snap_install_dates(revisions: dict[str, str]) -> dict[str, str]:
                 dates[snap_name] = datetime.fromtimestamp(earliest).date().isoformat()
 
     return dates
-
-
-def _read_snap_yaml(name: str, revision: str) -> str | None:
-    """F-05: read the installed snap's own snap.yaml, when it is mounted."""
-    for base in (Path("/snap"), Path("/var/lib/snapd/snap")):
-        path = base / name / str(revision) / "meta" / "snap.yaml"
-        try:
-            return path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-    return None
-
-
-def _snap_yaml_metadata(text: str) -> dict:
-    """Structural read of snap.yaml without a YAML dependency.
-
-    Returns ``{"type", "apps", "daemon_apps"}``. Top-level keys are
-    unindented; under ``apps:`` the first indentation level names an app
-    and the next level deeper are that app's keys — snap.yaml is
-    machine-written with two-space indentation, but the section indent is
-    detected rather than assumed.
-    """
-    meta = {"type": "", "apps": 0, "daemon_apps": 0}
-    section = None
-    section_indent = None
-    for raw in text.splitlines():
-        if not raw.strip() or raw.lstrip().startswith("#"):
-            continue
-        indent = len(raw) - len(raw.lstrip())
-        line = raw.strip()
-        if indent == 0:
-            key, _, value = line.partition(":")
-            key = key.strip()
-            if key == "type":
-                meta["type"] = value.strip().lower()
-            section = "apps" if key == "apps" else None
-            section_indent = None
-            continue
-        if section != "apps":
-            continue
-        if section_indent is None:
-            section_indent = indent
-        if indent == section_indent:
-            meta["apps"] += 1
-        elif line.partition(":")[0].strip() == "daemon":
-            meta["daemon_apps"] += 1
-    return meta
-
-
-def _snap_is_component(name: str, revision: str, notes: str) -> bool:
-    """F-05: classify from snap.yaml metadata, not from the snap's name.
-
-    The old name rules (``gnome-``/``gtk-`` prefixes, ``-ffmpeg``/
-    ``-platform`` suffixes) classified real apps such as gnome-calculator
-    and gnome-text-editor as components. The metadata decides: a base/
-    runtime/kernel/gadget snap, a snap with nothing launchable, or a snap
-    whose apps are all daemons is a component; everything else is an app.
-    When the snap is not mounted (no metadata), snapd's own notes column
-    is the fallback — never the name.
-    """
-    text = _read_snap_yaml(name, revision)
-    if text is not None:
-        meta = _snap_yaml_metadata(text)
-        if meta["type"] in {"base", "runtime", "kernel", "gadget"}:
-            return True
-        if meta["apps"] == 0:
-            return True
-        if meta["daemon_apps"] == meta["apps"]:
-            return True
-        return False
-    lowered = notes.lower()
-    return "content" in lowered or "daemon" in lowered
 
 
 def scan_snap() -> list[AppEntry]:
@@ -1139,7 +1075,14 @@ def scan_snap() -> list[AppEntry]:
             continue
 
         revisions[name] = revision
-        component_snap = _snap_is_component(name, revision, notes)
+
+        # F-05: snap.yaml decides what a snap is. Name prefixes used to do
+        # this and misclassified real apps (`gnome-calculator`) as
+        # components; unknown metadata now keeps the snap visible instead.
+        metadata = read_snap_metadata(name)
+        category, is_gui_app, details = classify_snap(metadata)
+        if category == "Component" and notes:
+            details = f"{details}; notes: {notes}"
 
         icon = find_snap_icon(name)
 
@@ -1151,13 +1094,9 @@ def scan_snap() -> list[AppEntry]:
                 package_id=name,
                 version=version,
                 installed_at=None,
-                category="Component" if component_snap else "Apps",
-                is_gui_app=not component_snap,
-                details=(
-                    f"Snap component; notes: {notes or 'none'}"
-                    if component_snap
-                    else "Detected from snap list"
-                ),
+                category=category,
+                is_gui_app=is_gui_app,
+                details=details,
                 icon=icon,
                 exec_name=name.lower(),
             )
@@ -1223,7 +1162,7 @@ def find_flatpak_install_date(app_id: str, installation: str) -> str | None:
     for path in expanded_candidates:
         try:
             timestamps.append(path.stat().st_mtime)
-        except Exception:
+        except OSError:
             continue
 
     if not timestamps:
@@ -1444,7 +1383,7 @@ def scan_appimage() -> list[AppEntry]:
                 try:
                     st = path.stat()
                     installed_at = datetime.fromtimestamp(st.st_mtime).date().isoformat()
-                except Exception:
+                except OSError:  # unreadable file: leave the date unknown
                     installed_at = None
 
                 if any(app.package_id == str(path) for app in apps):
@@ -1468,7 +1407,7 @@ def scan_appimage() -> list[AppEntry]:
                         exec_name=exec_name,
                     )
                 )
-        except Exception:
+        except OSError:  # unreadable search directory
             continue
 
     return apps
@@ -1774,6 +1713,7 @@ def _run_one_scanner(source: str, tool: str | None, scanner):
         apps = scanner() or []
         return source, apps, (source, "ok", f"{len(apps)} item(s)")
     except Exception as error:  # a failing source must not abort the scan
+        logger.warning("Scanner for %s failed: %s", source, error)
         return source, [], (source, "failed", str(error))
 
 

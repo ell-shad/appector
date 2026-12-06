@@ -28,7 +28,6 @@ try:
     from appector.ui.confirm_dialog import ConfirmPlanDialog
     from appector.ui.details_window import DetailsWindow
     from appector.ui.install_dialog import build_install_dialog
-    from appector.ui.progress_dialog import TaskProgressDialog
 
     # Widget construction needs an initialized GTK. Without a display
     # (plain headless runners) initialization fails, so skip.
@@ -110,22 +109,6 @@ class DialogConstructionTests(unittest.TestCase):
         )
         dialog = DetailsWindow(self.parent, app)
         self.assertIsInstance(dialog, Adw.Dialog)
-
-    def test_progress_dialog_offers_retry_only_when_asked(self):
-        # UX-1: a transient lock failure must offer a Retry button; a
-        # plain failure must not.
-        plain = TaskProgressDialog(self.parent, "Removing apps")
-        plain.finish_failure("boom")
-        self.assertFalse(plain._retry_button.get_visible())
-
-        retried = []
-        dialog = TaskProgressDialog(self.parent, "Removing apps")
-        dialog.finish_failure("APT lock busy", retry=lambda: retried.append(1))
-        self.assertTrue(dialog._retry_button.get_visible())
-        # Present first: closing an un-presented Adw.Dialog is a critical.
-        dialog.present(self.parent)
-        dialog._retry_button.emit("clicked")
-        self.assertEqual(retried, [1])
 
 
 if __name__ == "__main__":

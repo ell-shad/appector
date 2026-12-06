@@ -98,6 +98,20 @@
     </defaults>
   </action>
 
+  <action id="com.appector.appector.apt-update">
+    <description>Refresh the APT package lists</description>
+    <description xml:lang="de">APT-Paketlisten aktualisieren</description>
+    <message>Appector needs root rights to refresh the APT package lists, so the update check uses current package data.</message>
+    <message xml:lang="de">Appector benötigt Root-Rechte, um die APT-Paketlisten zu aktualisieren, damit die Update-Prüfung aktuelle Paketdaten verwendet.</message>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">apt-update</annotate>
+    <defaults>
+      <allow_any>auth_admin_keep</allow_any>
+      <allow_inactive>auth_admin_keep</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
   <action id="com.appector.appector.apt-upgrade">
     <description>Upgrade APT packages</description>
     <description xml:lang="de">APT-Pakete aktualisieren</description>
@@ -105,6 +119,20 @@
     <message xml:lang="de">Appector benötigt Root-Rechte, um die ausgewählten APT-Aktualisierungen zu installieren. Aktualisierungen dürfen keine Pakete entfernen.</message>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">apt-upgrade</annotate>
+    <defaults>
+      <allow_any>auth_admin_keep</allow_any>
+      <allow_inactive>auth_admin_keep</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
+  <action id="com.appector.appector.install-flatpak-ref">
+    <description>Install a reviewed system Flatpak reference</description>
+    <description xml:lang="de">Geprüfte systemweite Flatpak-Referenz installieren</description>
+    <message>Appector needs to install the reviewed Flatpak reference file as root. The helper copied the file and checked its SHA-256 before installing the root-owned copy.</message>
+    <message xml:lang="de">Appector muss die geprüfte Flatpak-Referenzdatei als Root installieren. Der Helper hat die Datei kopiert und ihre SHA-256-Prüfsumme geprüft, bevor er die Root-eigene Kopie installiert hat.</message>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">install-flatpak-ref</annotate>
     <defaults>
       <allow_any>auth_admin_keep</allow_any>
       <allow_inactive>auth_admin_keep</allow_inactive>

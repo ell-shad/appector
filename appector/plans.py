@@ -44,9 +44,6 @@ class Plan:
         )
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
-    def same_identity(self, other: "Plan") -> bool:
-        return isinstance(other, Plan) and other.plan_hash == self.plan_hash
-
 
 def removal_grew(planned: Iterable[str], actual: Iterable[str]) -> list[str]:
     """Packages in the re-simulation that the confirmed plan did not contain."""

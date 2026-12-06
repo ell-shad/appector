@@ -22,7 +22,6 @@ class AppectorApp(Adw.Application):
         quit_action.connect("activate", self._on_quit)
         self.add_action(quit_action)
 
-
     def _on_quit(self, *_args):
         self.quit()
 

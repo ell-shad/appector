@@ -1,5 +1,6 @@
 import io
 import json
+import subprocess
 import unittest
 from urllib.error import HTTPError
 from unittest.mock import patch
@@ -27,16 +28,26 @@ class DebianVersionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _is_newer("1.0; touch /tmp/not-run", "0.9")
 
-    def test_in_process_comparator_is_used_when_dpkg_is_unavailable(self):
-        with patch(
-            "appector.updater.subprocess.run",
-            side_effect=[
-                OSError("dpkg missing"),
-                OSError("dpkg missing"),
-                OSError("dpkg missing"),
-            ],
-        ):
-            self.assertTrue(_is_newer("1.10", "1.9"))
+
+class DpkgFallbackTests(unittest.TestCase):
+    """A-06: update checks work without dpkg, and say so at WARNING."""
+
+    def test_missing_dpkg_falls_back_to_the_in_process_comparator(self):
+        with patch("appector.updater.subprocess.run", side_effect=FileNotFoundError):
+            with self.assertLogs("appector.updater", level="WARNING") as logs:
+                self.assertTrue(_is_newer("1:1.0", "2.0"))
+                self.assertTrue(_is_newer("1.0+git1", "1.0"))
+                self.assertFalse(_is_newer("1.0~beta1", "1.0"))
+                self.assertFalse(_is_newer("1.0-1", "1.0-2"))
+        self.assertTrue(
+            any("dpkg is not available" in line for line in logs.output)
+        )
+
+    def test_other_dpkg_failures_still_fail_loudly(self):
+        failure = subprocess.TimeoutExpired(["dpkg"], 5)
+        with patch("appector.updater.subprocess.run", side_effect=failure):
+            with self.assertRaisesRegex(RuntimeError, "Could not validate"):
+                _is_newer("1.0", "0.9")
 
 
 class ReleaseCheckTests(unittest.TestCase):

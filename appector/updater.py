@@ -1,4 +1,5 @@
 import json
+import logging
 import re
 import subprocess
 from urllib.error import HTTPError, URLError
@@ -7,6 +8,8 @@ from urllib.request import Request, urlopen
 
 from .models import compare_debian_versions
 
+
+logger = logging.getLogger(__name__)
 
 RELEASE_REPOSITORY = "ell-shad/appector"
 LATEST_RELEASE_URL = (
@@ -28,9 +31,16 @@ def _debian_version(version):
             timeout=5,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        # dpkg is optional for the comparison fallback.
+    except FileNotFoundError:
+        # dpkg is the authority when it exists, but update checks must still
+        # work on hosts without it (a source checkout, a non-Debian machine).
+        # The shape check above is the only gate then, so say which one ran.
+        logger.warning(
+            "dpkg is not available; validating the release version by shape only."
+        )
         return version
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise RuntimeError(f"Could not validate the release version: {error}") from error
     if result.returncode != 0:
         raise ValueError("GitHub release version is not a valid Debian package version.")
     return version
@@ -47,10 +57,16 @@ def _is_newer(latest, current):
             timeout=5,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        # Graceful fallback when dpkg is unavailable.  The in-process
-        # comparator follows Debian's epoch/upstream/revision rules.
+    except FileNotFoundError:
+        # The in-tree comparator follows dpkg's algorithm, so a missing dpkg
+        # degrades ordering to that implementation instead of failing the
+        # check.
+        logger.warning(
+            "dpkg is not available; comparing release versions in-process."
+        )
         return compare_debian_versions(latest_version, current_version) > 0
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise RuntimeError(f"Could not compare Debian package versions: {error}") from error
     if result.returncode not in (0, 1):
         raise RuntimeError("dpkg could not compare the application versions.")
     return result.returncode == 0

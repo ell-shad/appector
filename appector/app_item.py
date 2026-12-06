@@ -27,10 +27,7 @@ class AppItem(GObject.Object):
 
     def __init__(self, app: AppEntry):
         super().__init__()
-        self.sync_from_app(app)
 
-    def sync_from_app(self, app: AppEntry):
-        """Update this wrapper in place when the underlying scan entry changes."""
         self.name = app.name
         self.manager = app.manager
         self.source = app.source

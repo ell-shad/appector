@@ -102,10 +102,3 @@ def write_app_export(path, apps, file_format="csv", only_visible_of=None) -> int
             except OSError:
                 pass
     return len(rows)
-
-
-def export_summary(count: int, file_format: str, path) -> str:
-    format_name = file_format.upper()
-    return (
-        f"Exported {count} installed app(s) as {format_name} to:\n{path}"
-    )
