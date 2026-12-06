@@ -14,13 +14,15 @@ therefore cannot see pre-releases.
 
 ### Added
 
-- Cancellation infrastructure for running operations: a per-operation state
-  machine that never reports "cancelled" before the worker stops, a helper
-  cancel message that stops apt between package operations (SIGTERM to apt
-  only, so dpkg finishes its current package), a client-side backstop that
-  stops the privileged helper if it does not answer within 15 seconds, and a
-  compatibility handshake for helpers installed before this protocol. The
-  window and batch checkpoints that use it are still being wired.
+- Cancelling a running operation: the progress dialog stays on
+  "Cancelling…" until the worker reports a terminal state, cannot be closed
+  while work runs, and batch removal/available updates pass a cancel token
+  down to the privileged helper. A helper cancel message stops apt between
+  package operations (SIGTERM to apt only, so dpkg finishes its current
+  package) and reports a terminal `cancelled`; the client stops the helper
+  group if it does not answer within 15 seconds, with a `dpkg --configure -a`
+  hint. A per-operation state machine records partial work separately from
+  cancellation.
 - The table can show an optional Installed column, toggled from the View
   menu and remembered in `ui.json`.
 - The primary menu has a Quit item backed by an application action.

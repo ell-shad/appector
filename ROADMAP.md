@@ -179,21 +179,26 @@ Turn three reviews into one tracked backlog; no product code changes.
 
 **2a. Cancellation end-to-end — CANCEL-1** (R1 §3.1, R2 4.1, R3 S-02)
 
-- [ ] Thread the token through the full chain: dialog → worker → operation orchestrator →
+- [x] Thread the token through the full chain: dialog → worker → operation orchestrator →
       `_proc.run(cancel=...)` → process group (`start_new_session` + `killpg`, escalate to
-      `SIGKILL` after grace).
-- [ ] Add a `cancel` message to the helper protocol; helper kills its own apt/dpkg group and
-      reports a terminal `cancelled` status.
-- [ ] Enforce the helper-client deadline (`HELPER_TIMEOUT` is defined but unused) and accept a
-      cancel event that kills the pkexec/helper process group.
-- [ ] Manager-specific interruption rules: **disable/defer cancellation inside unsafe dpkg
-      critical sections**; cancellation checkpoints between batch items.
-- [ ] State machine per R2 §5: `preparing → awaiting-confirmation → running → cancelling →
+      `SIGKILL` after grace). Done for batch removal and available updates; in-process items
+      check the token between items and the privileged helper gets it through the protocol.
+- [x] Add a `cancel` message to the helper protocol; helper stops its own apt and reports a
+      terminal `cancelled` status. For APT the helper signals apt alone so dpkg finishes the
+      current package and apt stops before the next one (ADR-0004, decision 2026-12-06).
+- [x] Enforce the helper-client deadline (`HELPER_TIMEOUT` is defined but unused) and accept a
+      cancel event that kills the pkexec/helper process group after a 15 s grace.
+- [x] Manager-specific interruption rules: **disable/defer cancellation inside unsafe dpkg
+      critical sections** (apt is stopped between packages, never mid-transaction); cancellation
+      checkpoints between batch items.
+- [x] State machine per R2 §5: `preparing → awaiting-confirmation → running → cancelling →
       partially-completed / succeeded / failed`. Dialog shows "Cancelling…" until the worker
       reports a terminal outcome; never claim "Cancelled" early.
 - [ ] Batch summaries list completed / failed / not-started separately (partial ≠ cancelled).
-- [ ] Close vs Cancel semantics distinct: closing a dialog cannot silently leave a task running.
-- [ ] Post-cancel recovery hint (e.g. `dpkg --configure -a` via helper) instead of silent idle.
+- [x] Close vs Cancel semantics distinct: the progress dialog cannot be closed while the task
+      runs (ESC/header close disabled), and a forced close cancels the token instead of orphaning
+      the task.
+- [x] Post-cancel recovery hint (e.g. `dpkg --configure -a` via helper) instead of silent idle.
 - [x] Tests: fake long-running command asserting the child actually dies; deadline test for a
       stalled helper. `S7cLocaleTests.test_cancelling_a_command_kills_its_process_tree` proves the
       whole group dies (the grandchild's marker file never appears), and `HelperDeadlineTests`
@@ -453,11 +458,11 @@ Release gate Phase 8 DOC-1 + acceptance checklist (below)
 ## 6. Acceptance criteria (merged from R2 §8 + R1/R3 recommendations)
 
 **Cancellation**
-- [ ] Token reaches worker + process execution layer; helper enforces a deadline.
-- [ ] No "Cancelled" shown until the worker reports a terminal state ("Cancelling…" in between).
-- [ ] Cancellation disabled/deferred during unsafe dpkg critical sections.
+- [x] Token reaches worker + process execution layer; helper enforces a deadline.
+- [x] No "Cancelled" shown until the worker reports a terminal state ("Cancelling…" in between).
+- [x] Cancellation disabled/deferred during unsafe dpkg critical sections.
 - [ ] Batch summary lists completed / failed / not-started accurately.
-- [ ] Closing a dialog never silently leaves a destructive task running.
+- [x] Closing a dialog never silently leaves a destructive task running.
 
 **APT metadata safety**
 - [x] Batched metadata query keyed by `name:architecture`.

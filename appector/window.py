@@ -1098,17 +1098,23 @@ class MainWindow(Adw.ApplicationWindow):
         success, message = execute_available_updates(
             updates,
             output_callback=output_callback,
+            cancel=self._updates_cancel.event,
         )
         GLib.idle_add(
             self.on_available_updates_finished,
             success,
             message,
             progress_dialog,
+            self._updates_cancel.cancelled,
         )
 
-    def on_available_updates_finished(self, success, message, progress_dialog):
+    def on_available_updates_finished(
+        self, success, message, progress_dialog, cancelled=False
+    ):
         if progress_dialog:
-            if success:
+            if cancelled:
+                progress_dialog.finish_cancelled(message)
+            elif success:
                 progress_dialog.finish_results(message)
             else:
                 progress_dialog.finish_failure(message)
@@ -5512,6 +5518,7 @@ class MainWindow(Adw.ApplicationWindow):
             progress_callback=progress_callback,
             purge=purge,
             apt_plan=apt_plan,
+            cancel=self._batch_cancel.event,
         )
 
         GLib.idle_add(self.on_batch_finished, results, summary)
@@ -5547,6 +5554,12 @@ class MainWindow(Adw.ApplicationWindow):
                 self.install_progress_dialog.append_output(detailed)
 
         self.reload()
+
+        if self._batch_cancel.cancelled and self.install_progress_dialog:
+            # A stop the worker confirmed: some items may have completed and
+            # some failed, so this is never plain "Cancelled" when work ran.
+            self.install_progress_dialog.finish_cancelled(summary)
+            return False
 
         if failed_count == 0:
             if self.install_progress_dialog:

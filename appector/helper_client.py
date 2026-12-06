@@ -491,13 +491,15 @@ def install_deb(files, output_callback=None) -> HelperResult:
     )
 
 
-def remove_apt(packages, plan, purge=False, output_callback=None) -> HelperResult:
+def remove_apt(packages, plan, purge=False, output_callback=None,
+               cancel=None) -> HelperResult:
     return run_helper(
         "remove-apt",
         packages=packages,
         plan=plan,
         purge=purge,
         output_callback=output_callback,
+        cancel=cancel,
     )
 
 
@@ -512,21 +514,31 @@ def purge_residual(packages, plan, skip_unreadable_backup=False,
     )
 
 
-def remove_snap(packages, output_callback=None) -> HelperResult:
-    return run_helper("remove-snap", packages=packages, output_callback=output_callback)
+def remove_snap(packages, output_callback=None, cancel=None) -> HelperResult:
+    return run_helper(
+        "remove-snap",
+        packages=packages,
+        output_callback=output_callback,
+        cancel=cancel,
+    )
 
 
-def remove_flatpak_system(packages, installation=None, output_callback=None) -> HelperResult:
+def remove_flatpak_system(packages, installation=None, output_callback=None,
+                          cancel=None) -> HelperResult:
     return run_helper(
         "remove-flatpak-system",
         packages=packages,
         installation=installation,
         output_callback=output_callback,
+        cancel=cancel,
     )
 
 
-def apt_autoremove(plan, output_callback=None) -> HelperResult:
-    return run_helper("apt-autoremove", plan=plan, output_callback=output_callback)
+def apt_autoremove(plan, output_callback=None, cancel=None) -> HelperResult:
+    return run_helper(
+        "apt-autoremove", plan=plan, output_callback=output_callback,
+        cancel=cancel,
+    )
 
 
 def apt_update(output_callback=None) -> HelperResult:
@@ -534,13 +546,15 @@ def apt_update(output_callback=None) -> HelperResult:
     return run_helper("apt-update", output_callback=output_callback)
 
 
-def apt_upgrade(packages, plan, output_callback=None) -> HelperResult:
+def apt_upgrade(packages, plan, output_callback=None, cancel=None) -> HelperResult:
     return run_helper(
-        "apt-upgrade", packages=packages, plan=plan, output_callback=output_callback
+        "apt-upgrade", packages=packages, plan=plan,
+        output_callback=output_callback, cancel=cancel,
     )
 
 
-def flatpak_update_system(packages, output_callback=None) -> HelperResult:
+def flatpak_update_system(packages, output_callback=None, cancel=None) -> HelperResult:
     return run_helper(
-        "flatpak-update-system", packages=packages, output_callback=output_callback
+        "flatpak-update-system", packages=packages,
+        output_callback=output_callback, cancel=cancel,
     )
