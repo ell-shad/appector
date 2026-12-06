@@ -24,6 +24,45 @@ class SourceIntegrityTests(unittest.TestCase):
             }
             self.assertEqual(duplicates, {}, f"Duplicate methods in {node.name}")
 
+    def test_only_the_cancellable_removal_blocks_closing_the_details_card(self):
+        """Non-APT removals have no Cancel button, so they must stay closable.
+
+        Blocking close there leaves the user with a modal they can neither
+        cancel nor dismiss. The APT flow opens a cancellable progress dialog
+        first, so only its confirm handler may set can_close to False.
+        """
+        module = ast.parse(
+            (ROOT / "appector" / "ui" / "details_window.py").read_text(
+                encoding="utf-8"
+            )
+        )
+        blocking = []
+
+        def walk(node, enclosing=""):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                enclosing = f"{enclosing}.{node.name}" if enclosing else node.name
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "set_can_close"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and node.args[0].value is False
+            ):
+                blocking.append(enclosing)
+            for child in ast.iter_child_nodes(node):
+                walk(child, enclosing)
+
+        walk(module)
+        self.assertFalse(
+            [name for name in blocking if name.startswith("show_non_apt_confirm")],
+            "the non-APT removal blocks closing but has no Cancel button",
+        )
+        self.assertTrue(
+            [name for name in blocking if name.startswith("on_apt_simulation_finished")],
+            "the APT removal should block closing while its cancellable dialog runs",
+        )
+
     def test_helpers_are_not_duplicated_across_modules(self):
         """F16: shared helpers had up to three copies in the codebase.
 

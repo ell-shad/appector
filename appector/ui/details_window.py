@@ -308,9 +308,9 @@ class DetailsWindow(DetailsCard):
 
         def on_confirm():
             self._removal_in_progress = True
-            # The card cannot be dismissed while its removal runs; its
-            # progress dialog cancels first.
-            self.set_can_close(False)
+            # Only the APT flow blocks closing: it has a cancellable progress
+            # dialog. This flow has no Cancel button, so blocking close here
+            # would trap the user with no way to stop or dismiss it.
             if self.remove_button:
                 self.remove_button.set_sensitive(False)
             run_async(
