@@ -56,7 +56,15 @@ therefore cannot see pre-releases.
   (never "Cancelled."), that no "Removal finished" message is shown, that
   only the successful item is unmarked so the others can be retried, that each
   result line and the summary reach the details view, and that the refresh is
-  still requested.
+  still requested. An all-failure batch is covered too (no cancel): the dialog
+  reads "Failed." with an empty bar and stays closable, no "Removal finished"
+  message appears, every mark survives, each failure and the summary reach the
+  details view, and a refresh is still requested. The APT dependency preview is
+  covered as well: the "Preparing removal" dialog shows "Checking APT
+  dependencies…" while the worker runs, the preview carries apt's complete
+  removed-package cascade and warnings, the purge checkbox is a real widget
+  that is off by default, and ticking it passes `purge=True` and the confirmed
+  simulation plan to the executor.
 - A disposable `vm-integration` CI job installs the built `.deb` in a
   throwaway Ubuntu container and runs `tests/test_vm_integration.py`
   (`APPECTOR_VM_INTEGRATION=1`): it checks the installed helper, policy and
