@@ -5401,6 +5401,11 @@ class MainWindow(Adw.ApplicationWindow):
             warnings.append(
                 f"{len(skipped)} marked item(s) were skipped by the safety policy."
             )
+        if apt_preview:
+            # Items apt's own preview refused never reach the plan. Name them
+            # and their reason instead of letting them vanish from the dialog.
+            for name, reason in apt_preview.get("blocked", []):
+                warnings.append(f"{name} was dropped from the plan: {reason}")
 
         # Exact file paths for Manual/AppImage deletions.
         files_to_delete = []
