@@ -37,16 +37,23 @@ DPKG_DEB = shutil.which("dpkg-deb")
 DPKG_QUERY = shutil.which("dpkg-query")
 
 FIXTURE = "appector-integration-cancel"
+PACKAGE = "appector"
 
-_MISSING = []
+# The job writes `dpkg -L appector` here before purging, so the post-removal
+# check compares against what the package said it owned instead of a list
+# maintained by hand in this file.
+OWNED_FILES = Path(
+    os.environ.get("APPECTOR_VM_OWNED_FILES", "/tmp/appector-owned-files")
+)
+# Set only by the step that runs after the purge: the same module also runs
+# while the package is still installed, and these tests would fail then.
+PACKAGE_REMOVED = os.environ.get("APPECTOR_VM_PACKAGE_REMOVED") == "1"
+
+_ENV_MISSING = []
 if not ENABLED:
-    _MISSING.append("APPECTOR_VM_INTEGRATION=1")
+    _ENV_MISSING.append("APPECTOR_VM_INTEGRATION=1")
 if not IS_ROOT:
-    _MISSING.append("root (the disposable integration machine runs as root)")
-if not HELPER.is_file():
-    _MISSING.append(f"the installed helper at {HELPER}")
-if not POLICY.is_file():
-    _MISSING.append(f"the installed polkit policy at {POLICY}")
+    _ENV_MISSING.append("root (the disposable integration machine runs as root)")
 for name, path in (
     ("apt-get", APT_GET),
     ("dpkg", DPKG),
@@ -54,12 +61,58 @@ for name, path in (
     ("dpkg-query", DPKG_QUERY),
 ):
     if path is None:
-        _MISSING.append(name)
+        _ENV_MISSING.append(name)
 
-_SKIP_REASON = "not a disposable integration machine: needs " + ", ".join(_MISSING)
+_INSTALLED_MISSING = list(_ENV_MISSING)
+if not HELPER.is_file():
+    _INSTALLED_MISSING.append(f"the installed helper at {HELPER}")
+if not POLICY.is_file():
+    _INSTALLED_MISSING.append(f"the installed polkit policy at {POLICY}")
+
+_SKIP_REASON = (
+    "not a disposable integration machine: needs " + ", ".join(_INSTALLED_MISSING)
+)
+
+_REMOVAL_MISSING = list(_ENV_MISSING)
+if not PACKAGE_REMOVED:
+    _REMOVAL_MISSING.append(
+        "APPECTOR_VM_PACKAGE_REMOVED=1 (the post-purge step sets it)"
+    )
+
+_REMOVAL_SKIP_REASON = (
+    "not checking a removed package: needs " + ", ".join(_REMOVAL_MISSING)
+)
 
 
-@unittest.skipIf(_MISSING, _SKIP_REASON)
+def _shipped_paths():
+    """The files the .deb installs, named where someone would look for them."""
+    icons = [
+        f"/usr/share/icons/hicolor/{size}/apps/com.appector.appector.png"
+        for size in (
+            "16x16",
+            "24x24",
+            "32x32",
+            "48x48",
+            "64x64",
+            "128x128",
+            "256x256",
+            "512x512",
+        )
+    ]
+    return [
+        f"/usr/bin/{PACKAGE}",
+        str(HELPER),
+        str(POLICY),
+        "/usr/share/applications/com.appector.appector.desktop",
+        "/usr/share/metainfo/com.appector.appector.metainfo.xml",
+        "/usr/share/man/man1/appector.1.gz",
+        "/usr/share/doc/appector/copyright",
+        "/usr/share/doc/appector/changelog.gz",
+        *icons,
+    ]
+
+
+@unittest.skipIf(_INSTALLED_MISSING, _SKIP_REASON)
 class InstalledPackageTests(unittest.TestCase):
     """The built .deb, installed the way a user installs it."""
 
@@ -148,7 +201,7 @@ def _package_status() -> str:
     return result.output.strip()
 
 
-@unittest.skipIf(_MISSING, _SKIP_REASON)
+@unittest.skipIf(_INSTALLED_MISSING, _SKIP_REASON)
 class RealAptCancellationTests(unittest.TestCase):
     """Cancel a real apt removal while dpkg is inside the package's prerm."""
 
@@ -240,6 +293,90 @@ class RealAptCancellationTests(unittest.TestCase):
             "dpkg is left in a broken state",
         )
         self.assertNotIn("install ok installed", _package_status())
+
+
+@unittest.skipIf(_REMOVAL_MISSING, _REMOVAL_SKIP_REASON)
+class PackageRemovalTests(unittest.TestCase):
+    """After the package is purged, nothing it shipped may survive.
+
+    ``apt-get purge appector`` runs in the job; this class then checks the
+    filesystem against the ``dpkg -L`` list recorded before the purge, so the
+    expectation comes from the package itself rather than from a list kept in
+    this file. The named paths exist so an empty or missing manifest fails the
+    check instead of passing it vacuously.
+    """
+
+    def test_the_package_is_gone_from_the_dpkg_database(self):
+        status = _proc.run(
+            [DPKG_QUERY, "-W", "-f=${Status}", PACKAGE], timeout=60
+        )
+        self.assertNotEqual(
+            status.returncode,
+            0,
+            f"dpkg still knows the package: {status.output}",
+        )
+
+    def test_no_file_the_package_owned_survives(self):
+        self.assertTrue(
+            OWNED_FILES.is_file(),
+            f"the job did not record the package's file list at {OWNED_FILES}",
+        )
+        owned = [
+            line
+            for line in OWNED_FILES.read_text(encoding="utf-8").splitlines()
+            if line.startswith("/")
+        ]
+        self.assertGreaterEqual(
+            len(owned), 20, f"{OWNED_FILES} lists only {len(owned)} paths"
+        )
+
+        survivors = [
+            path
+            for path in owned
+            if Path(path).is_file() or Path(path).is_symlink()
+        ]
+        self.assertEqual(
+            survivors, [], "files the package owned survived the purge"
+        )
+
+    def test_the_launcher_helper_and_policy_are_gone(self):
+        survivors = [path for path in _shipped_paths() if Path(path).exists()]
+        self.assertEqual(
+            survivors,
+            [],
+            "the package's main entry points survived the purge",
+        )
+        # A leftover helper directory is what a stale pkexec invocation would
+        # still execute; an empty one is a residual too.
+        self.assertFalse(
+            Path("/usr/lib/appector").exists(),
+            "the helper directory survived the purge",
+        )
+        self.assertFalse(
+            Path("/usr/share/doc/appector").exists(),
+            "the package's documentation directory survived the purge",
+        )
+        self.assertIsNone(
+            shutil.which(PACKAGE), "the launcher is still on PATH"
+        )
+
+    def test_no_dpkg_control_files_remain(self):
+        leftovers = sorted(
+            str(path) for path in Path("/var/lib/dpkg/info").glob(f"{PACKAGE}.*")
+        )
+        self.assertEqual(
+            leftovers,
+            [],
+            "dpkg kept control files for the removed package",
+        )
+
+    def test_the_database_is_consistent_after_the_purge(self):
+        audit = _proc.run([DPKG, "--audit"], timeout=120)
+        self.assertEqual(
+            audit.output.strip().replace("\n", " | "),
+            "",
+            "dpkg is left in a broken state",
+        )
 
 
 if __name__ == "__main__":
