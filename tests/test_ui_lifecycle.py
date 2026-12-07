@@ -1076,6 +1076,98 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
 
 
 @unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
+class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
+    """File installation through the window: progress, refresh, result.
+
+    Only the installer and the async dispatch are stubbed; the dialog, the
+    worker loop and the finish handler are the real ones.
+    """
+
+    @contextlib.contextmanager
+    def _install_workflow(self, installer):
+        state = SimpleNamespace(requests=[], message=None)
+        real_progress = TaskProgressDialog
+
+        def _inline(work, on_done=None, on_error=None, **kwargs):
+            name = kwargs.get("name")
+            state.requests.append(name)
+            if name == "scan":
+                return
+            try:
+                result = work()
+            except Exception as error:
+                if on_error is not None:
+                    on_error(error)
+                return
+            if on_done is not None:
+                on_done(result)
+
+        def _build_progress(*args, **kwargs):
+            dialog = real_progress(*args, **kwargs)
+            self.addCleanup(dialog.force_close)
+            return dialog
+
+        with (
+            patch("appector.window.run_async", side_effect=_inline),
+            patch("appector.window.TaskProgressDialog", side_effect=_build_progress),
+            patch("appector.window.install_appimage_batch", installer),
+            patch.object(self.window, "show_message") as message,
+        ):
+            state.message = message
+            yield state
+
+    def test_a_successful_install_reports_and_refreshes(self):
+        def _install(paths, output_callback=None, delete_source=False):
+            if output_callback is not None:
+                output_callback("Installing Hero.AppImage…")
+            return True, "Hero.AppImage installed.", 1
+
+        with self._install_workflow(Mock(side_effect=_install)) as flow:
+            self.window.start_install_files_batch([], [], ["/tmp/Hero.AppImage"])
+
+            progress = self.window.install_progress_dialog
+            self.assertIsNotNone(progress, "no install progress dialog appeared")
+            self.assertEqual(progress.get_title(), "Installing apps")
+            self.assertTrue(_wait_until(lambda: progress._finished))
+
+            self.assertIsNone(
+                self.window.install_progress_dialog,
+                "a successful install left its progress dialog open",
+            )
+            flow.message.assert_called_once()
+            self.assertEqual(flow.message.call_args.args[0], "Installation finished")
+            self.assertIn("Hero.AppImage installed.", flow.message.call_args.args[1])
+            self.assertIn("Installing Hero.AppImage…", InstallWorkflowTests._report(progress))
+            self.assertEqual(flow.requests[-1], "scan")
+            self.assertFalse(self.window.reload_button.get_sensitive())
+
+    def test_a_failed_install_keeps_the_dialog_and_says_failed(self):
+        def _install(paths, output_callback=None, delete_source=False):
+            return False, "the file is not executable", 0
+
+        with self._install_workflow(Mock(side_effect=_install)) as flow:
+            self.window.start_install_files_batch([], [], ["/tmp/Broken.AppImage"])
+
+            progress = self.window.install_progress_dialog
+            self.assertIsNotNone(progress, "no install progress dialog appeared")
+            self.assertTrue(_wait_until(lambda: progress._finished))
+
+            self.assertEqual(progress._status_label.get_label(), "Failed.")
+            self.assertIs(self.window.install_progress_dialog, progress)
+            self.assertTrue(progress.get_can_close())
+            flow.message.assert_not_called()
+            self.assertIn("the file is not executable", InstallWorkflowTests._report(progress))
+            self.assertEqual(flow.requests[-1], "scan")
+
+    @staticmethod
+    def _report(dialog):
+        buffer_ = dialog._buffer
+        return buffer_.get_text(
+            buffer_.get_start_iter(), buffer_.get_end_iter(), False
+        )
+
+
+@unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
 class ApplicationActivationTests(unittest.TestCase):
     """The composition root builds one window and routes opened files to it."""
 
