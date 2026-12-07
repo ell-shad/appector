@@ -234,7 +234,11 @@ class RealAptCancellationTests(unittest.TestCase):
             time.sleep(0.1)
 
         audit = _proc.run([DPKG, "--audit"], timeout=120)
-        self.assertEqual(audit.output.strip(), "", "dpkg is left in a broken state")
+        self.assertEqual(
+            audit.output.strip().replace("\n", " | "),
+            "",
+            "dpkg is left in a broken state",
+        )
         self.assertNotIn("install ok installed", _package_status())
 
 
