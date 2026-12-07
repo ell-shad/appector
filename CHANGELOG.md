@@ -39,14 +39,23 @@ therefore cannot see pre-releases.
   the worker, partial stops read "Stopped (partial).", closing a running
   dialog cancels it). They skip where GTK or a display is unavailable. The
   dialog's `closed` handler no longer touches its widgets once the dialog is
-  being torn down; doing so crashed the Xvfb run.
+  being torn down; doing so crashed the Xvfb run. The same suite covers the
+  rows: selecting one and several rows, the action bar's Mark/Unmark, the row
+  checkbox, activating a row into a real details dialog, and a rescan keeping
+  the selection on the same apps. It drives the list model and the window's
+  own handlers, not synthetic pointer events.
 - A disposable `vm-integration` CI job installs the built `.deb` in a
   throwaway Ubuntu container and runs `tests/test_vm_integration.py`
   (`APPECTOR_VM_INTEGRATION=1`): it checks the installed helper, policy and
   launcher, drives the real helper over its protocol, and cancels a real
   `apt-get remove` during a fixture package's `prerm`, asserting apt is
   signalled rather than dpkg, the maintainer script finishes, the result is
-  `cancelled`, and `dpkg --audit` is clean. The module skips everywhere else.
+  `cancelled`, and `dpkg --audit` is clean. The job then records `dpkg -L`,
+  purges the package and runs `PackageRemovalTests`, which fails if any file
+  the package owned survives, if the launcher, helper, polkit policy, desktop
+  entry, metainfo, man page, documentation or icons are still present, if
+  `/usr/lib/appector` outlives it, if dpkg kept control files, or if
+  `dpkg --audit` reports an inconsistency. The module skips everywhere else.
 - The table can show an optional Installed column, toggled from the View
   menu and remembered in `ui.json`.
 - The primary menu has a Quit item backed by an application action.
@@ -64,6 +73,16 @@ therefore cannot see pre-releases.
   `dpkg-query` result (Essential/Priority/Section) to every APT entry, so the
   details and batch-confirmation risk badges block essential and base-system
   packages by their actual metadata instead of by name lists alone.
+
+### Fixed
+
+- Removing Appector no longer leaves files behind. Running the packaged app
+  or the privileged helper as root made Python cache bytecode in
+  `/usr/lib/appector`, which dpkg does not own, so that directory survived
+  `apt-get purge`. The launcher sets `PYTHONDONTWRITEBYTECODE=1` and the
+  helper stops bytecode caching before it imports Appector; the disposable
+  container job now purges the package and fails if anything it shipped is
+  still on disk.
 
 ### Changed
 

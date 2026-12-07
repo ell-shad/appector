@@ -354,7 +354,7 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       including malformed-frame rejection (after S-04 lands). `tests/fake_helper.py` runs as a
       real child through `APECTOR_HELPER`; `tests/test_helper_protocol.py` covers the happy
       path, a sequence gap, a foreign nonce, a missing nonce and an exit without result.
-- [ ] Xvfb MainWindow lifecycle tests: startup, refresh, scan errors, search/filter, selection,
+- [x] Xvfb MainWindow lifecycle tests: startup, refresh, scan errors, search/filter, selection,
       view switching.
       `tests/test_ui_lifecycle.py` now builds the real `MainWindow` under Xvfb and drives startup
       (one scan, spinner/subtitle, refresh disabled), refresh, a finished and a failed scan,
@@ -366,7 +366,15 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       refilter debounce actually fire; emit the `closed` signal for the cancel-on-teardown
       case (`force_close()` cannot be observed headless, no parent window is mapped); and make
       `_finish_ui` skip widget updates once `closed` has fired, which was segfaulting the run
-      (exit 139) on finalised children. Selection and row-level interactions remain untested.
+      (exit 139) on finalised children. Selection and row interactions are covered too
+      (`MainWindowSelectionAndRowTests`, green in run 47767639231): selecting one and several
+      rows updates the action bar and revealer, Mark persists the keys to `marked.json` and
+      Unmark clears them, the row checkbox marks exactly its row, activating a row builds a
+      real details dialog for that row's app, and a rescan with new `AppItem` objects keeps the
+      selection on the same apps. What this does not prove: no synthetic pointer/keyboard
+      events are dispatched (the tests call the model and the window's handlers), so a broken
+      signal wiring in `create_name_column` would still pass, and the details dialog is only
+      checked for the right app and title, not its contents.
 - [ ] Workflow-level tests: refresh → mark → preview → confirm → execute → refresh; install;
       cancellation; batch partial failure; post-operation refresh.
       `tests/test_ui_lifecycle.py` covers the cancellation dialog's lifecycle (running task
@@ -393,7 +401,16 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       checkout) and lacked `gzip`, an `apt-get install dist/…deb` argument apt reads as a
       package name rather than a local file, a cancel trigger that raced dpkg, and - a real
       defect - apt forwarding the SIGTERM to dpkg, which aborted the package mid-transaction:
-      `_proc.run` now waits for dpkg before signalling apt.
+      `_proc.run` now waits for dpkg before signalling apt. After the tests the job records
+      `dpkg -L appector`, purges the package and runs `PackageRemovalTests`, which checks the
+      filesystem against that list, the named entry points (launcher, helper, polkit policy,
+      desktop entry, metainfo, man page, docs, icons), the removal of `/usr/lib/appector` and
+      `/usr/share/doc/appector`, the absence of `dpkg.*` control files and a clean
+      `dpkg --audit`. That check found a real leak on its first run: a root run of the app or
+      helper cached `__pycache__` in `/usr/lib/appector`, so the directory survived the purge;
+      the launcher and helper shim now disable bytecode caching. Removal only, though: no test
+      checks what a rejected/failed install leaves behind, and the purge does not remove
+      per-user state under `~/.local/state/appector`.
 - [x] Package-install test validating helper ownership, permissions, installed path, polkit
       action IDs.
       `scripts/verify-deb-package.sh` checks the built `.deb` as an installation would: the helper
