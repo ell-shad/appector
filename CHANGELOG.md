@@ -23,9 +23,11 @@ therefore cannot see pre-releases.
   installs through the helper) instead of telling the user to use batch
   removal, and every details-card removal opens a cancellable progress
   dialog before its card can become non-closable. A helper cancel
-  message stops apt between package operations (SIGTERM to apt only, so dpkg
-  finishes its current package; a running dpkg extends the wait, up to a
-  hard cap) and reports a terminal `cancelled`; the client stops the helper
+  message stops apt between package operations (SIGTERM to apt only, and only
+  once no dpkg is running: apt forwards a signal it receives to dpkg, which
+  would abort the current package half-way and leave `dpkg --audit` reporting
+  it, so a running dpkg defers the signal, up to a hard cap) and reports a
+  terminal `cancelled`; the client stops the helper
   group if it does not answer within 15 seconds, with a `dpkg --configure -a`
   hint. A partial batch is reported as "Stopped" with completed, failed,
   cancelled and not-started counts, never as fully cancelled.
@@ -35,7 +37,9 @@ therefore cannot see pre-releases.
   (state written to `ui.json`), application activation, and the cancellable
   progress dialog's lifecycle (Close blocked while running, Cancel waits for
   the worker, partial stops read "Stopped (partial).", closing a running
-  dialog cancels it). They skip where GTK or a display is unavailable.
+  dialog cancels it). They skip where GTK or a display is unavailable. The
+  dialog's `closed` handler no longer touches its widgets once the dialog is
+  being torn down; doing so crashed the Xvfb run.
 - A disposable `vm-integration` CI job installs the built `.deb` in a
   throwaway Ubuntu container and runs `tests/test_vm_integration.py`
   (`APPECTOR_VM_INTEGRATION=1`): it checks the installed helper, policy and

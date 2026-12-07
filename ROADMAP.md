@@ -360,10 +360,13 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       (one scan, spinner/subtitle, refresh disabled), refresh, a finished and a failed scan,
       the search debounce, and view switching (stack + saved `ui.json`), plus application
       activation (one window, held CLI files flushed once). It skips without a display and runs
-      in the `ui-smoke` job. Selection and row-level interactions are still untested, and the
-      suite has not been observed green on a display yet: `ui-smoke` now executes in CI but
-      failed inside the Xvfb step on runs 47635909178, 47673638292 (PR) and 47674385607
-      (`main` after the merge), so not one of the assertions above has passed on a display.
+      in the `ui-smoke` job, which is now green: 19 tests pass under `xvfb-run` on `main`
+      (run 47765097394). Reaching that took three fixes the first runs exposed: pump the main
+      context with a blocking iteration so GTK's deferred `search-changed` and the 250 ms
+      refilter debounce actually fire; emit the `closed` signal for the cancel-on-teardown
+      case (`force_close()` cannot be observed headless, no parent window is mapped); and make
+      `_finish_ui` skip widget updates once `closed` has fired, which was segfaulting the run
+      (exit 139) on finalised children. Selection and row-level interactions remain untested.
 - [ ] Workflow-level tests: refresh → mark → preview → confirm → execute → refresh; install;
       cancellation; batch partial failure; post-operation refresh.
       `tests/test_ui_lifecycle.py` covers the cancellation dialog's lifecycle (running task
@@ -383,13 +386,14 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       helper and cancels a real removal of a fixture package whose `prerm` sleeps: it proves apt
       (not dpkg) receives SIGTERM, the maintainer script finishes, the helper reports
       `cancelled`, and `dpkg --audit` is clean. The module skips on every other machine. Still
-      open: a real polkit prompt, residual purge, multiarch, and Snap/Flatpak scope. The job now
-      executes in CI but has never reached the package: "Build the .deb" fails within a second
-      of the container checkout on runs 47635909178, 47673638292 and 47674385607, so the helper
-      and apt behaviour described above is still a design expectation, not an observation. The
-      first suspects are tools the bare `ubuntu:24.04` image may not ship (`gzip` is invoked
-      twice) and `git log` refusing the mounted checkout, which would leave `SOURCE_DATE_EPOCH`
-      empty and make the script exit early.
+      open: a real polkit prompt, residual purge, multiarch, and Snap/Flatpak scope. The job is
+      green on `main` (run 47765097394): it builds the `.deb` in the container, installs it with
+      `apt-get`, and cancels a real removal mid-`prerm`. The failures that had to be fixed first
+      were a container build that emptied `SOURCE_DATE_EPOCH` (git refusing the mounted
+      checkout) and lacked `gzip`, an `apt-get install dist/…deb` argument apt reads as a
+      package name rather than a local file, a cancel trigger that raced dpkg, and - a real
+      defect - apt forwarding the SIGTERM to dpkg, which aborted the package mid-transaction:
+      `_proc.run` now waits for dpkg before signalling apt.
 - [x] Package-install test validating helper ownership, permissions, installed path, polkit
       action IDs.
       `scripts/verify-deb-package.sh` checks the built `.deb` as an installation would: the helper
