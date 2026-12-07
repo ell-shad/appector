@@ -64,7 +64,12 @@ therefore cannot see pre-releases.
   dependencies…" while the worker runs, the preview carries apt's complete
   removed-package cascade and warnings, the purge checkbox is a real widget
   that is off by default, and ticking it passes `purge=True` and the confirmed
-  simulation plan to the executor.
+  simulation plan to the executor. A partially blocked batch is covered too: a
+  policy-refused package never reaches the dependency worker, a refused package
+  id is filtered out by `blocked_keys` before the plan is built, only the
+  surviving item is listed (with only its own removal cascade), both drops are
+  explained in the warnings, the executor receives only the survivor, and the
+  dropped marks stay staged.
 - A disposable `vm-integration` CI job installs the built `.deb` in a
   throwaway Ubuntu container and runs `tests/test_vm_integration.py`
   (`APPECTOR_VM_INTEGRATION=1`): it checks the installed helper, policy and
@@ -97,6 +102,11 @@ therefore cannot see pre-releases.
 
 ### Fixed
 
+- A partially blocked APT batch now explains every dropped item in the
+  confirmation. The safety-policy skips already produced a count, but an item
+  apt's own preview refused disappeared from the plan without a word; each one
+  is now listed with the reason the preview gave (`"<name> was dropped from the
+  plan: <reason>"`).
 - Removing Appector no longer leaves files behind. Running the packaged app
   or the privileged helper as root made Python cache bytecode in
   `/usr/lib/appector`, which dpkg does not own, so that directory survived
