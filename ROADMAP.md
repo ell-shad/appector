@@ -259,6 +259,12 @@ Turn three reviews into one tracked backlog; no product code changes.
       `/proc/<pid>/comm` (apt, apt-get, aptitude, dpkg, unattended-upgr) without
       privileges; a busy probe skips the helper entirely for list refresh, single removal and the
       batch APT group, and post-auth lock errors use the same wording and tell the user to retry.
+      **Idle-daemon exclusion (2026-12-07):** `unattended-upgrade-shutdown --wait-for-signal` is
+      resident from boot and holds no lock but shares its 15-character comm with the real
+      `unattended-upgrade` worker; the probe now tells them apart by command line, so a stock
+      Ubuntu install is not permanently blocked (same precedent as `packagekitd`). The tests that
+      drive real update-check/removal paths pin the probe to a quiet system so a genuinely
+      running apt cannot flip their outcomes.
 - **Exit:** every helper action has verified binary + verified nonce + defined consent story;
   staged Flatpak installs consume only reviewed bytes.
 
