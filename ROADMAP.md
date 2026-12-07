@@ -392,12 +392,21 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       mixed path runs through the workflow: the dialog stays open reading "Stopped (partial).",
       no "Removal finished" message claims completion, only the successful app leaves the
       marked set and `marked.json` (the failed and cancelled ones stay marked for a retry), and
-      the details view carries each `[OK]`/`[FAIL]` line plus the executor's summary. Still not
-      executed as a workflow: the APT dependency-preview path (`apt-prepare` worker → cascade),
-      what the real executor actually classifies as failed versus cancelled (the result list is
-      supplied by the stub; the VM job covers only a whole-operation cancel), an all-failure
-      batch (the `finish_failure` branch), installation, and the refresh that would actually
-      repopulate the list (the scan is stubbed, so the post-removal list state is unverified).
+      the details view carries each `[OK]`/`[FAIL]` line plus the executor's summary. A third
+      case fails every item with the cancel token left unset and checks the `finish_failure`
+      branch: the dialog reads "Failed." with an empty bar, stays closable, shows no "Removal
+      finished" message, keeps every mark so each item can be retried, reports each failure and
+      the summary, and still refreshes. A fourth covers the APT dependency preview: the
+      "Preparing removal" dialog says "Checking APT dependencies…", the worker receives the
+      marked APT apps, the dialog is cleared when the plan lands, the preview carries the full
+      `removed_packages` cascade and the simulation warnings (and no invented "skipped"
+      warning), the snapshot reminder is present, the purge checkbox is a real widget that is
+      off by default, and ticking it sends `purge=True` plus the confirmed simulation `plan` to
+      the executor. Still not executed as a workflow: what the real executor classifies as
+      failed versus cancelled and what apt's simulation really returns (both are supplied by
+      stubs; the VM job covers only a whole-operation cancel), a blocked/skipped APT key, the
+      purge backup itself, installation, and the refresh that would actually repopulate the
+      list (the scan is stubbed, so the post-removal list state is unverified).
 - [x] Mutation-style tests for the new gates (user-Flatpak `is_blocked`, metadata gate).
       The call-site tests pin both: blocking or gating removal makes them fail, and
       `MetadataGateTests` covers the remove and autoremove call sites, not just the helper.
