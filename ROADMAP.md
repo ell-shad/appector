@@ -402,11 +402,22 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       `removed_packages` cascade and the simulation warnings (and no invented "skipped"
       warning), the snapshot reminder is present, the purge checkbox is a real widget that is
       off by default, and ticking it sends `purge=True` plus the confirmed simulation `plan` to
-      the executor. Still not executed as a workflow: what the real executor classifies as
-      failed versus cancelled and what apt's simulation really returns (both are supplied by
-      stubs; the VM job covers only a whole-operation cancel), a blocked/skipped APT key, the
-      purge backup itself, installation, and the refresh that would actually repopulate the
-      list (the scan is stubbed, so the post-removal list state is unverified).
+      the executor. A fifth case mixes three marked APT items — one the policy refuses
+      (`bash`), one whose id apt's preview refuses, one healthy package — and checks that the
+      policy-blocked one never reaches the worker, `blocked_keys` removes the refused one
+      before the plan is built, only the survivor is listed as selected with only its own
+      `removed_packages` cascade, both drops are explained in the dialog's warnings ("N marked
+      item(s) were skipped by the safety policy." and "<name> was dropped from the plan:
+      <reason>"), the executor receives only the survivor, and the two dropped keys stay
+      staged in `marked.json` for the user to deal with. The second warning is new behaviour:
+      before it, an item apt refused vanished from a partially blocked preview without a word
+      (only the policy-skipped ones produced a count). Still not executed as a workflow: what
+      the real executor classifies as failed versus cancelled and what apt's simulation really
+      returns (both are supplied by stubs; the VM job covers only a whole-operation cancel),
+      the all-blocked branch (`apt_ok` false or every key refused, which shows the "APT batch
+      removal blocked" message instead of a plan), the purge backup itself, installation, and
+      the refresh that would actually repopulate the list (the scan is stubbed, so the
+      post-removal list state is unverified).
 - [x] Mutation-style tests for the new gates (user-Flatpak `is_blocked`, metadata gate).
       The call-site tests pin both: blocking or gating removal makes them fail, and
       `MetadataGateTests` covers the remove and autoremove call sites, not just the helper.

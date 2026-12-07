@@ -968,6 +968,171 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             self.assertEqual(requested[-1], "scan")
 
 
+    def test_blocked_and_unsafe_apt_items_are_dropped_with_a_reason(self):
+        # Bash is refused by the safety policy, the second id apt would refuse
+        # itself, and Nano is the only item that should survive.
+        blocked = AppEntry(
+            name="Bash",
+            manager="APT",
+            source="Ubuntu 24.04",
+            package_id="bash",
+            version="5.2.21",
+        )
+        unsafe = AppEntry(
+            name="Vim Script",
+            manager="APT",
+            source="Ubuntu 24.04",
+            package_id="vim; rm -rf /",
+            version="1.0",
+        )
+        good = AppEntry(
+            name="Nano",
+            manager="APT",
+            source="Ubuntu 24.04",
+            package_id="nano",
+            version="7.2-1",
+        )
+        self._populate([blocked, unsafe, good])
+        self.window.selection.select_item(0, False)
+        self.window.selection.select_item(1, False)
+        self.window.selection.select_item(2, False)
+        self.assertTrue(_wait_until(lambda: self.window.selected_count == 3))
+        self.window.on_mark_clicked()
+        # A policy-blocked package cannot be marked from the UI, but a mark
+        # staged before it was blocked survives in marked.json.
+        self.window.marked_keys.add(app_key(blocked))
+        self.window.save_marked_keys()
+        self.assertIn(app_key(blocked), self.window.marked_keys)
+
+        reason = "Unsafe or invalid APT package ID."
+        apt_preview = {
+            "has_apt": True,
+            "apt_ok": True,
+            "preview": "The following packages will be REMOVED:\n  nano",
+            "blocked": [("Vim Script", reason)],
+            "blocked_keys": {app_key(unsafe)},
+            "removed_packages": ["nano"],
+            "warnings": [],
+            "plan": {"simulate": "passed"},
+        }
+
+        dialogs = []
+        plan = {}
+        real_confirm = ConfirmPlanDialog
+
+        def _build_confirm(*args, **kwargs):
+            plan["title"] = args[1]
+            plan.update(kwargs)
+            dialog = real_confirm(*args, **kwargs)
+            dialogs.append(dialog)
+            return dialog
+
+        progress_dialogs = []
+        real_progress = TaskProgressDialog
+
+        def _build_progress(*args, **kwargs):
+            dialog = real_progress(*args, **kwargs)
+            progress_dialogs.append(dialog)
+            return dialog
+
+        def _close_leftovers():
+            for leftover in [*dialogs, *progress_dialogs]:
+                try:
+                    leftover.force_close()
+                except Exception:
+                    pass
+
+        self.addCleanup(_close_leftovers)
+
+        prepare = Mock(return_value=apt_preview)
+        results = [(good, True, "removed")]
+        execution = Mock(return_value=(results, "Removed 1 app."))
+        requested = []
+
+        def _inline(work, on_done=None, on_error=None, **kwargs):
+            name = kwargs.get("name")
+            requested.append(name)
+            if name == "scan":
+                return
+            try:
+                result = work()
+            except Exception as error:
+                if on_error is not None:
+                    on_error(error)
+                return
+            if on_done is not None:
+                on_done(result)
+
+        def _inline_estimate(work, on_done=None, on_error=None, **kwargs):
+            if on_done is not None:
+                on_done(work())
+
+        with (
+            patch("appector.window.run_async", side_effect=_inline),
+            patch("appector.ui.tasks.run_async", side_effect=_inline_estimate),
+            patch("appector.window.ConfirmPlanDialog", side_effect=_build_confirm),
+            patch("appector.window.TaskProgressDialog", side_effect=_build_progress),
+            patch(
+                "appector.window.prepare_apt_batch_preview",
+                side_effect=prepare,
+            ),
+            patch(
+                "appector.window.get_removal_size_estimate",
+                return_value="Estimated space to be freed: about 8 MiB.",
+            ),
+            patch("appector.window.execute_batch_removal", execution),
+            patch.object(self.window, "show_message"),
+        ):
+            self.window.on_remove_marked_clicked()
+
+            # The policy-blocked package is filtered before the worker runs;
+            # apt's own refusal is what the worker decides.
+            self.assertEqual(prepare.call_count, 1)
+            self.assertEqual(
+                [app.package_id for app in prepare.call_args.args[0]],
+                ["vim; rm -rf /", "nano"],
+            )
+
+            self.assertTrue(
+                _wait_until(lambda: len(dialogs) == 1),
+                "a partially blocked batch showed no preview",
+            )
+
+            # Only the survivor is in the plan; the dropped two are explained
+            # in the warnings rather than disappearing silently.
+            self.assertEqual(plan["selected"], ["Nano (APT)"])
+            self.assertEqual(plan["also_removed"], ["nano"])
+            self.assertIn(
+                "1 marked item(s) were skipped by the safety policy.",
+                plan["warnings"],
+            )
+            self.assertIn(
+                f"Vim Script was dropped from the plan: {reason}",
+                plan["warnings"],
+            )
+
+            dialogs[0]._on_confirm_clicked(dialogs[0]._confirm_button)
+
+            executed = execution.call_args.args[0]
+            self.assertEqual(
+                [app.package_id for app in executed],
+                ["nano"],
+                "the executor received an item the preview dropped",
+            )
+            self.assertFalse(execution.call_args.kwargs.get("purge", False))
+
+            self.assertTrue(_wait_until(lambda: self.window.marked_keys == {
+                app_key(blocked),
+                app_key(unsafe),
+            }))
+            # The dropped items stay staged, so the user can deal with them.
+            self.assertEqual(
+                self._marked_file()["marked"],
+                sorted([app_key(blocked), app_key(unsafe)]),
+            )
+            self.assertEqual(requested[-1], "scan")
+
+
 @unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
 class ApplicationActivationTests(unittest.TestCase):
     """The composition root builds one window and routes opened files to it."""
