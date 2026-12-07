@@ -65,6 +65,15 @@ def _application():
     )
 
 
+def _descendants(widget):
+    """Every child below ``widget``, depth first; GTK4 has no children list."""
+    child = widget.get_first_child()
+    while child is not None:
+        yield child
+        yield from _descendants(child)
+        child = child.get_next_sibling()
+
+
 def _sample_apps():
     """Three removable apps, one per manager the window treats differently."""
     return [
@@ -653,6 +662,310 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             self.assertEqual(
                 self.window.window_title.get_subtitle(), "Scanning…"
             )
+
+
+    def test_an_all_failed_batch_keeps_every_item_marked_and_says_failed(self):
+        apps = [
+            AppEntry(
+                name="Firefox",
+                manager="Snap",
+                source="Snap Store",
+                package_id="firefox",
+                version="121.0",
+            ),
+            AppEntry(
+                name="Gimp",
+                manager="Flatpak",
+                source="Flathub",
+                package_id="org.gimp.GIMP",
+                version="2.10.36",
+            ),
+        ]
+        by_id = {app.package_id: app for app in apps}
+        self._populate(apps)
+        self.window.selection.select_item(0, False)
+        self.window.selection.select_item(1, False)
+        self.assertTrue(_wait_until(lambda: self.window.selected_count == 2))
+        self.window.on_mark_clicked()
+
+        dialogs = []
+        real_confirm = ConfirmPlanDialog
+
+        def _build_confirm(*args, **kwargs):
+            dialog = real_confirm(*args, **kwargs)
+            dialogs.append(dialog)
+            return dialog
+
+        def _close_leftover_dialogs():
+            for leftover in dialogs:
+                try:
+                    leftover.force_close()
+                except Exception:
+                    pass
+
+        self.addCleanup(_close_leftover_dialogs)
+
+        results = [
+            (by_id["firefox"], False, "snapd is not running"),
+            (by_id["org.gimp.GIMP"], False, "flatpak exited 1"),
+        ]
+        summary = "Both removals failed."
+        execution = Mock(return_value=(results, summary))
+        requested = []
+
+        def _inline(work, on_done=None, on_error=None, **kwargs):
+            name = kwargs.get("name")
+            requested.append(name)
+            if name == "scan":
+                return
+            try:
+                result = work()
+            except Exception as error:
+                if on_error is not None:
+                    on_error(error)
+                return
+            if on_done is not None:
+                on_done(result)
+
+        def _inline_estimate(work, on_done=None, on_error=None, **kwargs):
+            if on_done is not None:
+                on_done(work())
+
+        with (
+            patch("appector.window.run_async", side_effect=_inline),
+            patch("appector.ui.tasks.run_async", side_effect=_inline_estimate),
+            patch("appector.window.ConfirmPlanDialog", side_effect=_build_confirm),
+            patch(
+                "appector.window.get_removal_size_estimate",
+                return_value="Estimated space to be freed: about 30 MiB.",
+            ),
+            patch("appector.window.execute_batch_removal", execution),
+            patch.object(self.window, "show_message") as message,
+        ):
+            self.window.on_remove_marked_clicked()
+
+            self.assertEqual(len(dialogs), 1, "no preview was shown")
+            dialogs[0]._on_confirm_clicked(dialogs[0]._confirm_button)
+
+            self.assertEqual(execution.call_count, 1)
+            progress = self.window.install_progress_dialog
+            self.assertIsNotNone(
+                progress, "a failed batch closed its progress dialog"
+            )
+            self.assertTrue(_wait_until(lambda: progress._finished))
+
+            # Every item failed without a cancellation: the dialog says
+            # "Failed." (not "Stopped" and not "Cancelled"), shows an empty
+            # progress bar, and can be closed.
+            self.assertEqual(progress._status_label.get_label(), "Failed.")
+            self.assertEqual(progress._progress_bar.get_fraction(), 0.0)
+            self.assertTrue(progress.get_can_close())
+            self.assertFalse(progress._cancel_button.get_visible())
+            self.assertTrue(progress._close_button.get_visible())
+            message.assert_not_called()
+
+            # Nothing succeeded, so every mark survives for a retry.
+            self.assertEqual(
+                self.window.marked_keys, {app_key(app) for app in apps}
+            )
+            self.assertEqual(
+                self._marked_file()["marked"],
+                sorted(self.window.marked_keys),
+            )
+
+            report = progress._buffer.get_text(
+                progress._buffer.get_start_iter(),
+                progress._buffer.get_end_iter(),
+                False,
+            )
+            self.assertIn("[FAIL] Firefox: snapd is not running", report)
+            self.assertIn("[FAIL] Gimp: flatpak exited 1", report)
+            self.assertIn(summary, report)
+
+            # The window still refreshes after a failure.
+            self.assertEqual(requested[-1], "scan")
+            self.assertFalse(self.window.reload_button.get_sensitive())
+            self.assertEqual(
+                self.window.window_title.get_subtitle(), "Scanning…"
+            )
+
+    def test_apt_batch_shows_the_cascade_and_honours_the_purge_checkbox(self):
+        apps = [
+            AppEntry(
+                name="Vim",
+                manager="APT",
+                source="Ubuntu 24.04",
+                package_id="vim",
+                version="2:9.1.0",
+            ),
+            AppEntry(
+                name="Nano",
+                manager="APT",
+                source="Ubuntu 24.04",
+                package_id="nano",
+                version="7.2-1",
+            ),
+        ]
+        self._populate(apps)
+        self.window.selection.select_item(0, False)
+        self.window.selection.select_item(1, False)
+        self.assertTrue(_wait_until(lambda: self.window.selected_count == 2))
+        self.window.on_mark_clicked()
+
+        cascade = ["vim", "vim-runtime", "xxd"]
+        warning = "Removing vim also removes the vim-tiny metapackage."
+        apt_preview = {
+            "has_apt": True,
+            "apt_ok": True,
+            "preview": "The following packages will be REMOVED:\n  "
+            + " ".join(cascade),
+            "blocked": [],
+            "blocked_keys": set(),
+            "removed_packages": list(cascade),
+            "warnings": [warning],
+            "plan": {"simulate": "passed"},
+        }
+
+        dialogs = []
+        plan = {}
+        real_confirm = ConfirmPlanDialog
+
+        def _build_confirm(*args, **kwargs):
+            plan["title"] = args[1]
+            plan.update(kwargs)
+            dialog = real_confirm(*args, **kwargs)
+            dialogs.append(dialog)
+            return dialog
+
+        progress_dialogs = []
+        real_progress = TaskProgressDialog
+
+        def _build_progress(*args, **kwargs):
+            dialog = real_progress(*args, **kwargs)
+            progress_dialogs.append(dialog)
+            return dialog
+
+        def _close_leftovers():
+            for leftover in [*dialogs, *progress_dialogs]:
+                try:
+                    leftover.force_close()
+                except Exception:
+                    pass
+
+        self.addCleanup(_close_leftovers)
+
+        prepare = Mock(return_value=apt_preview)
+        results = [(app, True, "removed") for app in apps]
+        execution = Mock(return_value=(results, "Removed 2 apps."))
+        requested = []
+
+        def _inline(work, on_done=None, on_error=None, **kwargs):
+            name = kwargs.get("name")
+            requested.append(name)
+            if name == "scan":
+                return
+            try:
+                result = work()
+            except Exception as error:
+                if on_error is not None:
+                    on_error(error)
+                return
+            if on_done is not None:
+                on_done(result)
+
+        def _inline_estimate(work, on_done=None, on_error=None, **kwargs):
+            if on_done is not None:
+                on_done(work())
+
+        with (
+            patch("appector.window.run_async", side_effect=_inline),
+            patch("appector.ui.tasks.run_async", side_effect=_inline_estimate),
+            patch("appector.window.ConfirmPlanDialog", side_effect=_build_confirm),
+            patch("appector.window.TaskProgressDialog", side_effect=_build_progress),
+            patch(
+                "appector.window.prepare_apt_batch_preview",
+                side_effect=prepare,
+            ),
+            patch(
+                "appector.window.get_removal_size_estimate",
+                return_value="Estimated space to be freed: about 20 MiB.",
+            ),
+            patch("appector.window.execute_batch_removal", execution),
+            patch.object(self.window, "show_message") as message,
+        ):
+            self.window.on_remove_marked_clicked()
+
+            # An APT batch first runs the dependency check in the background,
+            # so the user sees "Preparing removal" rather than a frozen window.
+            preparing = [
+                dialog
+                for dialog in progress_dialogs
+                if dialog.get_title() == "Preparing removal"
+            ]
+            self.assertEqual(
+                len(preparing), 1, "no APT dependency-check dialog"
+            )
+            self.assertEqual(
+                preparing[0]._status_label.get_label(),
+                "Checking APT dependencies…",
+            )
+            self.assertEqual(prepare.call_count, 1)
+            self.assertEqual(
+                [app.package_id for app in prepare.call_args.args[0]],
+                ["vim", "nano"],
+            )
+
+            self.assertTrue(
+                _wait_until(lambda: len(dialogs) == 1),
+                "the dependency cascade never reached a preview",
+            )
+            # The dependency-check dialog is dismissed once the plan exists.
+            self.assertIsNone(self.window.progress_dialog)
+
+            self.assertEqual(plan["title"], "Remove 2 marked apps?")
+            # The full apt cascade is in the preview, not just the two apps.
+            self.assertEqual(plan["also_removed"], cascade)
+            self.assertIn(warning, plan["warnings"])
+            self.assertFalse(
+                any("skipped" in text for text in plan["warnings"]),
+                "nothing was skipped, so nothing may claim it was",
+            )
+            self.assertTrue(
+                any("Timeshift" in note for note in plan["notes"]),
+                "the APT snapshot reminder is missing",
+            )
+
+            checks = [
+                widget
+                for widget in _descendants(plan["extra_widget"])
+                if isinstance(widget, Gtk.CheckButton)
+            ]
+            self.assertEqual(len(checks), 1)
+            self.assertIn(
+                "Purge APT configuration files", checks[0].get_label()
+            )
+            self.assertFalse(
+                checks[0].get_active(),
+                "purging configuration files must be opt-in",
+            )
+
+            checks[0].set_active(True)
+            dialogs[0]._on_confirm_clicked(dialogs[0]._confirm_button)
+
+            self.assertTrue(
+                execution.call_args.kwargs.get("purge"),
+                "the ticked purge checkbox did not reach the executor",
+            )
+            self.assertEqual(
+                execution.call_args.kwargs.get("apt_plan"),
+                apt_preview["plan"],
+                "the confirmed simulation plan did not reach the executor",
+            )
+
+            self.assertTrue(_wait_until(lambda: self.window.marked_keys == set()))
+            message.assert_called_once()
+            self.assertEqual(message.call_args.args[0], "Removal finished")
+            self.assertEqual(requested[-1], "scan")
 
 
 @unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
