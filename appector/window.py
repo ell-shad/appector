@@ -22,6 +22,7 @@ from .ui.review_dialogs import FlatpakRefReviewDialog
 from .ui.progress_dialog import TaskProgressDialog
 from .ui.tasks import CancelToken, run_async
 from .ui.sensitivity import sensitivity_state
+from .ui.icons import IconPixbufCache
 from . import __version__
 from .updater import check_for_update
 from .actions import (
@@ -1554,7 +1555,12 @@ class MainWindow(Adw.ApplicationWindow):
             self.reload()
 
             if success:
-                self.install_progress_dialog.close()
+                # `close()` is refused while the dialog still blocks closing,
+                # so finish it first; otherwise a successful install left its
+                # progress dialog on screen for good.
+                dialog = self.install_progress_dialog
+                dialog.finish_success("Installation finished.")
+                dialog.close()
                 self.install_progress_dialog = None
                 self.show_message(
                     "Installation finished",
@@ -2312,7 +2318,12 @@ class MainWindow(Adw.ApplicationWindow):
             self.reload()
 
             if success:
-                self.install_progress_dialog.close()
+                # `close()` is refused while the dialog still blocks closing,
+                # so finish it first; otherwise a successful install left its
+                # progress dialog on screen for good.
+                dialog = self.install_progress_dialog
+                dialog.finish_success("Installation finished.")
+                dialog.close()
                 self.install_progress_dialog = None
                 self.show_message(
                     "Installation finished",
@@ -4341,6 +4352,23 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.set_image_from_icon(image, getattr(item, "icon", ""))
 
+    def _icon_pixbuf_cache(self):
+        """Decoded file icons, kept across list rebuilds (G-06)."""
+        cache = getattr(self, "_icon_cache", None)
+
+        if cache is None:
+            cache = IconPixbufCache(
+                lambda path, size: GdkPixbuf.Pixbuf.new_from_file_at_scale(
+                    path,
+                    size,
+                    size,
+                    True,
+                )
+            )
+            self._icon_cache = cache
+
+        return cache
+
     def set_image_from_icon(self, image, icon, pixel_size=16):
         fallback = "application-x-executable-symbolic"
 
@@ -4353,23 +4381,20 @@ class MainWindow(Adw.ApplicationWindow):
         icon_path = Path(icon).expanduser()
 
         if icon.startswith("/") or icon.startswith("~"):
-            if icon_path.exists():
-                try:
-                    pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(
-                        str(icon_path),
-                        pixel_size,
-                        pixel_size,
-                        True,
-                    )
+            pixbuf = None
 
-                    image.set_from_pixbuf(pixbuf)
-                    return
-                except Exception:
-                    image.set_from_icon_name(fallback)
-                    return
-            else:
-                image.set_from_icon_name(fallback)
+            if icon_path.exists():
+                pixbuf = self._icon_pixbuf_cache().get(
+                    str(icon_path),
+                    pixel_size,
+                )
+
+            if pixbuf is not None:
+                image.set_from_pixbuf(pixbuf)
                 return
+
+            image.set_from_icon_name(fallback)
+            return
 
         image.set_from_icon_name(icon)
 
