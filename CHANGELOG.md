@@ -43,7 +43,14 @@ therefore cannot see pre-releases.
   rows: selecting one and several rows, the action bar's Mark/Unmark, the row
   checkbox, activating a row into a real details dialog, and a rescan keeping
   the selection on the same apps. It drives the list model and the window's
-  own handlers, not synthetic pointer events.
+  own handlers, not synthetic pointer events. One test chains the removal
+  workflow — mark, preview, confirm, execute, refresh — with only the
+  destructive call and the disk-size estimate stubbed: it checks the plan the
+  confirmation dialog displays (selection, no invented dependency cascade,
+  the policy's risk row per item), that confirmation stays disabled until the
+  estimate lands, that confirming runs the plan through the progress dialog
+  with purge off, that successful items are unmarked and the state file
+  cleared, that the progress dialog closes, and that a rescan is requested.
 - A disposable `vm-integration` CI job installs the built `.deb` in a
   throwaway Ubuntu container and runs `tests/test_vm_integration.py`
   (`APPECTOR_VM_INTEGRATION=1`): it checks the installed helper, policy and

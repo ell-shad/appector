@@ -379,8 +379,19 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       cancellation; batch partial failure; post-operation refresh.
       `tests/test_ui_lifecycle.py` covers the cancellation dialog's lifecycle (running task
       cannot be closed, Cancel says "Cancelling…" and waits, a terminal state frees Close,
-      a partial stop reads "Stopped (partial)." and closing a running dialog cancels it). The
-      end-to-end mark/preview/confirm/execute chain is still not executed in a test.
+      a partial stop reads "Stopped (partial)." and closing a running dialog cancels it).
+      `MarkPreviewConfirmExecuteTests` now chains mark → preview → confirm → execute → refresh
+      for Snap/Flatpak entries with only `execute_batch_removal` and the size estimate stubbed:
+      it checks the plan the real `ConfirmPlanDialog` displays (both rows, no `also_removed`
+      cascade invented without an APT preview, one policy risk row per item), that the confirm
+      button stays disabled until the estimate lands, that confirming passes the marked apps
+      with `purge=False` to the executor, that the successes leave the marked set and
+      `marked.json`, that the progress dialog closes, and that a rescan is requested with the
+      spinner/subtitle state a user would see. Still not executed as a workflow: the APT
+      dependency-preview path (`apt-prepare` worker → cascade), a failed or partial batch
+      (the `Stopped (partial)` dialog is only driven directly), installation, and the refresh
+      that would actually repopulate the list (the scan is stubbed, so the post-removal list
+      state is unverified).
 - [x] Mutation-style tests for the new gates (user-Flatpak `is_blocked`, metadata gate).
       The call-site tests pin both: blocking or gating removal makes them fail, and
       `MetadataGateTests` covers the remove and autoremove call sites, not just the helper.

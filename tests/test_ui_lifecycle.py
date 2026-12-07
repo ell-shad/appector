@@ -30,6 +30,7 @@ try:
 
     from gi.repository import Adw, GLib, Gtk
 
+    from appector.ui.confirm_dialog import ConfirmPlanDialog
     from appector.ui.details_window import DetailsWindow
     from appector.ui.progress_dialog import TaskProgressDialog
     from appector.ui.tasks import CancelToken
@@ -185,15 +186,8 @@ class MainWindowLifecycleTests(unittest.TestCase):
         self.assertEqual(state["view_mode"], "grid")
 
 
-@unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
-class MainWindowSelectionAndRowTests(unittest.TestCase):
-    """Selection, row activation and marking on the real list model.
-
-    The lifecycle tests stop at "the window is up"; these drive the rows
-    themselves: selecting, activating a row, the row checkbox, the action
-    bar's Mark/Unmark, and what a rescan does to a selection. The list is
-    populated with fixed entries instead of scanning the machine.
-    """
+class _MainWindowHarness:
+    """A real MainWindow with scanning and on-disk state isolated per test."""
 
     def setUp(self):
         state_home = tempfile.TemporaryDirectory()
@@ -236,6 +230,17 @@ class MainWindowSelectionAndRowTests(unittest.TestCase):
     def _marked_file(self):
         path = Path(self.state_home) / "appector" / "marked.json"
         return json.loads(path.read_text(encoding="utf-8"))
+
+
+@unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
+class MainWindowSelectionAndRowTests(_MainWindowHarness, unittest.TestCase):
+    """Selection, row activation and marking on the real list model.
+
+    The lifecycle tests stop at "the window is up"; these drive the rows
+    themselves: selecting, activating a row, the row checkbox, the action
+    bar's Mark/Unmark, and what a rescan does to a selection. The list is
+    populated with fixed entries instead of scanning the machine.
+    """
 
     def test_selecting_a_row_updates_the_action_bar(self):
         self._populate()
@@ -350,6 +355,148 @@ class MainWindowSelectionAndRowTests(unittest.TestCase):
                 lambda: self.window.selection_label.get_label() == "1 selected"
             )
         )
+
+
+@unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
+class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
+    """Mark -> preview -> confirm -> execute -> refresh, end to end.
+
+    The destructive step (`execute_batch_removal`) and the disk-size estimate
+    are stubbed; everything else is real: the marked-removal entry point, the
+    confirmation dialog the user actually sees, the progress dialog, the
+    per-result bookkeeping and the refresh request. Snap and Flatpak entries
+    are used so the workflow takes the direct preview path (an APT batch first
+    runs the dependency-preview worker, which is a separate mechanism).
+    """
+
+    def test_marked_apps_are_previewed_confirmed_removed_and_refreshed(self):
+        removable = [
+            app for app in _sample_apps() if app.manager != "APT"
+        ]
+        self._populate(removable)
+        self.window.selection.select_item(0, False)
+        self.window.selection.select_item(1, False)
+        self.assertTrue(_wait_until(lambda: self.window.selected_count == 2))
+        self.window.on_mark_clicked()
+        self.assertEqual(len(self.window.marked_keys), 2)
+
+        dialogs = []
+        plan = {}
+        real_confirm = ConfirmPlanDialog
+
+        def _build_confirm(*args, **kwargs):
+            plan["title"] = args[1]
+            plan.update(kwargs)
+            dialog = real_confirm(*args, **kwargs)
+            dialogs.append(dialog)
+            return dialog
+
+        def _close_leftover_dialogs():
+            for leftover in dialogs:
+                try:
+                    leftover.force_close()
+                except Exception:
+                    pass
+
+        self.addCleanup(_close_leftover_dialogs)
+
+        results = [(app, True, "removed") for app in removable]
+        execution = Mock(return_value=(results, "Removed 2 apps."))
+        requested = []
+
+        def _inline(work, on_done=None, on_error=None, **kwargs):
+            name = kwargs.get("name")
+            requested.append(name)
+            if name == "scan":
+                # The refresh is the assertion; do not scan the machine.
+                return
+            try:
+                result = work()
+            except Exception as error:
+                if on_error is not None:
+                    on_error(error)
+                return
+            if on_done is not None:
+                on_done(result)
+
+        def _inline_estimate(work, on_done=None, on_error=None, **kwargs):
+            if on_done is not None:
+                on_done(work())
+
+        with (
+            patch("appector.window.run_async", side_effect=_inline),
+            patch("appector.ui.tasks.run_async", side_effect=_inline_estimate),
+            patch("appector.window.ConfirmPlanDialog", side_effect=_build_confirm),
+            patch(
+                "appector.window.get_removal_size_estimate",
+                return_value="Estimated space to be freed: about 40 MiB.",
+            ),
+            patch("appector.window.execute_batch_removal", execution),
+            patch.object(self.window, "show_message") as message,
+        ):
+            self.window.on_remove_marked_clicked()
+
+            self.assertEqual(len(dialogs), 1, "no preview was shown")
+            self.assertEqual(plan["title"], "Remove 2 marked apps?")
+            self.assertEqual(
+                sorted(plan["selected"]),
+                ["Firefox (Snap)", "Gimp (Flatpak)"],
+            )
+            self.assertEqual(plan["confirm_label"], "Remove")
+            self.assertTrue(plan["destructive"])
+            # No APT cascade here: the preview must not invent one.
+            self.assertIsNone(plan["also_removed"])
+            self.assertIsNone(plan["files_to_delete"])
+            # Every row carries the policy's risk reason.
+            self.assertEqual(
+                sorted(name for name, _risk, _reason in plan["risk_rows"]),
+                ["Firefox", "Gimp"],
+            )
+
+            dialog = dialogs[0]
+            self.assertEqual(dialog._confirm_button.get_label(), "Remove")
+            self.assertTrue(
+                dialog._confirm_button.get_sensitive(),
+                "an unfinished disk estimate still blocks confirmation",
+            )
+            self.assertEqual(
+                dialog._disk_label.get_label(),
+                "Estimated space to be freed: about 40 MiB.",
+            )
+
+            dialog._on_confirm_clicked(dialog._confirm_button)
+
+            self.assertEqual(
+                execution.call_count, 1, "confirming did not run the plan"
+            )
+            executed = execution.call_args.args[0]
+            self.assertEqual(
+                [app.package_id for app in executed],
+                [app.package_id for app in removable],
+            )
+            self.assertFalse(execution.call_args.kwargs.get("purge", False))
+
+            # on_batch_finished runs from the main loop after the worker.
+            self.assertTrue(
+                _wait_until(lambda: self.window.marked_keys == set()),
+                "successful removals were not cleared from the marked set",
+            )
+
+            self.assertEqual(self._marked_file()["marked"], [])
+            self.assertIsNone(
+                self.window.install_progress_dialog,
+                "the progress dialog stayed open after success",
+            )
+            message.assert_called_once()
+            self.assertEqual(message.call_args.args[0], "Removal finished")
+            # The refresh is requested through the real reload path, and the
+            # window shows it is scanning again.
+            self.assertEqual(requested[-1], "scan")
+            self.assertEqual(requested.count("scan"), 1)
+            self.assertFalse(self.window.reload_button.get_sensitive())
+            self.assertEqual(
+                self.window.window_title.get_subtitle(), "Scanning…"
+            )
 
 
 @unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
