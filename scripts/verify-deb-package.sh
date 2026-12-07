@@ -82,8 +82,11 @@ cmp -s "$TEMP/usr/share/polkit-1/actions/com.appector.appector.policy" \
     "$ROOT/helper/com.appector.appector.policy" \
     || fail "the packaged polkit policy differs from the source policy"
 
-# The launcher must run the packaged package, not a source checkout.
+# The launcher must run the packaged package, not a source checkout, and
+# must not leave bytecode caches in the dpkg-owned /usr/lib/appector.
 grep -q 'exec /usr/bin/python3 -m appector' "$TEMP/usr/bin/appector" \
     || fail "/usr/bin/appector does not exec the installed package"
+grep -q 'PYTHONDONTWRITEBYTECODE=1' "$TEMP/usr/bin/appector" \
+    || fail "/usr/bin/appector would write .pyc files into /usr/lib/appector"
 
 printf 'verify-deb-package: %s is consistent\n' "$PACKAGE"
