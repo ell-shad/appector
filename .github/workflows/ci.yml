@@ -231,6 +231,42 @@ jobs:
           fi
           exit "$status"
 
+      - name: Record the files the package owns
+        # `dpkg -L` is the authoritative list of what the purge has to delete;
+        # the post-purge check compares the filesystem against it. Written
+        # even when an earlier step failed, so the check reports a missing
+        # install as a failure instead of skipping.
+        if: always()
+        run: |
+          dpkg -L appector > /tmp/appector-owned-files 2>/tmp/dpkg-l.log || true
+          cat /tmp/dpkg-l.log
+          wc -l /tmp/appector-owned-files
+
       - name: Remove the package
         if: always()
-        run: apt-get remove --yes appector || true
+        run: |
+          set +e
+          apt-get purge --yes appector >/tmp/apt-purge.log 2>&1
+          status=$?
+          tail -n 20 /tmp/apt-purge.log
+          # Best effort: cleanup must still happen when a test above failed.
+          # The next step fails if the package is still installed.
+          exit 0
+
+      - name: Check that nothing the package owned survives the removal
+        if: always()
+        env:
+          APPECTOR_VM_INTEGRATION: "1"
+          APPECTOR_VM_PACKAGE_REMOVED: "1"
+          APPECTOR_VM_OWNED_FILES: /tmp/appector-owned-files
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set +e
+          python3 -m unittest tests.test_vm_integration.PackageRemovalTests -v \
+            >/tmp/vm-residuals.log 2>&1
+          status=$?
+          cat /tmp/vm-residuals.log
+          if [ "$status" -ne 0 ]; then
+            echo "::error::residual check exited $status: $(grep -E '^(FAIL|ERROR):|Error:|^Ran |^FAILED' /tmp/vm-residuals.log | tail -n 8 | tr '\n' '|')"
+          fi
+          exit "$status"
