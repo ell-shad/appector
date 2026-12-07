@@ -45,6 +45,7 @@ class TaskProgressDialog(Adw.Dialog):
         self._flush_source = None
         self._finished = False
         self._cancel_requested = False
+        self._closed = False
         self._pulse_source = None
 
         self.set_content_width(640)
@@ -177,6 +178,10 @@ class TaskProgressDialog(Adw.Dialog):
         return False
 
     def _on_closed(self, _dialog):
+        # ``closed`` can arrive while the dialog is being torn down, so the
+        # handlers below must not touch its children (that dereferences
+        # finalised widgets).
+        self._closed = True
         if not self._finished:
             # Something closed the dialog despite can_close(False); stop the
             # work rather than leave it running unseen.
@@ -194,6 +199,8 @@ class TaskProgressDialog(Adw.Dialog):
         if self._flush_source is not None:
             GLib.source_remove(self._flush_source)
             self._flush_source = None
+        if self._closed:
+            return
         self._cancel_button.set_visible(False)
         self._close_button.set_visible(True)
         self.set_can_close(True)
