@@ -43,6 +43,20 @@ except Exception:
     GTK_AVAILABLE = False
 
 
+def _wait_until(predicate, timeout=3.0):
+    """Run the default main context until ``predicate`` is true or time is up.
+
+    GTK/Adw deliver debounce timers and dialog ``closed`` signals from the main
+    loop, so a test that only calls setter methods has to pump it explicitly.
+    """
+    context = GLib.MainContext.default()
+    deadline = time.monotonic() + timeout
+    while not predicate() and time.monotonic() < deadline:
+        context.iteration(False)
+        time.sleep(0.01)
+    return predicate()
+
+
 def _application():
     """An unregistered Adw.Application: enough to parent a real window."""
     return Adw.Application(
@@ -116,16 +130,9 @@ class MainWindowLifecycleTests(unittest.TestCase):
 
     def test_search_debounce_applies_the_text_once(self):
         self.window.search_entry.set_text("vim")
-        self.assertEqual(self.window.search_text, "vim")
 
-        deadline = time.monotonic() + 3
-        while (
-            getattr(self.window, "_search_debounce_id", None) is not None
-            and time.monotonic() < deadline
-        ):
-            GLib.MainContext.default().iteration(False)
-            time.sleep(0.02)
-
+        # The search text is applied by a debounce timer, not synchronously.
+        self.assertTrue(_wait_until(lambda: self.window.search_text == "vim"))
         self.assertIsNone(getattr(self.window, "_search_debounce_id", None))
         self.assertEqual(self.window.search_text, "vim")
 
@@ -247,7 +254,8 @@ class ProgressDialogLifecycleTests(unittest.TestCase):
 
         dialog.force_close()
 
-        self.assertTrue(self.token.cancelled)
+        # ``closed`` is emitted from the main loop, not inside force_close().
+        self.assertTrue(_wait_until(lambda: self.token.cancelled))
 
 
 if __name__ == "__main__":
