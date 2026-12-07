@@ -1734,12 +1734,6 @@ def prepare_apt_batch_preview(apps, purge=False):
     success, output, removed_packages = simulate_apt_remove_multiple(apt_ids, purge=purge)
 
     preview["removed_packages"] = removed_packages
-    if success:
-        preview["plan"] = Plan(
-            action="batch-remove",
-            package_ids=list(apt_ids),
-            removed_preview=list(removed_packages),
-        )
 
     if not success:
         preview["apt_ok"] = False
@@ -1832,6 +1826,14 @@ def prepare_apt_batch_preview(apps, purge=False):
             preview["blocked_keys"].add(app_key(app))
 
         return preview
+
+    # Only a simulation that survived every check may become a plan: a
+    # blocked batch must not carry an executable plan it could run later.
+    preview["plan"] = Plan(
+        action="batch-remove",
+        package_ids=list(apt_ids),
+        removed_preview=list(removed_packages),
+    )
 
     selected_packages = sorted(
         {

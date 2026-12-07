@@ -105,6 +105,12 @@ therefore cannot see pre-releases.
 
 ### Fixed
 
+- A batch APT preview that is blocked no longer carries an executable plan.
+  `prepare_apt_batch_preview` built the plan as soon as the simulation
+  succeeded, before the confirmation, critical-package and size checks ran, so
+  a blocked preview could hand a plan to a batch that still contained other
+  managers' apps. The plan is now only built for a simulation that survived
+  every check.
 - A partially blocked APT batch now explains every dropped item in the
   confirmation. The safety-policy skips already produced a count, but an item
   apt's own preview refused disappeared from the plan without a word; each one

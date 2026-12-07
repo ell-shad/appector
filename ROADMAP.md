@@ -419,13 +419,22 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       `• <name>: <reason>` line per dropped package, and both marks stay in the window and in
       `marked.json`. Each case now shares one `_removal_workflow` helper that stubs only the
       system edges and returns the captured confirm dialogs and their arguments, the progress
-      dialogs, the async request names and the message mock. Still not executed as a workflow:
-      what the real executor classifies as failed versus cancelled and what apt's simulation
-      really returns (both are supplied by stubs; the VM job covers only a whole-operation
-      cancel), a real `apt_ok` false from an actual simulation, the mixed-manager case where
-      APT items are dropped but Snap/Flatpak ones survive, the purge backup itself,
-      installation, and the refresh that would actually repopulate the list (the scan is
-      stubbed, so the post-removal list state is unverified).
+      dialogs, the async request names and the message mock. A seventh case covers a dropped APT
+      item beside a surviving Snap one: only the APT app goes through the dependency check, the
+      confirm dialog still opens for the Snap app with no cascade, the drop is explained, the
+      executor receives only the Snap app, and the refused mark survives. `tests/test_apt_preview.py`
+      then covers the real `prepare_apt_batch_preview` with only `simulate_apt_remove_multiple`
+      stubbed: policy-blocked and unsafe ids are dropped before apt is asked (and never reach
+      it), a wholly blocked batch never runs apt, purge reaches the simulation, and the failed /
+      unconfirmed / critical-package / over-`APT_MAX_REMOVALS` branches each block every valid
+      app with their own reason while a passing simulation produces a `Plan` bound to the ids and
+      the removal preview. Only a simulation that survived those checks yields a plan now; a
+      blocked preview used to carry one anyway, which a later batch could have run. Still not
+      executed as a workflow: what the real executor classifies as failed versus cancelled and
+      what a real `apt -s` run returns (both are supplied by stubs; the VM job covers only a
+      whole-operation cancel), the purge backup itself, installation, and the refresh that would
+      actually repopulate the list (the scan is stubbed, so the post-removal list state is
+      unverified).
 - [x] Mutation-style tests for the new gates (user-Flatpak `is_blocked`, metadata gate).
       The call-site tests pin both: blocking or gating removal makes them fail, and
       `MetadataGateTests` covers the remove and autoremove call sites, not just the helper.
