@@ -270,7 +270,7 @@ Turn three reviews into one tracked backlog; no product code changes.
 
 ### Phase 4 — Concurrency & GUI lifecycle *(M)*
 
-- [ ] **CONCUR-1** — a single `FlowCoordinator` (or mutex + state enum) on the app object:
+- [x] **CONCUR-1** — a single `FlowCoordinator` (or mutex + state enum) on the app object:
       `IDLE → SIMULATING → AWAITING_CONSENT → APPLYING → DONE/FAILED/CANCELLED`. Reject new
       flows while non-idle with an inline toast; one progress window at a time, obtained only
       through the coordinator; retire shared `self.progress_window` /
@@ -279,16 +279,39 @@ Turn three reviews into one tracked backlog; no product code changes.
       `can-close` and only emits `close-attempt`; it does not close a dialog that blocked closing.
       Only `force_close()` (or the parent tearing down) does, so coordinator code must not assume
       `close()` worked while a flow is running.
-- [ ] Disable action buttons reactively off coordinator state instead of per-handler sensitivity
+      **Done (2026-12-07):** `appector/flow.py` gained `Flow` (the state machine above, plus
+      `PREPARING` before simulate and a `PREPARING → SUCCEEDED` fast path for consent-gone
+      flows) and `FlowCoordinator` — app-wide via `_app_coordinator(app)`, `begin(kind)` returns
+      `None` while busy (the caller shows an inline toast), `release()` only from a terminal
+      state, `observe(cb)` broadcasts on begin / every state change / release, `busy` = a flow is
+      held, `attach_dialog` refuses over an unfinished dialog and replaces a finished one.
+      Every window.py and details_window.py flow runs through it (`begin_flow` /
+      `_release_flow(expected)` ownership guard; a live flow force-fails on an invalid
+      transition). The scan flow owns the refresh button and `reload()` routes three ways:
+      gate free → gated scan, live flow → silent `_pending_reload` replayed after release,
+      terminal-but-held → ungated scan. Shared `progress_window`/`install_progress_window`
+      slots are gone; the dialog travels `(flow, dialog)` through the worker to its finish
+      handler. Tests: `tests/test_flow.py`, `tests/test_flow_coordinator.py` (35 cases:
+      transitions, observer isolation, dialog ownership).
+- [x] Disable action buttons reactively off coordinator state instead of per-handler sensitivity
       toggles; destructive actions enabled only while selection + preview + policy are current.
       **Step taken (2026-12-07):** the availability rules now live in one place,
       `appector/ui/sensitivity.py` — `sensitivity_state(...)` turns the counts the window
       already tracks into a frozen `UiSensitivity` that `update_selection_ui`,
       `update_marked_ui` and the context menu all read, instead of each call site computing
       `count > 0` inline. `tests/test_ui_sensitivity.py` pins the table (a blocked mark alone
-      must not enable removal; filters and Clear all need any mark at all). The coordinator
-      still has to *own* that state; until then a handler can still enable a button directly.
-- [ ] **G-06** — icon pixbuf cache; incremental mark updates via property changes +
+      must not enable removal; filters and Clear all need any mark at all).
+      **Coordinator ownership done (2026-12-07):** the window observes the coordinator
+      (`coordinator.observe(self._on_flow_changed)`); while a flow is held the observer dims
+      the five actions that *start* an operation (install, cleanup-residuals, check-updates,
+      check-appector-updates, refresh) and `update_marked_ui` ANDs `coordinator.busy` into the
+      removal controls, so handlers no longer toggle sensitivity themselves. The scan button is
+      the one exception (its GTK `win.refresh` action binding would override any observer
+      write), so `_scanning` state lives on the window and the observer re-asserts
+      `reload_button.set_sensitive(not busy and not _scanning)` with the final word;
+      `update_context_menu_state` also ANDs busy into "Remove marked". A broken observer
+      cannot break release (coordinator swallows observer exceptions).
+- [x] **G-06** — icon pixbuf cache; incremental mark updates via property changes +
   `filter.changed()`; `SorterChange.DIFFERENT` instead of the sorter-reset hack.
       **Icon cache done (2026-12-07):** `appector/ui/icons.py` keeps decoded file icons in a
       bounded LRU keyed by (path, size) with the loader injected, and `set_image_from_icon`
@@ -297,8 +320,18 @@ Turn three reviews into one tracked backlog; no product code changes.
       deliberately not cached (GTK caches those itself and invalidates on theme change).
       `tests/test_ui_icons.py` pins hit/miss, per-size entries, retry after failure, LRU
       eviction. No speedup was measured — this environment has no GTK, so the claim is
-      "one decode per icon" by construction, not a benchmark. Still open: incremental mark
-      updates and `SorterChange.DIFFERENT`.
+      "one decode per icon" by construction, not a benchmark.
+      **Incremental marks done (2026-12-07):** `Gtk.ListView` rows now *sync* their check
+      cell from the item's `marked` property instead of the mark path splicing the model.
+      Each row binds a `notify::marked` sync on bind and disconnects it on unbind
+      (`on_unbind_check_cell` / `_drop_marked_sync`). The five mark paths (`mark_items`,
+      `unmark_items`, `mark_all_visible`, `unmark_all_visible`, `clear_all_marks`) call
+      `_apply_mark_state(items)` — which toggles the cell, updates the sort position via
+      `marked_sorter.changed(Gtk.SorterChange.DIFFERENT)` and re-evaluates the filter only
+      when "marked only" is on — instead of `rebuild_list()`; `rebuild_list()` is now only
+      called from populate. `on_check_toggled` early-returns when the state already matches,
+      so the programmatic sync does not echo back through the toggle handler. Rows keep
+      their objects across a mark, so selection survives marking.
 - [x] **G-08** — remove `set_focusable(False)` where keyboard access is needed, rename the
       check-glyph column header, accessible labels on view toggles. Scope buttons and manager
       chips are tabbable again, the mark checkbox stays focusable and labelled, the column
@@ -312,8 +345,27 @@ Turn three reviews into one tracked backlog; no product code changes.
       `finish_results`/`finish_failure`/`set_status`/`close`, and `progress_window` /
       `install_progress_window` renamed to `*_progress_dialog`. This also fixes the failed
       install and purge paths calling a `finish_batch_results` method the dialog never had.
-- [ ] **G-09 remainder** — unify the remaining Gtk/Adw dialogs, context menu on both views,
+- [x] **G-09 remainder** — unify the remaining Gtk/Adw dialogs, context menu on both views,
       destroy rather than close legacy dialogs (GUI-only; needs visual verification).
+      **Done (2026-12-07), not visually verified (headless env):**
+      - *Message dialogs unified on `Adw.AlertDialog`:* `show_message` (keeps its
+        `title, message, message_type=None` signature — the severity argument is accepted and
+        ignored, alerts carry no icon), the Appector-update result (Close / Open Release as
+        named responses with the release URL in the response handler), the details-window
+        removal result, and `_show_confirm_dialog` — whose `hasattr(Adw, "AlertDialog")`
+        fallback was dead weight: the deb requires `libadwaita-1-0 (>= 1.5)` and
+        `Adw.AlertDialog` is 1.5+, so the `Gtk.MessageDialog` else-branch is deleted.
+      - *Context menu on both views:* `grid_context_popover` is parented to `grid_view`; the
+        right-click gesture carries its `view` as user-data, `_grid_item_at(x, y)` walks
+        `grid_view.pick()` to the card's `_app_item`, and `on_right_click_released` resolves
+        the item/position per view before building the same menu model.
+      - *Legacy content dialogs keep `Gtk.Dialog`* (Action Log, Available updates, Cleanup &
+        residuals, Pre-purge backups, residual selection, install dialog — the last is pinned
+        to `Gtk.Dialog` by `tests/test_ui_smoke.py`) but every `.close()` on them became
+        `.destroy()`: `close()` only *requests* a close, `destroy()` tears the dialog down.
+        Adw dialogs (progress, reviews, confirm, details) keep `close()`/`force_close()`
+        because `Adw.Dialog.close()` honours `can-close`.
+      - Zero `Gtk.MessageDialog` constructions remain in `appector/`.
 - **Exit:** overlapping flows impossible; one progress dialog; no orphaned modals.
 
 ### Phase 5 — Structural decomposition *(L, sustained; start after Phases 1–2 land)*

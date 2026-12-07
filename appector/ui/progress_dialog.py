@@ -37,10 +37,16 @@ class TaskProgressDialog(Adw.Dialog):
         run_async(work, dialog.finish_success, dialog.finish_failure)
     """
 
-    def __init__(self, parent, title="Working…", cancel_token: CancelToken = None):
+    def __init__(self, parent, title="Working…", cancel_token: CancelToken = None,
+                 flow=None):
         super().__init__()
         self.set_title(title)
         self._cancel_token = cancel_token
+        # CONCUR-1: the flow this dialog belongs to; a cancel click moves
+        # it to CANCELLING (or straight to CANCELLED before anything
+        # mutated), so the state machine records the user's intent the
+        # moment it happens rather than when the worker reports back.
+        self._flow = flow
         self._pending_lines = []
         self._flush_source = None
         self._finished = False
@@ -135,6 +141,11 @@ class TaskProgressDialog(Adw.Dialog):
         self.set_status("Cancelling…")
         if self._cancel_token is not None:
             self._cancel_token.cancel()
+        if self._flow is not None:
+            try:
+                self._flow.request_cancel()
+            except Exception:  # state bookkeeping must never block the cancel
+                pass
 
     # -- Public API --------------------------------------------------------
 
@@ -256,3 +267,13 @@ class TaskProgressDialog(Adw.Dialog):
         self.append_output(message)
         self.flush_output()
         return False
+
+    @property
+    def finished(self):
+        """True once a ``finish_*`` or a close has completed the dialog.
+
+        The coordinator uses this to tell "may be replaced" from "still
+        running" when a flow moves from its prepare dialog to its
+        execution dialog.
+        """
+        return self._finished

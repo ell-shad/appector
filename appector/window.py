@@ -23,6 +23,7 @@ from .ui.progress_dialog import TaskProgressDialog
 from .ui.tasks import CancelToken, run_async
 from .ui.sensitivity import sensitivity_state
 from .ui.icons import IconPixbufCache
+from .flow import FlowCoordinator, FlowState, InvalidTransition
 from . import __version__
 from .updater import check_for_update
 from .actions import (
@@ -158,6 +159,28 @@ def compare_version_items(first, second, _user_data=None):
     )
 
 
+def _app_coordinator(app):
+    """The app-wide :class:`FlowCoordinator` (CONCUR-1).
+
+    It lives on the application object so every window shares one gate —
+    two flows at once is impossible even with more than one window.
+    Plain ``Adw.Application`` instances (the Xvfb tests build one) get a
+    coordinator attached lazily, so ownership does not depend on the
+    concrete application class.
+    """
+    coordinator = getattr(app, "flow_coordinator", None)
+    if coordinator is None:
+        coordinator = FlowCoordinator()
+        try:
+            app.flow_coordinator = coordinator
+        except (AttributeError, TypeError):
+            # An application object that rejects attributes (a mock with
+            # a fixed spec, say): fall back to per-window ownership; the
+            # gate still holds for every flow this window starts.
+            pass
+    return coordinator
+
+
 class MainWindow(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(
@@ -186,8 +209,17 @@ class MainWindow(Adw.ApplicationWindow):
         self.selected_count = 0
         self.selected_marked_count = 0
         self.removable_marked_count = 0
-        self.progress_dialog = None
-        self.install_progress_dialog = None
+        # CONCUR-1: the one gate every operation starts through.
+        self.coordinator = _app_coordinator(app)
+        # The coordinator owns the operation controls: every window
+        # attached to this app's gate dims them here, not per handler.
+        self.coordinator.observe(self._on_flow_changed)
+        # A refresh asked for while the gate was closed runs on release.
+        self._pending_reload = False
+        # Scan state for the coordinator observer: the refresh button is
+        # action-linked (win.refresh), so the observer must re-assert it
+        # against a scan that may run ungated behind a report.
+        self._scanning = False
         self._selection_ui_pending = False
         self.view_mode = self.load_ui_state().get("view_mode", "table")
         if self.view_mode not in {"table", "grid"}:
@@ -535,6 +567,9 @@ class MainWindow(Adw.ApplicationWindow):
 
         # Initial scan (single call; a duplicate call previously spawned two
         # concurrent scan threads and toggled button sensitivity twice).
+        # Apply the coordinator-owned sensitivity first, so a window
+        # created while another flow runs starts with dark controls.
+        self._on_flow_changed()
         self.on_reload_clicked(self.reload_button)
 
     def _ui_state_path(self):
@@ -664,6 +699,7 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _set_scanning(self, scanning):
         """Show the header spinner only for the duration of a scan."""
+        self._scanning = bool(scanning)
         spinner = getattr(self, "scan_spinner", None)
         if spinner is None:
             return
@@ -679,20 +715,23 @@ class MainWindow(Adw.ApplicationWindow):
         """U3: a crashed worker must never leave a modal window behind."""
         if what == "scan":
             self._set_scanning(False)
-        for attribute in ("progress_window", "install_progress_dialog"):
-            dialog = getattr(self, attribute, None)
-            if dialog is not None:
+        # CONCUR-1: the flow's dialog lives on the coordinator — the one
+        # place two flows can never fight over.
+        dialog = self.coordinator.dialog
+        if dialog is not None:
+            try:
+                dialog.finish_failure(error)
+            except Exception:
                 try:
-                    dialog.finish_failure(error)
+                    dialog.close()
                 except Exception:
-                    try:
-                        dialog.close()
-                    except Exception:
-                        pass
-                setattr(self, attribute, None)
-        self.reload_button.set_sensitive(True)
-        if hasattr(self, "remove_marked_button"):
-            self.remove_marked_button.set_sensitive(True)
+                    pass
+        self._finish_flow(self.coordinator.flow, "failed")
+        self._release_flow(self.coordinator.flow)
+        # The observer re-applied the gate; a scan that is still running
+        # (ungated, behind this operation) keeps the refresh dark.
+        self.reload_button.set_sensitive(not self._scanning)
+        self.update_marked_ui()
         self.show_message(
             "Operation failed",
             f"The {what} failed unexpectedly:\n{error}",
@@ -710,6 +749,153 @@ class MainWindow(Adw.ApplicationWindow):
                 message,
                 Gtk.MessageType.INFO,
             )
+
+    # ------------------------------------------------------------------
+    # CONCUR-1: every operation starts and ends at the coordinator.
+
+    def begin_flow(self, kind):
+        """Start a coordinator-gated operation.
+
+        Returns the new flow, or None — after an inline toast — while
+        another operation still holds the gate.
+        """
+        flow = self.coordinator.begin(kind)
+        if flow is None:
+            active = self.coordinator.kind or "another operation"
+            self.show_toast(
+                f"Appector is busy with {active}; wait for it to finish."
+            )
+        return flow
+
+    def _on_flow_changed(self, _flow=None):
+        """React to the gate — the one place that dims operations (CONCUR-1).
+
+        The coordinator notifies on every transition (begin, each state
+        change, release), so this runs while a flow holds the gate and
+        again the moment it opens. Controls that *start* an operation go
+        dark while busy; when idle, the sensitivity table decides from
+        the counts. Handlers no longer toggle these themselves.
+        """
+        busy = self.coordinator.busy
+        for name in (
+            "install",
+            "cleanup_residuals",
+            "check_updates",
+            "check_appector_updates",
+            "refresh",
+        ):
+            action = getattr(self, f"action_{name}", None)
+            if action is not None:
+                action.set_enabled(not busy)
+        # The refresh button is action-linked (win.refresh): enabling the
+        # action re-syncs it, so the scan state gets the final word — a
+        # scan may be running ungated behind another flow's report.
+        if hasattr(self, "reload_button"):
+            self.reload_button.set_sensitive(
+                not busy and not self._scanning
+            )
+        # The count-driven removal controls recompute against the same
+        # gate inside update_marked_ui (table AND idle).
+        if hasattr(self, "remove_marked_button"):
+            self.update_marked_ui()
+
+    def _finish_flow(self, flow, outcome, completed=0):
+        """Move *flow* to its terminal state; never raises.
+
+        ``outcome`` is ``"ok"``, ``"failed"`` or ``"cancelled"``. A cancel
+        may land while the flow is still preparing (terminal at once) or
+        while it is running (CANCELLING until the worker reports); both
+        are handled. A flow another path already finished — or one no
+        longer held by the coordinator — is left alone.
+        """
+        if flow is None or flow is not self.coordinator.flow or flow.terminal:
+            return
+        try:
+            if outcome == "cancelled":
+                flow.request_cancel()
+                if not flow.terminal:
+                    flow.finish_cancelled(completed)
+            elif outcome == "ok":
+                flow.succeed()
+            else:
+                flow.fail()
+        except InvalidTransition:
+            pass
+
+    def _release_flow(self, expected=None):
+        """Drop the held flow once its dialog is gone; never raises.
+
+        ``expected`` names the flow this caller owns: when the gate is
+        held by a *different* flow (a late close from an operation that
+        already ended), this is a no-op — one flow's cleanup can never
+        release another flow's gate.
+        """
+        if expected is not None and self.coordinator.flow is not expected:
+            return
+        try:
+            self.coordinator.release()
+        except InvalidTransition:
+            # A live flow here means a finish path was skipped; ending it
+            # as failed reopens the gate rather than wedging every later
+            # operation behind a dialog nobody will see again.
+            flow = self.coordinator.flow
+            if flow is not None and not flow.terminal:
+                flow.fail()
+            self.coordinator.release()
+        if getattr(self, "_pending_reload", False) and not self.coordinator.busy:
+            # The gate just opened: run the refresh that was asked for
+            # while an operation still held it.
+            self._pending_reload = False
+            self.reload()
+
+    def _close_flow_dialog(
+        self,
+        dialog,
+        outcome="ok",
+        message="",
+        partial=False,
+        release=True,
+        flow=None,
+    ):
+        """Finish the dialog's UI, then close it (CONCUR-1).
+
+        ``Adw.Dialog.close()`` is refused while ``can-close`` is False —
+        the state ``TaskProgressDialog`` starts in — so a bare ``close()``
+        left the dialog on screen forever. Finishing first flips
+        can-close and records the status the user sees.
+
+        ``outcome`` is ``"ok"`` (finish_success), ``"results"``
+        (finish_results), ``"failed"`` or ``"cancelled"``.
+
+        ``release=False`` is for a phase dialog inside a longer flow (a
+        prepare dialog before its review): the gate must stay closed
+        until the flow itself ends. ``flow`` is the caller's flow, so the
+        release only ever touches the gate this dialog belongs to.
+        """
+        if dialog is None:
+            if release:
+                self._release_flow(flow)
+            return
+        try:
+            if outcome == "cancelled":
+                dialog.finish_cancelled(message or "Cancelled.", partial=partial)
+            elif outcome == "failed":
+                dialog.finish_failure(message or "Failed.")
+            elif outcome == "results":
+                dialog.finish_results(message)
+            else:
+                dialog.finish_success(message or "Done.")
+            dialog.close()
+        except Exception:
+            try:
+                dialog.force_close()
+            except Exception:
+                pass
+        if release:
+            # Closing the dialog releases the gate even if the dialog's
+            # own "closed" signal never fires (a force_close, a destroyed
+            # window).
+            self._release_flow(flow)
 
     def on_filter_items_changed(self, *args):
         if getattr(self, "_empty_state_pending", False):
@@ -892,32 +1078,42 @@ class MainWindow(Adw.ApplicationWindow):
         scrolled.set_child(textview)
         content.append(scrolled)
 
-        dialog.connect("response", lambda d, response: d.close())
+        # G-09: legacy Gtk dialogs are destroyed, not close()d — close()
+        # only requests a close and can be intercepted.
+        dialog.connect("response", lambda d, response: d.destroy())
         dialog.present()
 
     def on_check_updates_clicked(self, button=None):
-        self.progress_dialog = TaskProgressDialog(
+        flow = self.begin_flow("update check")
+        if flow is None:
+            return
+        dialog = TaskProgressDialog(
             self,
             "Checking for installed app updates",
         )
-        self.progress_dialog.present(self)
-        self.progress_dialog.set_status(
+        self.coordinator.attach_dialog(dialog)
+        dialog.present(self)
+        dialog.set_status(
             "Checking available APT, Flatpak, and Snap package updates…"
         )
         run_async(
-            self.check_updates_worker,
+            lambda: self.check_updates_worker(flow, dialog),
             on_error=lambda error: self._worker_failed("update check", error),
             name="check-updates",
         )
 
-    def check_updates_worker(self):
+    def check_updates_worker(self, flow, dialog):
         success, message = check_available_updates()
-        GLib.idle_add(self.on_check_updates_finished, success, message)
+        GLib.idle_add(
+            self.on_check_updates_finished, flow, dialog, success, message
+        )
 
-    def on_check_updates_finished(self, success, message):
-        if self.progress_dialog:
-            self.progress_dialog.close()
-            self.progress_dialog = None
+    def on_check_updates_finished(self, flow, dialog, success, message):
+        # ``message`` is the result dict (the details view gets it from
+        # the caller); the progress dialog only needs the outcome.
+        self._finish_flow(flow, "ok" if success else "failed")
+        self._close_flow_dialog(dialog, "ok" if success else "failed", flow=flow)
+        self._release_flow(flow)
         update_items = message.get("updates", [])
         dialog = Gtk.Dialog(
             transient_for=self,
@@ -1066,38 +1262,48 @@ class MainWindow(Adw.ApplicationWindow):
                     item for check_button, item in selections
                     if check_button.get_active()
                 ]
-                current_dialog.close()
+                current_dialog.destroy()
                 self.start_available_updates(selected)
             else:
-                current_dialog.close()
+                current_dialog.destroy()
 
         dialog.connect("response", on_update_results_response)
         dialog.present()
         return False
 
     def start_available_updates(self, updates):
+        flow = self.begin_flow("update installation")
+        if flow is None:
+            return
+        # The results dialog was the consent step: the user pressed
+        # "Update selected", so the machine walks through it at once.
+        flow.ask_confirmation()
+        flow.start_running()
         self._updates_cancel = CancelToken()
-        self.install_progress_dialog = TaskProgressDialog(
+        dialog = TaskProgressDialog(
             self,
             "Updating apps",
             cancel_token=self._updates_cancel,
+            flow=flow,
         )
-        self.install_progress_dialog.present(self)
-        self.install_progress_dialog.set_status(
+        self.coordinator.attach_dialog(dialog)
+        # The results stay on screen for review: the gate releases when
+        # the user closes the dialog.
+        dialog.connect("closed", lambda *_args: self._release_flow(flow))
+        dialog.present(self)
+        dialog.set_status(
             f"Installing {len(updates)} selected update(s)…"
         )
         run_async(
-            lambda: self.available_updates_worker(updates),
+            lambda: self.available_updates_worker(flow, dialog, updates),
             on_error=lambda error: self._worker_failed("update installation", error),
             name="install-updates",
         )
 
-    def available_updates_worker(self, updates):
-        progress_dialog = self.install_progress_dialog
-
+    def available_updates_worker(self, flow, dialog, updates):
         def output_callback(line):
-            if progress_dialog:
-                GLib.idle_add(progress_dialog.append_output, line)
+            if dialog:
+                GLib.idle_add(dialog.append_output, line)
 
         success, message = execute_available_updates(
             updates,
@@ -1106,22 +1312,30 @@ class MainWindow(Adw.ApplicationWindow):
         )
         GLib.idle_add(
             self.on_available_updates_finished,
+            flow,
+            dialog,
             success,
             message,
-            progress_dialog,
             self._updates_cancel.cancelled and not success,
         )
 
     def on_available_updates_finished(
-        self, success, message, progress_dialog, cancelled=False
+        self, flow, dialog, success, message, cancelled=False
     ):
-        if progress_dialog:
+        if cancelled:
+            self._finish_flow(flow, "cancelled")
+        else:
+            self._finish_flow(flow, "ok" if success else "failed")
+        if dialog:
             if cancelled:
-                progress_dialog.finish_cancelled(message)
+                dialog.finish_cancelled(message)
             elif success:
-                progress_dialog.finish_results(message)
+                dialog.finish_results(message)
             else:
-                progress_dialog.finish_failure(message)
+                dialog.finish_failure(message)
+            # Kept open for review; the "closed" handler releases the gate.
+        else:
+            self._release_flow(flow)
         self.reload()
         return False
 
@@ -1259,20 +1473,36 @@ class MainWindow(Adw.ApplicationWindow):
         user_install=True,
         delete_source=False,
         deb_review=None,
+        flow=None,
     ):
         appimage_paths = appimage_paths or []
         file_count = len(deb_paths) + len(flatpakref_paths) + len(appimage_paths)
-        self.install_progress_dialog = TaskProgressDialog(
+        if flow is None:
+            # A fresh flow: choosing these files was the consent step.
+            flow = self.begin_flow("installation")
+            if flow is None:
+                return
+            flow.ask_confirmation()
+            flow.start_running()
+        elif not flow.terminal and flow.state is FlowState.AWAITING_CONFIRMATION:
+            # Continuation of the deb-review flow: consent was recorded
+            # when the user pressed Install on the review dialog.
+            flow.start_running()
+        dialog = TaskProgressDialog(
             self,
             "Installing apps",
         )
-        self.install_progress_dialog.present(self)
-        self.install_progress_dialog.set_status(
+        self.coordinator.attach_dialog(dialog)
+        dialog.connect("closed", lambda *_args: self._release_flow(flow))
+        dialog.present(self)
+        dialog.set_status(
             f"Installing {file_count} package file(s)…"
         )
 
         run_async(
             lambda: self.install_files_batch_worker(
+                flow,
+                dialog,
                 deb_paths,
                 flatpakref_paths,
                 appimage_paths,
@@ -1371,17 +1601,23 @@ class MainWindow(Adw.ApplicationWindow):
         user_install,
         delete_source,
     ):
-        self.install_progress_dialog = TaskProgressDialog(
+        flow = self.begin_flow("deb install")
+        if flow is None:
+            return
+        dialog = TaskProgressDialog(
             self,
             "Reviewing Debian packages",
         )
-        self.install_progress_dialog.present(self)
-        self.install_progress_dialog.set_status(
+        self.coordinator.attach_dialog(dialog)
+        dialog.present(self)
+        dialog.set_status(
             "Inspecting package metadata and simulating the APT transaction…"
         )
 
         run_async(
             lambda: self.deb_install_review_worker(
+                flow,
+                dialog,
                 deb_paths,
                 flatpakref_paths,
                 appimage_paths,
@@ -1396,6 +1632,8 @@ class MainWindow(Adw.ApplicationWindow):
 
     def deb_install_review_worker(
         self,
+        flow,
+        dialog,
         deb_paths,
         flatpakref_paths,
         appimage_paths,
@@ -1405,6 +1643,8 @@ class MainWindow(Adw.ApplicationWindow):
         review, error = review_deb_batch(deb_paths)
         GLib.idle_add(
             self.on_deb_install_review_ready,
+            flow,
+            dialog,
             review,
             error,
             flatpakref_paths,
@@ -1415,6 +1655,8 @@ class MainWindow(Adw.ApplicationWindow):
 
     def on_deb_install_review_ready(
         self,
+        flow,
+        dialog,
         review,
         error,
         flatpakref_paths,
@@ -1422,11 +1664,13 @@ class MainWindow(Adw.ApplicationWindow):
         user_install,
         delete_source,
     ):
-        if self.install_progress_dialog:
-            self.install_progress_dialog.close()
-            self.install_progress_dialog = None
+        # The prepare dialog's job is done; the review dialog takes over
+        # the flow, so the gate stays closed (release=False).
+        self._close_flow_dialog(dialog, "ok", release=False)
 
         if review is None:
+            self._finish_flow(flow, "failed")
+            self._release_flow(flow)
             self.show_message(
                 "Could not review Debian package",
                 error,
@@ -1439,7 +1683,10 @@ class MainWindow(Adw.ApplicationWindow):
         # systemd units) instead of a text dump.
         from .ui.review_dialogs import DebReviewDialog
 
+        confirmed = {"accepted": False}
+
         def on_install():
+            confirmed["accepted"] = True
             self.start_install_files_batch(
                 review.staged_paths,
                 flatpakref_paths,
@@ -1447,19 +1694,36 @@ class MainWindow(Adw.ApplicationWindow):
                 user_install,
                 delete_source,
                 review,
+                flow=flow,
             )
 
-        dialog = DebReviewDialog(
+        def check_consent(*_args):
+            # The dialog closes itself *before* running the install
+            # handler, so the verdict is read one idle turn later.
+            if confirmed["accepted"]:
+                return False
+            # Declined: nothing ran, the flow ends and the gate reopens.
+            self._finish_flow(flow, "cancelled")
+            self._release_flow(flow)
+            return False
+
+        review_dialog = DebReviewDialog(
             self,
             review,
             on_install=on_install,
             delete_source=delete_source,
         )
-        dialog.present(self)
+        review_dialog.connect(
+            "closed", lambda *_args: GLib.idle_add(check_consent)
+        )
+        flow.ask_confirmation()
+        review_dialog.present(self)
         return False
 
     def install_files_batch_worker(
         self,
+        flow,
+        dialog,
         deb_paths,
         flatpakref_paths,
         appimage_paths,
@@ -1468,9 +1732,9 @@ class MainWindow(Adw.ApplicationWindow):
         deb_review=None,
     ):
         def output_callback(line):
-            if self.install_progress_dialog:
+            if dialog is not None:
                 GLib.idle_add(
-                    self.install_progress_dialog.append_output,
+                    dialog.append_output,
                     line,
                 )
 
@@ -1546,29 +1810,33 @@ class MainWindow(Adw.ApplicationWindow):
             deb_review.close()
         GLib.idle_add(
             self.on_install_files_batch_finished,
+            flow,
+            dialog,
             success,
             "\n\n".join(results),
         )
 
-    def on_install_files_batch_finished(self, success, message):
-        if self.install_progress_dialog:
+    def on_install_files_batch_finished(self, flow, dialog, success, message):
+        self._finish_flow(flow, "ok" if success else "failed")
+        if dialog is not None:
             self.reload()
 
             if success:
-                # `close()` is refused while the dialog still blocks closing,
-                # so finish it first; otherwise a successful install left its
-                # progress dialog on screen for good.
-                dialog = self.install_progress_dialog
-                dialog.finish_success("Installation finished.")
-                dialog.close()
-                self.install_progress_dialog = None
+                # Finish first: close() is refused while the dialog still
+                # blocks closing, so a bare close() would leave the dialog
+                # on screen for good (and hold the gate with it).
+                self._close_flow_dialog(dialog, "ok", "Installation finished.", flow=flow)
                 self.show_message(
                     "Installation finished",
                     message,
                     Gtk.MessageType.INFO,
                 )
             else:
-                self.install_progress_dialog.finish_failure(message)
+                dialog.finish_failure(message)
+                # Kept open for review; the "closed" handler releases the
+                # gate.
+        else:
+            self._release_flow(flow)
 
         return False
 
@@ -1918,7 +2186,7 @@ class MainWindow(Adw.ApplicationWindow):
 
     def on_flatpak_install_response(self, dialog, response):
         if response == Gtk.ResponseType.CANCEL:
-            dialog.close()
+            dialog.destroy()
             return
 
         if response == Gtk.ResponseType.APPLY:
@@ -1943,7 +2211,7 @@ class MainWindow(Adw.ApplicationWindow):
                     if batch_issues or not batch_ids:
                         return
 
-                    dialog.close()
+                    dialog.destroy()
                     self.start_flatpak_app_id_batch_install(
                         batch_ids,
                         user_install,
@@ -1955,7 +2223,7 @@ class MainWindow(Adw.ApplicationWindow):
                 if not value:
                     return
 
-                dialog.close()
+                dialog.destroy()
 
                 self.start_flatpak_install(
                     "id",
@@ -1981,7 +2249,7 @@ class MainWindow(Adw.ApplicationWindow):
                     )
                     return
 
-                dialog.close()
+                dialog.destroy()
                 self._confirm_appimage_install(
                     deb_paths,
                     flatpakref_paths,
@@ -2010,7 +2278,7 @@ class MainWindow(Adw.ApplicationWindow):
                 )
                 if unsupported:
                     return
-                dialog.close()
+                dialog.destroy()
                 self._confirm_appimage_install(
                     deb_paths,
                     flatpakref_paths,
@@ -2027,7 +2295,7 @@ class MainWindow(Adw.ApplicationWindow):
                 and not is_url
             )
 
-            dialog.close()
+            dialog.destroy()
 
             self.start_flatpak_install(
                 "id" if flathub_app_id else "ref",
@@ -2040,6 +2308,12 @@ class MainWindow(Adw.ApplicationWindow):
     # ------------------------------------------------------------
 
     def start_add_flathub_remote(self, dialog, user_install):
+        # CONCUR-1: adding a remote mutates the system, so it takes the
+        # app-wide gate; the dialog stays as it is when the gate refuses.
+        flow = self.begin_flow("add-flathub remote")
+        if flow is None:
+            return
+
         dialog._busy = True
 
         dialog.status_label.set_label("Adding Flathub remote…")
@@ -2048,24 +2322,30 @@ class MainWindow(Adw.ApplicationWindow):
         dialog.install_button.set_sensitive(False)
 
         run_async(
-            lambda: self.add_flathub_remote_worker(dialog, user_install),
+            lambda: self.add_flathub_remote_worker(flow, dialog, user_install),
             on_error=lambda error: self._worker_failed(
                 "Flathub remote setup", error
             ),
             name="add-flathub",
         )
 
-    def add_flathub_remote_worker(self, dialog, user_install):
+    def add_flathub_remote_worker(self, flow, dialog, user_install):
         success, message = add_flathub_remote(user_install)
 
         GLib.idle_add(
             self.on_add_flathub_remote_finished,
+            flow,
             dialog,
             success,
             message,
         )
 
-    def on_add_flathub_remote_finished(self, dialog, success, message):
+    def on_add_flathub_remote_finished(self, flow, dialog, success, message):
+        # The gate opens whatever happened to the dialog: a flow may only
+        # end from its own finish path (CONCUR-1).
+        self._finish_flow(flow, "ok" if success else "failed")
+        self._release_flow(flow)
+
         try:
             if not dialog.get_visible():
                 return False
@@ -2198,7 +2478,7 @@ class MainWindow(Adw.ApplicationWindow):
                 self._set_installer_dialog_paths(dialog, paths)
                 dialog.mode_ref_button.set_active(True)
 
-        chooser.close()
+        chooser.destroy()
 
     # ------------------------------------------------------------
     # Flatpak installation execution
@@ -2212,15 +2492,24 @@ class MainWindow(Adw.ApplicationWindow):
         else:
             label = Path(value).name
 
-        self.install_progress_dialog = TaskProgressDialog(
+        flow = self.begin_flow("Flatpak installation")
+        if flow is None:
+            return
+        # Consent happened in the install dialog (the user pressed
+        # Install there), so the machine walks through it at once.
+        flow.ask_confirmation()
+        flow.start_running()
+        dialog = TaskProgressDialog(
             self, "Installing Flatpak"
         )
-        self.install_progress_dialog.present(self)
-        self.install_progress_dialog.set_status(f"Installing {label}…")
+        self.coordinator.attach_dialog(dialog)
+        dialog.connect("closed", lambda *_args: self._release_flow(flow))
+        dialog.present(self)
+        dialog.set_status(f"Installing {label}…")
 
         run_async(
             lambda: self.flatpak_install_worker(
-                source_type, value, user_install, delete_source
+                flow, dialog, source_type, value, user_install, delete_source
             ),
             on_error=lambda error: self._worker_failed(
                 "Flatpak installation", error
@@ -2228,11 +2517,13 @@ class MainWindow(Adw.ApplicationWindow):
             name="flatpak-install",
         )
 
-    def flatpak_install_worker(self, source_type, value, user_install, delete_source):
+    def flatpak_install_worker(
+        self, flow, dialog, source_type, value, user_install, delete_source
+    ):
         def output_callback(line):
-            if self.install_progress_dialog:
+            if dialog is not None:
                 GLib.idle_add(
-                    self.install_progress_dialog.append_output,
+                    dialog.append_output,
                     line,
                 )
 
@@ -2246,16 +2537,18 @@ class MainWindow(Adw.ApplicationWindow):
 
         GLib.idle_add(
             self.on_flatpak_install_finished,
+            flow,
+            dialog,
             success,
             message,
         )
 
-    def on_flatpak_install_finished(self, success, message):
-        if self.install_progress_dialog:
+    def on_flatpak_install_finished(self, flow, dialog, success, message):
+        self._finish_flow(flow, "ok" if success else "failed")
+        if dialog is not None:
 
             if success:
-                self.install_progress_dialog.close()
-                self.install_progress_dialog = None
+                self._close_flow_dialog(dialog, "ok", flow=flow)
 
                 self.reload()
 
@@ -2269,23 +2562,35 @@ class MainWindow(Adw.ApplicationWindow):
                     Gtk.MessageType.INFO,
                 )
             else:
-                self.install_progress_dialog.finish_failure(message)
+                dialog.finish_failure(message)
+                # Kept open for review; the "closed" handler releases the
+                # gate.
+        else:
+            self._release_flow(flow)
 
         return False
 
     def start_flatpak_app_id_batch_install(self, app_ids, user_install):
-        self.install_progress_dialog = TaskProgressDialog(
+        flow = self.begin_flow("Flatpak installation")
+        if flow is None:
+            return
+        # Consent: the user picked these apps in the install dialog.
+        flow.ask_confirmation()
+        flow.start_running()
+        dialog = TaskProgressDialog(
             self,
             "Installing Flatpak apps",
         )
-        self.install_progress_dialog.present(self)
-        self.install_progress_dialog.set_status(
+        self.coordinator.attach_dialog(dialog)
+        dialog.connect("closed", lambda *_args: self._release_flow(flow))
+        dialog.present(self)
+        dialog.set_status(
             f"Installing {len(app_ids)} Flatpak app(s)…"
         )
 
         run_async(
             lambda: self.flatpak_app_id_batch_install_worker(
-                app_ids, user_install
+                flow, dialog, app_ids, user_install
             ),
             on_error=lambda error: self._worker_failed(
                 "Flatpak installation", error
@@ -2293,11 +2598,13 @@ class MainWindow(Adw.ApplicationWindow):
             name="flatpak-batch",
         )
 
-    def flatpak_app_id_batch_install_worker(self, app_ids, user_install):
+    def flatpak_app_id_batch_install_worker(
+        self, flow, dialog, app_ids, user_install
+    ):
         def output_callback(line):
-            if self.install_progress_dialog:
+            if dialog is not None:
                 GLib.idle_add(
-                    self.install_progress_dialog.append_output,
+                    dialog.append_output,
                     line,
                 )
 
@@ -2308,30 +2615,36 @@ class MainWindow(Adw.ApplicationWindow):
         )
         GLib.idle_add(
             self.on_flatpak_app_id_batch_install_finished,
+            flow,
+            dialog,
             success,
             message,
             success_count,
         )
 
-    def on_flatpak_app_id_batch_install_finished(self, success, message, _success_count):
-        if self.install_progress_dialog:
+    def on_flatpak_app_id_batch_install_finished(
+        self, flow, dialog, success, message, _success_count
+    ):
+        self._finish_flow(flow, "ok" if success else "failed")
+        if dialog is not None:
             self.reload()
 
             if success:
-                # `close()` is refused while the dialog still blocks closing,
-                # so finish it first; otherwise a successful install left its
-                # progress dialog on screen for good.
-                dialog = self.install_progress_dialog
-                dialog.finish_success("Installation finished.")
-                dialog.close()
-                self.install_progress_dialog = None
+                # Finish first: close() is refused while the dialog still
+                # blocks closing, so a bare close() would leave the dialog
+                # on screen for good (and hold the gate with it).
+                self._close_flow_dialog(dialog, "ok", "Installation finished.", flow=flow)
                 self.show_message(
                     "Installation finished",
                     message,
                     Gtk.MessageType.INFO,
                 )
             else:
-                self.install_progress_dialog.finish_failure(message)
+                dialog.finish_failure(message)
+                # Kept open for review; the "closed" handler releases the
+                # gate.
+        else:
+            self._release_flow(flow)
 
         return False
 
@@ -2524,16 +2837,24 @@ class MainWindow(Adw.ApplicationWindow):
         self.context_popover.set_parent(self.column_view)
         self.context_popover.set_autohide(True)
 
-        try:
-            self.context_popover.set_has_arrow(True)
-        except AttributeError:
-            pass
+        # G-09: the grid view gets its own popover, anchored to itself —
+        # a popover is bound to one parent widget, so sharing one would
+        # make the menu open in the wrong view.
+        self.grid_context_popover = Gtk.PopoverMenu.new_from_model(empty_model)
+        self.grid_context_popover.set_parent(self.grid_view)
+        self.grid_context_popover.set_autohide(True)
 
-        right_click = Gtk.GestureClick.new()
-        right_click.set_button(3)
-        right_click.connect("released", self.on_right_click_released)
+        for popover in (self.context_popover, self.grid_context_popover):
+            try:
+                popover.set_has_arrow(True)
+            except AttributeError:
+                pass
 
-        self.column_view.add_controller(right_click)
+        for view in (self.column_view, self.grid_view):
+            right_click = Gtk.GestureClick.new()
+            right_click.set_button(3)
+            right_click.connect("released", self.on_right_click_released, view)
+            view.add_controller(right_click)
 
     def build_context_menu_model(self):
         model = Gio.Menu()
@@ -2578,11 +2899,15 @@ class MainWindow(Adw.ApplicationWindow):
 
         unmark_enabled = self.selected_marked_count > 0 or context_item_marked
 
-        remove_marked_enabled = self.removable_marked_count > 0
+        remove_marked_enabled = (
+            self.removable_marked_count > 0 and not self.coordinator.busy
+        )
 
         self.action_details.set_enabled(details_enabled)
         self.action_mark_selected.set_enabled(mark_enabled)
         self.action_unmark_selected.set_enabled(unmark_enabled)
+        # CONCUR-1: the gate has the final word on the destructive action,
+        # whatever the counts say (this runs from both update handlers).
         self.action_remove_marked.set_enabled(remove_marked_enabled)
 
 
@@ -2613,25 +2938,33 @@ class MainWindow(Adw.ApplicationWindow):
             about.present()
 
     def on_check_appector_updates(self):
-        self.action_check_appector_updates.set_enabled(False)
+        # CONCUR-1: the check is a flow like any other; the button goes
+        # dark through the coordinator observer, not by hand here.
+        flow = self.begin_flow("appector update check")
+        if flow is None:
+            return
         self.show_toast("Checking for Appector updates…")
         run_async(
-            self._check_appector_updates_worker,
+            lambda: self._check_appector_updates_worker(flow),
             on_error=lambda error: self._worker_failed(
                 "Appector update check", error
             ),
             name="appector-update-check",
         )
 
-    def _check_appector_updates_worker(self):
+    def _check_appector_updates_worker(self, flow):
         try:
             result = check_for_update(__version__)
-            GLib.idle_add(self._show_appector_update_result, result, None)
+            GLib.idle_add(self._show_appector_update_result, flow, result, None)
         except (RuntimeError, ValueError, OSError) as error:
-            GLib.idle_add(self._show_appector_update_result, None, str(error))
+            GLib.idle_add(
+                self._show_appector_update_result, flow, None, str(error)
+            )
 
-    def _show_appector_update_result(self, result, error):
-        self.action_check_appector_updates.set_enabled(True)
+    def _show_appector_update_result(self, flow, result, error):
+        # Terminal first: the gate may only open from a finished flow.
+        self._finish_flow(flow, "failed" if error else "ok")
+        self._release_flow(flow)
         if error:
             self.show_message(
                 "Could not check for updates",
@@ -2640,12 +2973,10 @@ class MainWindow(Adw.ApplicationWindow):
             )
         elif result["available"]:
             version = result["version"]
-            dialog = Gtk.MessageDialog(
-                transient_for=self,
-                modal=True,
-                message_type=Gtk.MessageType.INFO,
-                text=f"Appector {version} is available",
-                secondary_text=(
+            # G-09: an Adw alert instead of the mixed Gtk.MessageDialog.
+            dialog = Adw.AlertDialog.new(
+                f"Appector {version} is available",
+                (
                     f"Open the release page to download "
                     f"appector_{version}_all.deb and SHA256SUMS.\n\n"
                     "Install the upgrade with:\n"
@@ -2658,17 +2989,22 @@ class MainWindow(Adw.ApplicationWindow):
                     "    sha256sum --check SHA256SUMS"
                 ),
             )
-            dialog.add_button("Close", Gtk.ResponseType.CLOSE)
-            dialog.add_button("Open Release", Gtk.ResponseType.OK)
-            dialog.connect("response", self._on_appector_update_dialog_response, result["url"])
-            dialog.present()
+            dialog.add_response("close", "Close")
+            dialog.add_response("open", "Open Release")
+            dialog.set_response_appearance("open", Adw.ResponseAppearance.SUGGESTED)
+            dialog.set_default_response("close")
+            dialog.set_close_response("close")
+            dialog.connect(
+                "response", self._on_appector_update_dialog_response, result["url"]
+            )
+            dialog.present(self)
         else:
             self.show_toast("Appector is up to date.")
         return GLib.SOURCE_REMOVE
 
     def _on_appector_update_dialog_response(self, dialog, response, release_url):
-        dialog.close()
-        if response != Gtk.ResponseType.OK:
+        # Adw closes the alert itself when a response is chosen.
+        if response != "open":
             return
 
         try:
@@ -2907,23 +3243,27 @@ class MainWindow(Adw.ApplicationWindow):
     # ------------------------------------------------------------
 
     def on_leftover_cleanup_clicked(self, button=None):
-        self.progress_dialog = TaskProgressDialog(
+        flow = self.begin_flow("leftover check")
+        if flow is None:
+            return
+        dialog = TaskProgressDialog(
             self,
             "Checking leftover APT configurations",
         )
-        self.progress_dialog.present(self)
-        self.progress_dialog.set_status(
+        self.coordinator.attach_dialog(dialog)
+        dialog.present(self)
+        dialog.set_status(
             "Checking for removed packages with remaining configuration files…"
         )
         run_async(
-            self.leftover_cleanup_preview_worker,
+            lambda: self.leftover_cleanup_preview_worker(flow, dialog),
             on_error=lambda error: self._worker_failed(
                 "leftover configuration check", error
             ),
             name="leftover-preview",
         )
 
-    def leftover_cleanup_preview_worker(self):
+    def leftover_cleanup_preview_worker(self, flow, dialog):
         size_estimate = ""
         conffile_details = {}
         try:
@@ -2955,6 +3295,8 @@ class MainWindow(Adw.ApplicationWindow):
 
         GLib.idle_add(
             self.on_leftover_cleanup_preview_finished,
+            flow,
+            dialog,
             success,
             leftovers,
             message,
@@ -2963,11 +3305,14 @@ class MainWindow(Adw.ApplicationWindow):
         )
 
     def on_leftover_cleanup_preview_finished(
-        self, success, leftovers, error, size_estimate="", conffile_details=None
+        self, flow, dialog, success, leftovers, error, size_estimate="",
+        conffile_details=None
     ):
-        if self.progress_dialog:
-            self.progress_dialog.close()
-            self.progress_dialog = None
+        self._finish_flow(flow, "ok" if success else "failed")
+        self._close_flow_dialog(
+            dialog, "ok" if success else "failed", flow=flow
+        )
+        self._release_flow(flow)
 
         if not success:
             self.show_message(
@@ -3075,6 +3420,11 @@ class MainWindow(Adw.ApplicationWindow):
         if not package_ids:
             return
 
+        # One flow spans simulation, consent and execution (CONCUR-1).
+        flow = self.begin_flow("residual purge")
+        if flow is None:
+            return
+
         def work():
             try:
                 sim_success, sim_output, sim_purged = simulate_leftover_purge(
@@ -3091,17 +3441,21 @@ class MainWindow(Adw.ApplicationWindow):
         progress = TaskProgressDialog(
             self, "Simulating the purge"
         )
+        self.coordinator.attach_dialog(progress)
         progress.present(self)
         progress.set_status(
             "Simulating the APT purge (no changes are made)…"
         )
 
         def on_ready(result):
-            progress.close()
+            # The simulation dialog is done; the plan dialog takes over
+            # the flow, so the gate stays closed (release=False).
+            self._close_flow_dialog(progress, "ok", release=False)
             sim_success, sim_output, _sim_purged, estimate = result
             self._show_leftover_purge_plan(
                 leftovers, package_ids, conffile_details,
                 sim_success, sim_output, estimate,
+                flow=flow,
             )
 
         run_async(
@@ -3115,7 +3469,7 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _show_leftover_purge_plan(
         self, leftovers, package_ids, conffile_details,
-        sim_success, sim_output, estimate,
+        sim_success, sim_output, estimate, flow=None,
     ):
         """Present the residual-purge plan (U1)."""
         total_conffiles = sum(
@@ -3163,6 +3517,23 @@ class MainWindow(Adw.ApplicationWindow):
                 shown += "\n…(truncated; the full output is in the activity log)"
             notes.append("APT purge simulation (no changes made):\n" + shown)
 
+        # CONCUR-1: consent bookkeeping for the flow that waited through
+        # the simulation. Defined before the dialog so both closures share
+        # one flag.
+        confirmed = {"accepted": False}
+
+        def on_confirm_purge():
+            confirmed["accepted"] = True
+            self.start_purge_leftovers(leftovers, flow=flow)
+
+        def check_purge_consent(*_args):
+            if confirmed["accepted"]:
+                return False
+            # Declined (Escape, Cancel, or a click away): nothing ran.
+            self._finish_flow(flow, "cancelled")
+            self._release_flow(flow)
+            return False
+
         dialog = ConfirmPlanDialog(
             self,
             f"Purge {len(package_ids)} leftover APT configuration(s)?",
@@ -3177,9 +3548,20 @@ class MainWindow(Adw.ApplicationWindow):
             notes=notes,
             confirm_label="Purge",
             destructive=True,
-            on_confirm=lambda: self.start_purge_leftovers(leftovers),
+            on_confirm=on_confirm_purge,
         )
         dialog.set_disk_estimate(estimate)
+
+        if flow is not None:
+            # CONCUR-1: the plan waits for consent; dismissing it ends the
+            # flow. ``ConfirmPlanDialog`` closes itself *before* running
+            # the accept handler, so the verdict is read one idle turn
+            # later, when both paths have had their say.
+            flow.ask_confirmation()
+            dialog.connect(
+                "closed",
+                lambda *_args: GLib.idle_add(check_purge_consent),
+            )
 
         if not sim_success:
             # Purging is blocked: the dialog explains why without offering
@@ -3273,7 +3655,7 @@ class MainWindow(Adw.ApplicationWindow):
         content.append(scrolled)
 
         def on_response(current_dialog, response, holder):
-            current_dialog.close()
+            current_dialog.destroy()
             holder["apps"] = (
                 [app for row, app in checks if row.get_active()]
                 if response == Gtk.ResponseType.OK
@@ -3296,25 +3678,31 @@ class MainWindow(Adw.ApplicationWindow):
             return
 
         # Show progress while checking preview
-        self.progress_dialog = TaskProgressDialog(
+        flow = self.begin_flow("autoremove check")
+        if flow is None:
+            return
+        dialog = TaskProgressDialog(
             self, "Checking orphaned packages"
         )
-        self.progress_dialog.present(self)
-        self.progress_dialog.set_status("Checking for orphaned packages…")
+        self.coordinator.attach_dialog(dialog)
+        dialog.present(self)
+        dialog.set_status("Checking for orphaned packages…")
 
         run_async(
-            self.autoremove_preview_worker,
+            lambda: self.autoremove_preview_worker(flow, dialog),
             on_error=lambda error: self._worker_failed(
                 "autoremove check", error
             ),
             name="autoremove-preview",
         )
 
-    def autoremove_preview_worker(self):
+    def autoremove_preview_worker(self, flow, dialog):
         success, packages, space_freed, raw_output, plan = get_apt_autoremove_preview()
 
         GLib.idle_add(
             self.on_autoremove_preview_finished,
+            flow,
+            dialog,
             success,
             packages,
             space_freed,
@@ -3322,18 +3710,22 @@ class MainWindow(Adw.ApplicationWindow):
             plan,
         )
 
-    def on_autoremove_preview_finished(self, success, packages, space_freed, raw_output, plan=None):
-        if self.progress_dialog:
-            self.progress_dialog.close()
-            self.progress_dialog = None
-
+    def on_autoremove_preview_finished(
+        self, flow, dialog, success, packages, space_freed, raw_output, plan=None
+    ):
         if not success:
+            self._finish_flow(flow, "failed")
+            self._close_flow_dialog(dialog, "failed", flow=flow)
             self.show_message(
                 "Autoremove check failed",
                 raw_output,
                 Gtk.MessageType.ERROR,
             )
             return False
+
+        # The preview's dialog is done, but the flow it belongs to waits
+        # for consent: the gate stays closed (release=False).
+        self._close_flow_dialog(dialog, "ok", release=False)
 
         if not packages:
             self.show_message(
@@ -3342,6 +3734,8 @@ class MainWindow(Adw.ApplicationWindow):
                 "Your system is already clean.",
                 Gtk.MessageType.INFO,
             )
+            self._finish_flow(flow, "ok")
+            self._release_flow(flow)
             return False
 
         # Build confirmation dialog
@@ -3364,30 +3758,42 @@ class MainWindow(Adw.ApplicationWindow):
         title = f"Remove {len(packages)} orphaned packages?"
 
         def do_autoremove():
+            flow.start_running()
             self._autoremove_cancel = CancelToken()
-            self.install_progress_dialog = TaskProgressDialog(
+            dialog = TaskProgressDialog(
                 self,
                 "Removing orphaned packages",
                 cancel_token=self._autoremove_cancel,
+                flow=flow,
             )
-            self.install_progress_dialog.present(self)
-            self.install_progress_dialog.set_status("Removing orphaned packages…")
+            self.coordinator.attach_dialog(dialog)
+            dialog.connect("closed", lambda *_args: self._release_flow(flow))
+            dialog.present(self)
+            dialog.set_status("Removing orphaned packages…")
             run_async(
-                lambda: self.autoremove_worker(plan),
+                lambda: self.autoremove_worker(flow, dialog, plan),
                 on_error=lambda error: self._worker_failed(
                     "autoremove", error
                 ),
                 name="autoremove",
             )
 
-        self._show_confirm_dialog(title, message, "Remove", do_autoremove)
+        def do_decline():
+            # Nothing has mutated the system: the flow ends right here.
+            self._finish_flow(flow, "cancelled")
+            self._release_flow(flow)
+
+        flow.ask_confirmation()
+        self._show_confirm_dialog(
+            title, message, "Remove", do_autoremove, on_decline=do_decline
+        )
         return False
 
-    def autoremove_worker(self, plan=None):
+    def autoremove_worker(self, flow, dialog, plan=None):
         def output_callback(line):
-            if self.install_progress_dialog:
+            if dialog is not None:
                 GLib.idle_add(
-                    self.install_progress_dialog.append_output,
+                    dialog.append_output,
                     line,
                 )
 
@@ -3400,20 +3806,27 @@ class MainWindow(Adw.ApplicationWindow):
 
         GLib.idle_add(
             self.on_autoremove_finished,
+            flow,
+            dialog,
             success,
             message,
             bool(cancel is not None and cancel.cancelled and not success),
         )
 
-    def on_autoremove_finished(self, success, message, cancelled=False):
-        if self.install_progress_dialog:
+    def on_autoremove_finished(self, flow, dialog, success, message, cancelled=False):
+        if cancelled:
+            self._finish_flow(flow, "cancelled")
+        else:
+            self._finish_flow(flow, "ok" if success else "failed")
+        if dialog is not None:
 
             if cancelled:
-                self.install_progress_dialog.finish_cancelled(message)
+                dialog.finish_cancelled(message)
                 self.reload()
+                # Kept open for review; the "closed" handler releases the
+                # gate.
             elif success:
-                self.install_progress_dialog.close()
-                self.install_progress_dialog = None
+                self._close_flow_dialog(dialog, "ok", flow=flow)
                 self.reload()
                 self.show_message(
                     "Cleanup finished",
@@ -3421,7 +3834,11 @@ class MainWindow(Adw.ApplicationWindow):
                     Gtk.MessageType.INFO,
                 )
             else:
-                self.install_progress_dialog.finish_failure(message)
+                dialog.finish_failure(message)
+                # Kept open for review; the "closed" handler releases the
+                # gate.
+        else:
+            self._release_flow(flow)
 
         return False
 
@@ -3439,38 +3856,44 @@ class MainWindow(Adw.ApplicationWindow):
             return
 
         # Show progress while checking
-        self.progress_dialog = TaskProgressDialog(
+        flow = self.begin_flow("Flatpak runtime check")
+        if flow is None:
+            return
+        dialog = TaskProgressDialog(
             self, "Checking Flatpak runtimes"
         )
-        self.progress_dialog.present(self)
-        self.progress_dialog.set_status(
+        self.coordinator.attach_dialog(dialog)
+        dialog.present(self)
+        dialog.set_status(
             "Checking for unused Flatpak runtimes…"
         )
 
         run_async(
-            self.flatpak_cleanup_preview_worker,
+            lambda: self.flatpak_cleanup_preview_worker(flow, dialog),
             on_error=lambda error: self._worker_failed(
                 "Flatpak runtime check", error
             ),
             name="flatpak-cleanup-preview",
         )
 
-    def flatpak_cleanup_preview_worker(self):
+    def flatpak_cleanup_preview_worker(self, flow, dialog):
         success, preview_text, raw_output = get_flatpak_unused_preview()
 
         GLib.idle_add(
             self.on_flatpak_cleanup_preview_finished,
+            flow,
+            dialog,
             success,
             preview_text,
             raw_output,
         )
 
-    def on_flatpak_cleanup_preview_finished(self, success, preview_text, raw_output):
-        if self.progress_dialog:
-            self.progress_dialog.close()
-            self.progress_dialog = None
-
+    def on_flatpak_cleanup_preview_finished(
+        self, flow, dialog, success, preview_text, raw_output
+    ):
         if not success:
+            self._finish_flow(flow, "failed")
+            self._close_flow_dialog(dialog, "failed", flow=flow)
             self.show_message(
                 "Flatpak check failed",
                 raw_output,
@@ -3478,12 +3901,18 @@ class MainWindow(Adw.ApplicationWindow):
             )
             return False
 
+        # The preview's dialog is done, but the flow it belongs to waits
+        # for consent: the gate stays closed (release=False).
+        self._close_flow_dialog(dialog, "ok", release=False)
+
         if not preview_text:
             self.show_message(
                 "No unused runtimes",
                 "No unused Flatpak runtimes were found.",
                 Gtk.MessageType.INFO,
             )
+            self._finish_flow(flow, "ok")
+            self._release_flow(flow)
             return False
 
         message = "Flatpak identified these unused runtimes for removal:\n\n" + preview_text
@@ -3491,29 +3920,40 @@ class MainWindow(Adw.ApplicationWindow):
         title = "Remove unused Flatpak runtimes?"
 
         def do_cleanup():
-            self.install_progress_dialog = TaskProgressDialog(
+            flow.start_running()
+            dialog = TaskProgressDialog(
                 self, "Cleaning Flatpak runtimes"
             )
-            self.install_progress_dialog.present(self)
-            self.install_progress_dialog.set_status(
+            self.coordinator.attach_dialog(dialog)
+            dialog.connect("closed", lambda *_args: self._release_flow(flow))
+            dialog.present(self)
+            dialog.set_status(
                 "Removing unused Flatpak runtimes…"
             )
             run_async(
-                self.flatpak_cleanup_worker,
+                lambda: self.flatpak_cleanup_worker(flow, dialog),
                 on_error=lambda error: self._worker_failed(
                     "Flatpak cleanup", error
                 ),
                 name="flatpak-cleanup",
             )
 
-        self._show_confirm_dialog(title, message, "Clean Up", do_cleanup)
+        def do_decline():
+            # Nothing has mutated the system: the flow ends right here.
+            self._finish_flow(flow, "cancelled")
+            self._release_flow(flow)
+
+        flow.ask_confirmation()
+        self._show_confirm_dialog(
+            title, message, "Clean Up", do_cleanup, on_decline=do_decline
+        )
         return False
 
-    def flatpak_cleanup_worker(self):
+    def flatpak_cleanup_worker(self, flow, dialog):
         def output_callback(line):
-            if self.install_progress_dialog:
+            if dialog is not None:
                 GLib.idle_add(
-                    self.install_progress_dialog.append_output,
+                    dialog.append_output,
                     line,
                 )
 
@@ -3523,16 +3963,18 @@ class MainWindow(Adw.ApplicationWindow):
 
         GLib.idle_add(
             self.on_flatpak_cleanup_finished,
+            flow,
+            dialog,
             success,
             message,
         )
 
-    def on_flatpak_cleanup_finished(self, success, message):
-        if self.install_progress_dialog:
+    def on_flatpak_cleanup_finished(self, flow, dialog, success, message):
+        self._finish_flow(flow, "ok" if success else "failed")
+        if dialog is not None:
 
             if success:
-                self.install_progress_dialog.close()
-                self.install_progress_dialog = None
+                self._close_flow_dialog(dialog, "ok", flow=flow)
                 self.reload()
                 self.show_message(
                     "Cleanup finished",
@@ -3540,7 +3982,11 @@ class MainWindow(Adw.ApplicationWindow):
                     Gtk.MessageType.INFO,
                 )
             else:
-                self.install_progress_dialog.finish_failure(message)
+                dialog.finish_failure(message)
+                # Kept open for review; the "closed" handler releases the
+                # gate.
+        else:
+            self._release_flow(flow)
 
         return False
 
@@ -3555,7 +4001,7 @@ class MainWindow(Adw.ApplicationWindow):
         dialog.add_button("Close", Gtk.ResponseType.CLOSE)
         dialog.connect(
             "response",
-            lambda current_dialog, _response: current_dialog.close(),
+            lambda current_dialog, _response: current_dialog.destroy(),
         )
 
         content = dialog.get_content_area()
@@ -3717,7 +4163,7 @@ class MainWindow(Adw.ApplicationWindow):
             action_button.set_child(row)
 
             def choose_action(_button, action_callback=callback):
-                dialog.close()
+                dialog.destroy()
                 action_callback()
 
             action_button.connect("clicked", choose_action)
@@ -3737,7 +4183,7 @@ class MainWindow(Adw.ApplicationWindow):
         )
         dialog.set_resizable(True)
         dialog.add_button("Close", Gtk.ResponseType.CLOSE)
-        dialog.connect("response", lambda d, _r: d.close())
+        dialog.connect("response", lambda d, _r: d.destroy())
 
         content = dialog.get_content_area()
         content.set_spacing(10)
@@ -3971,6 +4417,10 @@ class MainWindow(Adw.ApplicationWindow):
         if item is None or card is None:
             return
 
+        # G-09: the card remembers its item so a right-click can pick it
+        # (the grid has no get_row_at_y like the table view).
+        card._app_item = item
+
         content = card.get_child()
         header = content.get_first_child()
         check = header.get_first_child()
@@ -4172,11 +4622,17 @@ class MainWindow(Adw.ApplicationWindow):
         factory = Gtk.SignalListItemFactory()
         factory.connect("setup", self.on_setup_check_cell)
         factory.connect("bind", self.on_bind_check_cell)
+        # G-06: the item→check sync must die with the recycled row, or a
+        # dead check would be touched by the next mark on its old item.
+        factory.connect("unbind", self.on_unbind_check_cell)
 
         column = Gtk.ColumnViewColumn.new("Marked", factory)
 
         expression = Gtk.PropertyExpression.new(AppItem, None, "marked_label")
         sorter = Gtk.StringSorter.new(expression)
+        # G-06: kept so a mark change can say sorter.changed(DIFFERENT)
+        # instead of resetting the view's sorter to force a re-sort.
+        self.marked_sorter = sorter
 
         column.set_sorter(sorter)
         column.set_resizable(False)
@@ -4216,6 +4672,10 @@ class MainWindow(Adw.ApplicationWindow):
             except Exception:
                 pass
 
+        # G-06: drop the sync from a previously bound item before wiring
+        # this one (the factory recycles check widgets across rows).
+        self._drop_marked_sync(check)
+
         check.set_active(bool(getattr(item, "marked", False)))
         blocked = is_blocked(item)
         check.set_sensitive(not blocked)
@@ -4225,38 +4685,97 @@ class MainWindow(Adw.ApplicationWindow):
             else f"Mark {getattr(item, 'name', 'app')} for removal"
         )
 
+        # A mark set from the toolbar or context menu lands on the item's
+        # properties; the visible check follows through notify instead of
+        # the whole list being rebuilt.
+        sync_id = item.connect(
+            "notify::marked", self._on_item_marked_changed, check
+        )
+        check._marked_sync = (item, sync_id)
+
         handler_id = check.connect("toggled", self.on_check_toggled, item)
         check._app_manager_handler_id = handler_id
+
+    def on_unbind_check_cell(self, factory, list_item):
+        """Release the item→check sync when the row is recycled (G-06)."""
+        check = list_item.get_child()
+        if check is not None:
+            self._drop_marked_sync(check)
+
+    @staticmethod
+    def _drop_marked_sync(check):
+        sync = getattr(check, "_marked_sync", None)
+        if sync is None:
+            return
+        item, sync_id = sync
+        try:
+            item.disconnect(sync_id)
+        except Exception:
+            pass
+        check._marked_sync = None
+
+    def _on_item_marked_changed(self, item, _pspec, check):
+        try:
+            check.set_active(bool(getattr(item, "marked", False)))
+        except Exception:
+            pass
 
     def on_check_toggled(self, check, item):
         key = app_key(item)
         active = check.get_active()
+
+        # G-06: the programmatic sync above (a mark set elsewhere) lands
+        # here through "toggled" — the state already matches, so there is
+        # nothing to save or re-apply.
+        if (
+            bool(getattr(item, "marked", False)) == active
+            and (key in self.marked_keys) == active
+        ):
+            return
 
         if active:
             self.marked_keys.add(key)
         else:
             self.marked_keys.discard(key)
 
-        item.marked = active
-        item.marked_label = "✓" if active else ""
-
         self.save_marked_keys()
+        self._apply_mark_state([item])
 
-        self.update_marked_ui()
-        self.update_selection_ui()
-        self.update_context_menu_state()
+    def _apply_mark_state(self, items=None):
+        """Apply the mark set to the live rows (G-06: incremental).
+
+        The rows keep their objects — no list splice, so selection,
+        scroll and open details windows stay valid. The mark lands on
+        the item's properties (bound cells follow through notify), the
+        marked-only filter re-evaluates, and the marked sorter announces
+        ``changed(DIFFERENT)`` so a view sorted by Marked re-sorts
+        without the old set-sorter(None) reset.
+        """
+        if items is None:
+            items = [
+                self.list_store.get_item(position)
+                for position in range(self.list_store.get_n_items())
+            ]
+
+        for item in items:
+            if item is None:
+                continue
+            marked = app_key(item) in self.marked_keys
+            item.marked = marked
+            item.marked_label = "✓" if marked else ""
 
         if self.marked_only:
             self.custom_filter.changed(Gtk.FilterChange.DIFFERENT)
 
-        # Best-effort refresh if currently sorted by the marked column.
-        sorter = self.column_view.get_sorter()
-        if sorter:
+        sorter = getattr(self, "marked_sorter", None)
+        if sorter is not None:
             try:
-                self.sort_model.set_sorter(None)
-                self.sort_model.set_sorter(sorter)
+                sorter.changed(Gtk.SorterChange.DIFFERENT)
             except Exception:
                 pass
+
+        self.update_marked_ui()
+        self.update_selection_ui()
 
     # ------------------------------------------------------------
     # Icon + name column
@@ -4561,8 +5080,39 @@ class MainWindow(Adw.ApplicationWindow):
 
         return None
 
-    def on_right_click_released(self, gesture, n_press, x, y):
-        item, position = self.get_row_item_at_y(y)
+    def _grid_item_at(self, x, y):
+        """Item under the pointer in the grid view (G-09).
+
+        ``Gtk.GridView`` has no ``get_row_at_y``; the picked child chain
+        leads to the card, which remembers its item at bind time.
+        """
+        try:
+            flags = getattr(Gtk, "PickFlags", None)
+            pick_flags = flags.DEFAULT if flags is not None else 0
+            child = self.grid_view.pick(x, y, pick_flags)
+        except Exception:
+            return None
+
+        while child is not None:
+            item = getattr(child, "_app_item", None)
+            if item is not None:
+                return item
+            try:
+                child = child.get_parent()
+            except Exception:
+                break
+        return None
+
+    def on_right_click_released(self, gesture, n_press, x, y, view=None):
+        view = view if view is not None else self.column_view
+
+        if view is self.grid_view:
+            item = self._grid_item_at(x, y)
+            position = (
+                self.get_position_of_item(item) if item is not None else None
+            )
+        else:
+            item, position = self.get_row_item_at_y(y)
 
         if item is not None:
             self.context_item = item
@@ -4592,7 +5142,12 @@ class MainWindow(Adw.ApplicationWindow):
         if menu_model.get_n_items() == 0:
             return
 
-        self.context_popover.set_menu_model(menu_model)
+        popover = (
+            self.grid_context_popover
+            if view is self.grid_view
+            else self.context_popover
+        )
+        popover.set_menu_model(menu_model)
 
         try:
             rect = Gdk.Rectangle()
@@ -4601,11 +5156,11 @@ class MainWindow(Adw.ApplicationWindow):
             rect.width = 1
             rect.height = 1
 
-            self.context_popover.set_pointing_to(rect)
+            popover.set_pointing_to(rect)
         except Exception:
             pass
 
-        self.context_popover.popup()
+        popover.popup()
 
         try:
             gesture.set_state(Gtk.EventSequenceState.CLAIMED)
@@ -4712,7 +5267,13 @@ class MainWindow(Adw.ApplicationWindow):
     # Scanning
     # ------------------------------------------------------------
 
-    def on_reload_clicked(self, button=None):
+    def on_reload_clicked(self, button=None, gated=True):
+        flow = None
+        if gated:
+            flow = self.begin_flow("scan")
+            if flow is None:
+                return
+
         if button:
             button.set_sensitive(False)
 
@@ -4721,22 +5282,45 @@ class MainWindow(Adw.ApplicationWindow):
         self._set_scanning(True)
 
         run_async(
-            self.scan_worker,
+            lambda: self.scan_worker(flow),
             on_error=lambda error: self._worker_failed("scan", error),
             name="scan",
         )
 
     def reload(self):
-        self.on_reload_clicked(self.reload_button)
+        """Refresh the list (CONCUR-1).
 
-    def scan_worker(self):
+        - gate free: the scan becomes its own coordinator flow;
+        - a *live* operation holds the gate: the refresh is remembered
+          and runs the moment the gate opens (finish handlers ask for a
+          refresh before their dialog — and therefore the gate — is
+          gone);
+        - only a finished operation's report is still on screen: a scan
+          shows no window and mutates nothing, so it runs outside the
+          gate instead of making the user dismiss a report first.
+        """
+        flow = self.coordinator.flow
+        if flow is None:
+            self.on_reload_clicked(self.reload_button)
+        elif flow.terminal:
+            self.on_reload_clicked(self.reload_button, gated=False)
+        else:
+            self._pending_reload = True
+
+    def scan_worker(self, flow):
         result = scan_all()
         # U9/S11: attach the dpkg metadata the risk policy uses. The batched
         # query runs here, in the worker, not on the GTK thread.
         enrich_apps_with_apt_metadata(result.apps)
-        GLib.idle_add(self.populate_apps, result.apps, result.source_status)
+        GLib.idle_add(
+            lambda: self.populate_apps(
+                result.apps, result.source_status, flow=flow
+            )
+        )
 
-    def populate_apps(self, apps, source_status=None):
+    def populate_apps(self, apps, source_status=None, flow=None):
+        if flow is not None:
+            self._finish_flow(flow, "ok")
         self._set_scanning(False)
 
         # Keep the last per-source scan status for the UI (F6/U8).
@@ -4778,6 +5362,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.reload_button.set_sensitive(True)
         self._update_scan_banner()
         self.refresh_manager_chip_counts()
+        if flow is not None:
+            self._release_flow(flow)
         return False
 
     def rebuild_list(self):
@@ -4984,14 +5570,19 @@ class MainWindow(Adw.ApplicationWindow):
             )
 
         if hasattr(self, "action_remove_marked"):
-            self.action_remove_marked.set_enabled(state.remove_marked)
-
+            # CONCUR-1: the table AND the gate — while a flow runs, no
+            # removal may start, whatever the counts say.
+            self.action_remove_marked.set_enabled(
+                state.remove_marked and not self.coordinator.busy
+            )
 
         if hasattr(self, "remove_marked_button"):
             self.remove_marked_button.set_tooltip_text(
                 f"Preview removal of {self.removable_marked_count} marked app(s)"
             )
-            self.remove_marked_button.set_sensitive(state.remove_marked)
+            self.remove_marked_button.set_sensitive(
+                state.remove_marked and not self.coordinator.busy
+            )
 
         if hasattr(self, "remove_action_revealer"):
             self.remove_action_revealer.set_reveal_child(
@@ -5031,7 +5622,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         if changed:
             self.save_marked_keys()
-            self.rebuild_list()
+            self._apply_mark_state(items)
         if skipped_protected:
             self.show_toast(
                 f"Skipped {skipped_protected} protected package(s)"
@@ -5049,7 +5640,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         if changed:
             self.save_marked_keys()
-            self.rebuild_list()
+            self._apply_mark_state(items)
 
     def on_mark_clicked(self, button=None):
         items = self.get_selected_items()
@@ -5124,7 +5715,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         if changed:
             self.save_marked_keys()
-            self.rebuild_list()
+            self._apply_mark_state(visible_items)
             noun = "app" if marked_count == 1 else "apps"
             self.show_toast(
                 f"Marked {marked_count} visible removable {noun}"
@@ -5137,9 +5728,8 @@ class MainWindow(Adw.ApplicationWindow):
         if self._focus_is_editable():
             return
 
-        visible_keys = {
-            app_key(item) for item in self.get_visible_items()
-        }
+        visible_items = self.get_visible_items()
+        visible_keys = {app_key(item) for item in visible_items}
         removed = visible_keys & self.marked_keys
 
         if not removed:
@@ -5148,7 +5738,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.marked_keys.difference_update(removed)
         self.save_marked_keys()
-        self.rebuild_list()
+        self._apply_mark_state(visible_items)
         noun = "app" if len(removed) == 1 else "apps"
         self.show_toast(f"Unmarked {len(removed)} visible {noun}")
 
@@ -5159,7 +5749,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.marked_keys.clear()
         self.save_marked_keys()
-        self.rebuild_list()
+        self._apply_mark_state()
         self.show_toast("All marks cleared")
 
     # ------------------------------------------------------------
@@ -5228,7 +5818,16 @@ class MainWindow(Adw.ApplicationWindow):
     # Leftover purge execution
     # ------------------------------------------------------------
 
-    def start_purge_leftovers(self, leftovers):
+    def start_purge_leftovers(self, leftovers, flow=None):
+        if flow is None:
+            # A fresh flow: the plan dialog was the consent step.
+            flow = self.begin_flow("residual purge")
+            if flow is None:
+                return
+            flow.ask_confirmation()
+        if not flow.terminal and flow.state is FlowState.AWAITING_CONFIRMATION:
+            flow.start_running()
+
         self._pending_leftover_keys = [app_key(app) for app in leftovers]
 
         package_ids = [
@@ -5237,29 +5836,33 @@ class MainWindow(Adw.ApplicationWindow):
             if getattr(app, "package_id", "")
         ]
 
-        self.install_progress_dialog = TaskProgressDialog(
+        dialog = TaskProgressDialog(
             self,
             "Purging leftovers",
+            flow=flow,
         )
-
-        self.install_progress_dialog.present(self)
-        self.install_progress_dialog.set_status(
+        self.coordinator.attach_dialog(dialog)
+        # The results summary stays on screen for review: the gate
+        # releases when the user closes the dialog.
+        dialog.connect("closed", lambda *_args: self._release_flow(flow))
+        dialog.present(self)
+        dialog.set_status(
             "Purging leftover configuration packages…"
         )
 
         run_async(
-            lambda: self.purge_leftover_worker(package_ids),
+            lambda: self.purge_leftover_worker(flow, dialog, package_ids),
             on_error=lambda error: self._worker_failed(
                 "leftover purge", error
             ),
             name="purge-leftovers",
         )
 
-    def purge_leftover_worker(self, package_ids):
+    def purge_leftover_worker(self, flow, dialog, package_ids):
         def output_callback(line):
-            if self.install_progress_dialog:
+            if dialog is not None:
                 GLib.idle_add(
-                    self.install_progress_dialog.append_output,
+                    dialog.append_output,
                     line,
                 )
 
@@ -5270,15 +5873,18 @@ class MainWindow(Adw.ApplicationWindow):
 
         GLib.idle_add(
             self.on_purge_leftovers_finished,
+            flow,
+            dialog,
             success,
             message,
         )
 
-    def on_purge_leftovers_finished(self, success, message):
-        if self.install_progress_dialog:
+    def on_purge_leftovers_finished(self, flow, dialog, success, message):
+        self._finish_flow(flow, "ok" if success else "failed")
+        if dialog is not None:
 
             if success:
-                self.install_progress_dialog.finish_results(message)
+                dialog.finish_results(message)
 
                 for key in getattr(self, "_pending_leftover_keys", []):
                     self.marked_keys.discard(key)
@@ -5288,7 +5894,11 @@ class MainWindow(Adw.ApplicationWindow):
 
                 self.reload()
             else:
-                self.install_progress_dialog.finish_failure(message)
+                dialog.finish_failure(message)
+            # Either way the dialog stays open for review; the "closed"
+            # handler releases the gate.
+        else:
+            self._release_flow(flow)
 
         return False
 
@@ -5296,19 +5906,22 @@ class MainWindow(Adw.ApplicationWindow):
     # APT batch preview
     # ------------------------------------------------------------
 
-    def apt_batch_prepare_worker(self, removable):
+    def apt_batch_prepare_worker(self, flow, dialog, removable):
         preview = prepare_apt_batch_preview(removable)
 
         GLib.idle_add(
             self.on_apt_batch_prepare_finished,
+            flow,
+            dialog,
             removable,
             preview,
         )
 
-    def on_apt_batch_prepare_finished(self, removable, preview):
-        if self.progress_dialog:
-            self.progress_dialog.close()
-            self.progress_dialog = None
+    def on_apt_batch_prepare_finished(self, flow, dialog, removable, preview):
+        # The prepare dialog's job is done either way; the confirm dialog
+        # (or the blocked message) takes over from here — so the gate
+        # stays closed (release=False).
+        self._close_flow_dialog(dialog, "ok", release=False)
 
         if preview:
             blocked_keys = preview.get("blocked_keys", set())
@@ -5351,10 +5964,13 @@ class MainWindow(Adw.ApplicationWindow):
                 "\n".join(lines) if lines else "APT batch removal was blocked.",
                 Gtk.MessageType.WARNING,
             )
+            # Nothing ran: the flow ends here and the gate reopens.
+            self._finish_flow(flow, "cancelled")
+            self._release_flow(flow)
 
             return False
 
-        self.show_batch_confirm(removable, preview)
+        self.show_batch_confirm(removable, preview, flow)
 
         return False
 
@@ -5390,26 +6006,33 @@ class MainWindow(Adw.ApplicationWindow):
             for app in removable
         )
 
+        # One flow spans preview, consent and execution (CONCUR-1): the
+        # gate closes for the whole removal, not per dialog.
+        flow = self.begin_flow("removal")
+        if flow is None:
+            return
+
         if has_apt:
-            self.progress_dialog = TaskProgressDialog(
+            dialog = TaskProgressDialog(
                 self, "Preparing removal"
             )
-            self.progress_dialog.present(self)
-            self.progress_dialog.set_status(
+            self.coordinator.attach_dialog(dialog)
+            dialog.present(self)
+            dialog.set_status(
                 "Checking APT dependencies…"
             )
 
             run_async(
-                lambda: self.apt_batch_prepare_worker(removable),
+                lambda: self.apt_batch_prepare_worker(flow, dialog, removable),
                 on_error=lambda error: self._worker_failed(
                     "APT dependency check", error
                 ),
                 name="apt-prepare",
             )
         else:
-            self.show_batch_confirm(removable, None)
+            self.show_batch_confirm(removable, None, flow)
 
-    def show_batch_confirm(self, removable, apt_preview):
+    def show_batch_confirm(self, removable, apt_preview, flow):
         """U1: the batch confirmation is a scrollable plan dialog.
 
         The dependency cascade ("also removed") is never truncated, the
@@ -5497,10 +6120,11 @@ class MainWindow(Adw.ApplicationWindow):
         )
 
         def on_confirm():
+            confirmed["accepted"] = True
             purge = bool(
                 purge_holder.get("check") and purge_holder["check"].get_active()
             )
-            self.start_batch_removal(removable, purge, apt_preview)
+            self.start_batch_removal(removable, purge, apt_preview, flow)
 
         dialog = ConfirmPlanDialog(
             self,
@@ -5520,6 +6144,26 @@ class MainWindow(Adw.ApplicationWindow):
             on_confirm=on_confirm,
             extra_widget=extra_widget,
         )
+
+        # CONCUR-1: consent is a state of the flow, and declining it ends
+        # the flow. ``ConfirmPlanDialog`` closes itself *before* running
+        # the accept handler, so the verdict is read one idle turn later,
+        # when both paths (accept and decline) have had their say.
+        confirmed = {"accepted": False}
+
+        def on_dialog_closed(*_args):
+            GLib.idle_add(check_consent)
+
+        def check_consent():
+            if confirmed["accepted"]:
+                return False
+            # Declined (Escape, Cancel, or a click away): nothing ran.
+            self._finish_flow(flow, "cancelled")
+            self._release_flow(flow)
+            return False
+
+        dialog.connect("closed", on_dialog_closed)
+        flow.ask_confirmation()
         # U2: the size estimate runs in a worker; the dialog starts with a
         # spinner and a disabled confirm button until the estimate lands.
         dialog.set_disk_estimate_async(
@@ -5529,36 +6173,43 @@ class MainWindow(Adw.ApplicationWindow):
         )
         dialog.present(self)
 
-    def start_batch_removal(self, removable, purge, apt_preview):
+    def start_batch_removal(self, removable, purge, apt_preview, flow):
         """Continuation of the confirmed batch plan."""
-        self.remove_marked_button.set_sensitive(False)
+        # The remove controls went dark when the flow began; the
+        # coordinator observer keeps them dark until it releases.
+        flow.start_running()
 
         self._batch_cancel = CancelToken()
-        self.install_progress_dialog = TaskProgressDialog(
+        dialog = TaskProgressDialog(
             self,
             "Removing apps",
             cancel_token=self._batch_cancel,
+            flow=flow,
         )
-        self.install_progress_dialog.present(self)
-        self.install_progress_dialog.set_status("Preparing removal…")
+        self.coordinator.attach_dialog(dialog)
+        dialog.present(self)
+        dialog.set_status("Preparing removal…")
 
         apt_plan = apt_preview.get("plan") if apt_preview else None
+        # The dialog is captured in the closure (G-07): the worker never
+        # reads a shared attribute that a later flow could have replaced.
+        dialog.connect("closed", lambda *_args: self._release_flow(flow))
         run_async(
-            lambda: self.batch_worker(removable, purge, apt_plan),
+            lambda: self.batch_worker(flow, dialog, removable, purge, apt_plan),
             on_error=lambda error: self._worker_failed("removal", error),
             name="batch-removal",
         )
 
-    def batch_worker(self, apps, purge=False, apt_plan=None):
+    def batch_worker(self, flow, dialog, apps, purge=False, apt_plan=None):
         def progress_callback(current, total, message):
-            if self.install_progress_dialog:
+            if dialog is not None:
                 line = f"[{current}/{total}] {message}"
                 GLib.idle_add(
-                    self.install_progress_dialog.append_output,
+                    dialog.append_output,
                     line,
                 )
                 GLib.idle_add(
-                    self.install_progress_dialog.set_status,
+                    dialog.set_status,
                     message,
                 )
 
@@ -5570,9 +6221,9 @@ class MainWindow(Adw.ApplicationWindow):
             cancel=self._batch_cancel.event,
         )
 
-        GLib.idle_add(self.on_batch_finished, results, summary)
+        GLib.idle_add(self.on_batch_finished, flow, dialog, results, summary)
 
-    def on_batch_finished(self, results, summary):
+    def on_batch_finished(self, flow, dialog, results, summary):
         for app, success, _message in results:
             if success:
                 self.marked_keys.discard(app_key(app))
@@ -5596,31 +6247,38 @@ class MainWindow(Adw.ApplicationWindow):
 
         detailed = "\n".join(lines)
 
-        if self.install_progress_dialog:
-
-            if detailed:
-                self.install_progress_dialog.append_output("")
-                self.install_progress_dialog.append_output(detailed)
-
-        self.reload()
+        if dialog is not None and detailed:
+            dialog.append_output("")
+            dialog.append_output(detailed)
 
         stopped = self._batch_cancel.cancelled and any(
             (message or "").startswith((CANCELLED_MESSAGE, NOT_STARTED_MESSAGE))
             for _app, _success, message in results
         )
-        if stopped and self.install_progress_dialog:
+        if stopped and dialog is not None:
             # Some items may have completed or failed before the stop took
             # effect; the dialog says "Stopped", and the summary lists each
             # state separately rather than calling a partial run cancelled.
-            self.install_progress_dialog.finish_cancelled(
+            self._finish_flow(flow, "cancelled", completed=success_count)
+            # The refresh runs only once the flow is terminal: a live
+            # flow's reload is deferred until the gate opens (CONCUR-1).
+            self.reload()
+            dialog.finish_cancelled(
                 summary, partial=success_count > 0
             )
+            # The dialog stays open for review; the gate releases when the
+            # user closes it (the connect("closed") set up above).
             return False
 
         if failed_count == 0:
-            if self.install_progress_dialog:
-                self.install_progress_dialog.close()
-                self.install_progress_dialog = None
+            self._finish_flow(flow, "ok")
+            self.reload()
+            self._close_flow_dialog(
+                dialog,
+                "ok",
+                summary or "Removal completed successfully.",
+                flow=flow,
+            )
 
             self.show_message(
                 "Removal finished",
@@ -5628,8 +6286,11 @@ class MainWindow(Adw.ApplicationWindow):
                 Gtk.MessageType.INFO,
             )
         else:
-            if self.install_progress_dialog:
-                self.install_progress_dialog.finish_failure(summary)
+            self._finish_flow(flow, "failed")
+            self.reload()
+            if dialog is not None:
+                dialog.finish_failure(summary)
+                # Kept open for review; release happens on close.
 
         return False
 
@@ -5638,54 +6299,46 @@ class MainWindow(Adw.ApplicationWindow):
     # ------------------------------------------------------------
 
     def show_message(self, title, message, message_type=None):
-        if message_type is None:
-            message_type = Gtk.MessageType.INFO
+        """Show a modal message (G-09: every message dialog is an Adw alert).
 
-        dialog = Gtk.MessageDialog(
-            transient_for=self,
-            modal=True,
-        )
-        dialog.set_resizable(False)
-        dialog.set_property("message-type", message_type)
-        dialog.set_property("text", title)
-        dialog.set_property("secondary-text", message)
+        ``message_type`` is still accepted so the many call sites that pass
+        ``Gtk.MessageType.*`` keep working; ``Adw.AlertDialog`` carries no
+        severity icon, so the argument is ignored — the heading and body
+        say it all.
+        """
+        dialog = Adw.AlertDialog.new(title, message)
+        dialog.add_response("close", "Close")
+        dialog.set_default_response("close")
+        dialog.set_close_response("close")
+        dialog.present(self)
+        return dialog
 
-        dialog.add_button("Close", Gtk.ResponseType.CLOSE)
-        dialog.connect("response", lambda d, response: d.close())
+    def _show_confirm_dialog(
+        self,
+        title,
+        message,
+        confirm_label,
+        on_confirm_callback,
+        *callback_args,
+        on_decline=None,
+    ):
+        # G-09: the package requires libadwaita >= 1.5 and Adw.AlertDialog
+        # is 1.5+, so the old Gtk.MessageDialog fallback is dead weight.
+        dialog = Adw.AlertDialog.new(title, message)
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("confirm", confirm_label)
+        dialog.set_response_appearance("confirm", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
 
-        dialog.present()
+        def on_response(d, response):
+            if response == "confirm":
+                on_confirm_callback(*callback_args)
+            elif on_decline is not None:
+                # CONCUR-1: dismissing the consent ends the flow that
+                # waited behind it (Escape and click-away are the
+                # "cancel" response too).
+                on_decline()
 
-    def _show_confirm_dialog(self, title, message, confirm_label, on_confirm_callback, *callback_args):
-        if hasattr(Adw, "AlertDialog"):
-            dialog = Adw.AlertDialog.new(title, message)
-            dialog.add_response("cancel", "Cancel")
-            dialog.add_response("confirm", confirm_label)
-            dialog.set_response_appearance("confirm", Adw.ResponseAppearance.DESTRUCTIVE)
-            dialog.set_default_response("cancel")
-            dialog.set_close_response("cancel")
-
-            def on_response(d, response):
-                if response == "confirm":
-                    on_confirm_callback(*callback_args)
-
-            dialog.connect("response", on_response)
-            dialog.present(self)
-        else:
-            dialog = Gtk.MessageDialog(
-                transient_for=self,
-                modal=True,
-                message_type=Gtk.MessageType.WARNING,
-                text=title,
-                secondary_text=message
-            )
-            dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
-            confirm_btn = dialog.add_button(confirm_label, Gtk.ResponseType.OK)
-            confirm_btn.add_css_class("destructive-action")
-            dialog.set_default_response(Gtk.ResponseType.CANCEL)
-
-            def on_response(d, response):
-                if response == Gtk.ResponseType.OK:
-                    on_confirm_callback(*callback_args)
-
-            dialog.connect("response", on_response)
-            dialog.present()
+        dialog.connect("response", on_response)
+        dialog.present(self)
