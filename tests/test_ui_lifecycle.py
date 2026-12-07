@@ -19,7 +19,7 @@ import uuid
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from appector.actions import app_key
+from appector.actions import CANCELLED_MESSAGE, app_key
 from appector.models import AppEntry
 
 try:
@@ -493,6 +493,162 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             # window shows it is scanning again.
             self.assertEqual(requested[-1], "scan")
             self.assertEqual(requested.count("scan"), 1)
+            self.assertFalse(self.window.reload_button.get_sensitive())
+            self.assertEqual(
+                self.window.window_title.get_subtitle(), "Scanning…"
+            )
+
+
+    def test_a_mixed_result_keeps_failures_marked_and_says_stopped(self):
+        # The executor's own wording for an item it cancelled; pinned below so
+        # a change to the wire text fails here instead of drifting silently.
+        self.assertEqual("Cancelled.", CANCELLED_MESSAGE)
+
+        apps = [
+            *_sample_apps()[:2],  # Gimp (Flatpak), Firefox (Snap)
+            AppEntry(
+                name="Krita",
+                manager="Manual",
+                source="manual",
+                package_id="manual:krita",
+                version="5.2.2",
+                removal_paths=["/opt/krita"],
+            ),
+        ]
+        by_id = {app.package_id: app for app in apps}
+        self._populate(apps)
+        for position in range(3):
+            self.window.selection.select_item(position, False)
+        self.assertTrue(_wait_until(lambda: self.window.selected_count == 3))
+        self.window.on_mark_clicked()
+        self.assertEqual(len(self.window.marked_keys), 3)
+
+        dialogs = []
+        plan = {}
+        real_confirm = ConfirmPlanDialog
+
+        def _build_confirm(*args, **kwargs):
+            plan["title"] = args[1]
+            plan.update(kwargs)
+            dialog = real_confirm(*args, **kwargs)
+            dialogs.append(dialog)
+            return dialog
+
+        def _close_leftover_dialogs():
+            for leftover in dialogs:
+                try:
+                    leftover.force_close()
+                except Exception:
+                    pass
+
+        self.addCleanup(_close_leftover_dialogs)
+
+        results = [
+            (by_id["firefox"], True, "Removed snap firefox"),
+            (by_id["org.gimp.GIMP"], False, "removal failed: permission denied"),
+            (by_id["manual:krita"], False, "Cancelled."),
+        ]
+        summary = "Stopped: 1 removed, 1 failed, 1 cancelled."
+        executed = []
+
+        def _execute(apps_to_remove, progress_callback=None, purge=False,
+                     apt_plan=None, cancel=None):
+            executed.append(list(apps_to_remove))
+            if cancel is not None:
+                # What the Cancel button does while the worker is running.
+                cancel.set()
+            return results, summary
+
+        execution = Mock(side_effect=_execute)
+        requested = []
+
+        def _inline(work, on_done=None, on_error=None, **kwargs):
+            name = kwargs.get("name")
+            requested.append(name)
+            if name == "scan":
+                return
+            try:
+                result = work()
+            except Exception as error:
+                if on_error is not None:
+                    on_error(error)
+                return
+            if on_done is not None:
+                on_done(result)
+
+        def _inline_estimate(work, on_done=None, on_error=None, **kwargs):
+            if on_done is not None:
+                on_done(work())
+
+        with (
+            patch("appector.window.run_async", side_effect=_inline),
+            patch("appector.ui.tasks.run_async", side_effect=_inline_estimate),
+            patch("appector.window.ConfirmPlanDialog", side_effect=_build_confirm),
+            patch(
+                "appector.window.get_removal_size_estimate",
+                return_value="Estimated space to be freed: about 60 MiB.",
+            ),
+            patch("appector.window.execute_batch_removal", execution),
+            patch.object(self.window, "show_message") as message,
+        ):
+            self.window.on_remove_marked_clicked()
+
+            self.assertEqual(len(dialogs), 1, "no preview was shown")
+            self.assertEqual(plan["title"], "Remove 3 marked apps?")
+            self.assertEqual(len(plan["selected"]), 3)
+            # Only the Manual entry has paths to delete, and they are exact.
+            self.assertEqual(plan["files_to_delete"], ["/opt/krita"])
+            self.assertIsNone(plan["also_removed"])
+            self.assertEqual(
+                sorted(name for name, _risk, _reason in plan["risk_rows"]),
+                ["Firefox", "Gimp", "Krita"],
+            )
+
+            dialogs[0]._on_confirm_clicked(dialogs[0]._confirm_button)
+
+            self.assertEqual(execution.call_count, 1)
+            self.assertEqual(len(executed[0]), 3)
+            self.assertFalse(
+                execution.call_args.kwargs.get("purge", False)
+            )
+
+            progress = self.window.install_progress_dialog
+            self.assertIsNotNone(
+                progress, "a stopped batch closed its progress dialog"
+            )
+            self.assertTrue(_wait_until(lambda: progress._finished))
+
+            # A batch stopped mid-way is "Stopped (partial)", never "Cancelled",
+            # and it is not reported as a completed removal.
+            self.assertEqual(
+                progress._status_label.get_label(), "Stopped (partial)."
+            )
+            self.assertTrue(progress.get_can_close())
+            message.assert_not_called()
+
+            # Only the successful item is unmarked, so the user can retry the
+            # other two, and the state file agrees.
+            self.assertEqual(
+                self.window.marked_keys,
+                {app_key(by_id["org.gimp.GIMP"]), app_key(by_id["manual:krita"])},
+            )
+            self.assertEqual(
+                self._marked_file()["marked"],
+                sorted(self.window.marked_keys),
+            )
+
+            # Every result and the executor's summary reach the details view.
+            report = progress._buffer.get_text(
+                progress._buffer.get_start_iter(),
+                progress._buffer.get_end_iter(),
+                False,
+            )
+            self.assertIn("[OK] Firefox: Removed snap firefox", report)
+            self.assertIn("[FAIL] Gimp: removal failed: permission denied", report)
+            self.assertIn("[FAIL] Krita: Cancelled.", report)
+            self.assertIn(summary, report)
+
+            self.assertEqual(requested[-1], "scan")
             self.assertFalse(self.window.reload_button.get_sensitive())
             self.assertEqual(
                 self.window.window_title.get_subtitle(), "Scanning…"
