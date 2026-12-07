@@ -24,8 +24,21 @@ class FlowTransitionTests(unittest.TestCase):
         flow = Flow()
         with self.assertRaises(InvalidTransition):
             flow.start_running()  # cannot skip confirmation
+        # A preview-only flow may succeed straight from PREPARING, but a
+        # flow that awaited consent still has to run before succeeding.
+        consent = Flow()
+        consent.start()
+        consent.ask_confirmation()
         with self.assertRaises(InvalidTransition):
-            flow.succeed()  # nothing ran
+            consent.succeed()  # nothing ran
+
+    def test_preview_flow_succeeds_without_running(self):
+        """CONCUR-1: update-check style flows never mutate, never run."""
+        flow = Flow()
+        flow.start()
+        flow.succeed()
+        self.assertIs(flow.state, FlowState.SUCCEEDED)
+        self.assertTrue(flow.terminal)
 
     def test_cannot_start_a_second_flow(self):
         flow = Flow()

@@ -117,6 +117,36 @@ class SourceIntegrityTests(unittest.TestCase):
             f"Helpers re-defined instead of imported: {duplicated}",
         )
 
+    def test_no_message_dialog_is_constructed_anywhere(self):
+        """G-09: every message dialog is an ``Adw.AlertDialog``.
+
+        ``Gtk.MessageDialog`` had four constructions (main window
+        show_message, the update report, the confirm fallback, the details
+        result) with four different button/response conventions; the
+        package requires libadwaita >= 1.5, so the alerts are uniform and
+        the Gtk variant is dead weight. This pins the whole package, not
+        just the four known sites.
+        """
+        offenders = []
+        for path in sorted((ROOT / "appector").rglob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                if (
+                    isinstance(func, ast.Attribute)
+                    and func.attr == "MessageDialog"
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id == "Gtk"
+                ):
+                    offenders.append(f"{path.name}:{node.lineno}")
+        self.assertEqual(
+            offenders,
+            [],
+            f"Gtk.MessageDialog constructions (use Adw.AlertDialog): {offenders}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
