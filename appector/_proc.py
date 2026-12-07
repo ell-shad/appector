@@ -44,10 +44,13 @@ APT_COMMAND_LOCK = threading.Lock()
 APT_COMMAND_NAMES = {"apt", "apt-get", "dpkg"}
 
 # CANCEL-1 (decision 2026-12-06): a cancelled APT command is signalled with
-# SIGTERM to apt itself, never to its group. apt finishes the package dpkg is
-# working on and exits before the next one, so dpkg is not killed in the
-# middle of a transaction. Only if apt has not exited after this grace is the
-# group killed, which leaves the documented `dpkg --configure -a` recovery.
+# SIGTERM to apt itself, never to its group, and only once dpkg is no longer
+# running: apt forwards a signal it receives to dpkg, which aborts the
+# package it is working on and leaves `dpkg --audit` reporting it as half
+# configured. Waiting for dpkg, then stopping apt, means the current package
+# finishes and apt exits before the next one. Only if apt has not exited
+# after this grace is the group killed, which leaves the documented
+# `dpkg --configure -a` recovery.
 APT_CANCEL_GRACE_SECONDS = 90
 # A package operation can legitimately take longer than the grace above (slow
 # postinst, initramfs rebuild). Waiting for dpkg is the decision, but a hung
@@ -333,6 +336,7 @@ def run(
     timer = None
     timed_out = threading.Event()
     cancel_sent = False
+    cancel_seen = False
     cancel_deadline = 0.0
     cancel_hard_deadline = 0.0
     result = RunResult()
@@ -404,19 +408,34 @@ def run(
                 break
 
             if cancel is not None and cancel.is_set() and not cancel_sent:
-                result.cancelled = True
-                cancel_sent = True
-                if uses_apt:
-                    # Graceful: apt stops between package operations. dpkg
-                    # keeps running until the current one completes.
-                    _signal_process(process, signal.SIGTERM)
+                if not cancel_seen:
+                    cancel_seen = True
+                    result.cancelled = True
                     cancel_deadline = time.monotonic() + APT_CANCEL_GRACE_SECONDS
                     cancel_hard_deadline = (
                         time.monotonic() + APT_CANCEL_HARD_CAP_SECONDS
                     )
-                else:
+                if not uses_apt:
+                    cancel_sent = True
                     _kill_process_tree(process)
                     break
+                if _has_dpkg_descendant(process.pid):
+                    # Apt forwards the signal to dpkg, which then aborts the
+                    # transaction half-way: the package being removed is left
+                    # inconsistent and `dpkg --audit` reports it. Wait for
+                    # dpkg to finish, then stop apt before the next package.
+                    if time.monotonic() >= cancel_hard_deadline:
+                        # A maintainer script is hung past the hard cap: the
+                        # documented `dpkg --configure -a` recovery applies.
+                        cancel_sent = True
+                        _kill_process_tree(process, graceful_first=False)
+                        result.exited_cleanly = False
+                        break
+                else:
+                    cancel_sent = True
+                    # Graceful: apt stops between package operations. dpkg
+                    # keeps running until the current one completes.
+                    _signal_process(process, signal.SIGTERM)
             if cancel_sent and uses_apt:
                 now = time.monotonic()
                 if now >= cancel_deadline:

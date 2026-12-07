@@ -26,7 +26,7 @@ case "$VERSION" in
 esac
 dpkg --validate-version "$VERSION"
 
-SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git -C "$ROOT" log -1 --format=%ct HEAD 2>/dev/null || true)}
+SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git -c safe.directory="$ROOT" -C "$ROOT" log -1 --format=%ct HEAD 2>/dev/null || true)}
 case "$SOURCE_DATE_EPOCH" in
     ''|*[!0-9]*)
         echo "Set SOURCE_DATE_EPOCH or build from a Git checkout to create a reproducible package." >&2
