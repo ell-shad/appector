@@ -400,9 +400,13 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       successful install closes the dialog and shows "Installation finished" with the
       installer's message, and that a rescan is requested with the reload button disabled.
       Failure checks that the dialog stays open reading "Failed.", stays closable, shows the
-      installer's message, shows no success message, and still refreshes. Not covered: the
-      `.deb` review chain (`DebReviewDialog` + `install_deb_batch`), the `.flatpakref` review
-      dialog, the mixed-file batch, and the delete-source checkbox.
+      installer's message, shows no success message, and still refreshes. The success case found
+      a real defect: both install finish handlers called `ProgressDialog.close()` while the
+      dialog still blocked closing, so a successful install left its dialog and a disabled
+      Close button on screen for good. They now finish the dialog first, then close it; the
+      file-batch path is covered by the test, the Flatpak app-ID path only by the fix. Not
+      covered: the `.deb` review chain (`DebReviewDialog` + `install_deb_batch`), the
+      `.flatpakref` review dialog, the mixed-file batch, and the delete-source checkbox.
       `tests/test_ui_lifecycle.py` covers the cancellation dialog's lifecycle (running task
       cannot be closed, Cancel says "Cancelling…" and waits, a terminal state frees Close,
       a partial stop reads "Stopped (partial)." and closing a running dialog cancels it).
@@ -561,6 +565,12 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       hint is listed, the stale-list note no longer says `sudo`, and TryExec hides a bare
       unresolved name but keeps an executable path visible.
 - [x] **HYG-1** — gitignore patterns + fixtures so artifacts never land in the tree.
+- [x] **README install-claim audit (2026-12-07)** — the keyring path the repository
+      instructions fetch (`apt/keys/appector-archive-keyring.asc`), the package name
+      (`scripts/build-deb.sh` builds `Package: appector`), the Pages repository URL used in the
+      sources line and the documented `signed-by` restriction all match the tree.
+      Not verifiable from here: that the Pages deployment currently serves `dists/stable`, and
+      the release asset names, since neither is in the checkout; no claim was changed.
 - [x] **CI pinning audit (2026-12-07)** — every third-party action in `ci.yml`,
       `release.yml` and `apt-repository.yml` is pinned to a commit SHA (checkout, setup-python,
       attest-build-provenance, upload/download-artifact, configure-pages, upload-pages-artifact,
