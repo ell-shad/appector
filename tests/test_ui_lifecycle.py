@@ -144,6 +144,11 @@ class MainWindowLifecycleTests(unittest.TestCase):
         self.assertEqual(self.window.window_title.get_subtitle(), "Scanning…")
 
     def test_refresh_starts_exactly_one_more_scan(self):
+        # CONCUR-1: a refresh may not start while the startup scan still
+        # holds the gate — finish it first, exactly as the real worker
+        # would have.
+        self.window.populate_apps([], [], flow=self.window.coordinator.flow)
+
         self.window.on_reload_clicked(self.window.reload_button)
 
         self.assertEqual(self.run_async.call_count, 2)
@@ -152,11 +157,14 @@ class MainWindowLifecycleTests(unittest.TestCase):
         self.assertFalse(self.window.reload_button.get_sensitive())
 
     def test_finished_scan_populates_the_window_and_reenables_refresh(self):
-        self.window.populate_apps([], [])
+        self.window.populate_apps(
+            [], [], flow=self.window.coordinator.flow
+        )
 
         self.assertEqual(self.window.window_title.get_subtitle(), "0 apps detected")
         self.assertTrue(self.window.reload_button.get_sensitive())
         self.assertFalse(self.window.scan_spinner.get_visible())
+        self.assertFalse(self.window.coordinator.busy)
 
     def test_failed_scan_stops_the_spinner_and_offers_refresh(self):
         with patch.object(self.window, "show_message") as message:
@@ -215,6 +223,11 @@ class _MainWindowHarness:
         self.addCleanup(async_patcher.stop)
 
         self.window = MainWindow(self.app)
+        # The startup scan never runs under a mocked run_async; finish it
+        # so the CONCUR-1 gate is free for the workflow under test.
+        self.window.populate_apps(
+            [], [], flow=self.window.coordinator.flow
+        )
         self.addCleanup(self._destroy_window)
 
     def _destroy_window(self):
@@ -447,7 +460,13 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             state.requests.append(name)
             if name == "scan":
                 # The refresh is asserted, not performed: do not scan this
-                # machine.
+                # machine. A coordinator-owned *scan* flow still has to
+                # end, or CONCUR-1 would hold the gate for the rest of
+                # the test — an ungated scan (running behind another
+                # operation's report) owns no flow and is left alone.
+                coordinator = self.window.coordinator
+                if coordinator.kind == "scan":
+                    self.window._release_flow(coordinator.flow)
                 return
             try:
                 result = work()
@@ -547,7 +566,10 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
                 "successful removals were not cleared from the marked set",
             )
             self.assertEqual(self._marked_file()["marked"], [])
-            self.assertIsNone(self.window.install_progress_dialog)
+            self.assertIsNone(
+                self.window.coordinator.dialog,
+                "a successful removal left its flow attached",
+            )
             flow.message.assert_called_once()
             self.assertEqual(flow.message.call_args.args[0], "Removal finished")
             self.assertEqual(flow.requests[-1], "scan")
@@ -614,7 +636,7 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             self.assertEqual(len(execution.call_args.args[0]), 3)
             self.assertFalse(execution.call_args.kwargs.get("purge", False))
 
-            progress = self.window.install_progress_dialog
+            progress = self.window.coordinator.dialog
             self.assertIsNotNone(
                 progress, "a stopped batch closed its progress dialog"
             )
@@ -686,7 +708,7 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             )
 
             self.assertEqual(execution.call_count, 1)
-            progress = self.window.install_progress_dialog
+            progress = self.window.coordinator.dialog
             self.assertIsNotNone(
                 progress, "a failed batch closed its progress dialog"
             )
@@ -779,7 +801,12 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
                 _wait_until(lambda: len(flow.confirm_dialogs) == 1),
                 "the dependency cascade never reached a preview",
             )
-            self.assertIsNone(self.window.progress_dialog)
+            prepare = self.window.coordinator.dialog
+            self.assertIsNotNone(prepare)
+            self.assertTrue(
+                prepare.finished,
+                "the dependency-check dialog was not dismissed",
+            )
 
             self.assertEqual(flow.plans["title"], "Remove 2 marked apps?")
             self.assertEqual(flow.plans["also_removed"], cascade)
@@ -977,7 +1004,10 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             self.assertEqual(
                 flow.confirm_dialogs, [], "an all-blocked batch offered a plan"
             )
-            self.assertIsNone(self.window.progress_dialog)
+            self.assertIsNone(
+                self.window.coordinator.dialog,
+                "an all-blocked batch still holds the operation gate",
+            )
             execution.assert_not_called()
 
             flow.message.assert_called_once()
@@ -1092,6 +1122,14 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             name = kwargs.get("name")
             state.requests.append(name)
             if name == "scan":
+                # The refresh is asserted, not performed: do not scan this
+                # machine. A coordinator-owned *scan* flow still has to
+                # end, or CONCUR-1 would hold the gate for the rest of
+                # the test — an ungated scan (running behind another
+                # operation's report) owns no flow and is left alone.
+                coordinator = self.window.coordinator
+                if coordinator.kind == "scan":
+                    self.window._release_flow(coordinator.flow)
                 return
             try:
                 result = work()
@@ -1125,14 +1163,14 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
         with self._install_workflow(Mock(side_effect=_install)) as flow:
             self.window.start_install_files_batch([], [], ["/tmp/Hero.AppImage"])
 
-            progress = self.window.install_progress_dialog
+            progress = self.window.coordinator.dialog
             self.assertIsNotNone(progress, "no install progress dialog appeared")
             self.assertEqual(progress.get_title(), "Installing apps")
             self.assertTrue(_wait_until(lambda: progress._finished))
 
             self.assertIsNone(
-                self.window.install_progress_dialog,
-                "a successful install left its progress dialog open",
+                self.window.coordinator.dialog,
+                "a successful install left its progress dialog attached",
             )
             flow.message.assert_called_once()
             self.assertEqual(flow.message.call_args.args[0], "Installation finished")
@@ -1148,12 +1186,12 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
         with self._install_workflow(Mock(side_effect=_install)) as flow:
             self.window.start_install_files_batch([], [], ["/tmp/Broken.AppImage"])
 
-            progress = self.window.install_progress_dialog
+            progress = self.window.coordinator.dialog
             self.assertIsNotNone(progress, "no install progress dialog appeared")
             self.assertTrue(_wait_until(lambda: progress._finished))
 
             self.assertEqual(progress._status_label.get_label(), "Failed.")
-            self.assertIs(self.window.install_progress_dialog, progress)
+            self.assertIs(self.window.coordinator.dialog, progress)
             self.assertTrue(progress.get_can_close())
             flow.message.assert_not_called()
             self.assertIn("the file is not executable", InstallWorkflowTests._report(progress))
@@ -1276,6 +1314,162 @@ class ProgressDialogLifecycleTests(unittest.TestCase):
         dialog.emit("closed")
 
         self.assertTrue(self.token.cancelled)
+
+
+@unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
+class FlowGateAndContextMenuTests(_MainWindowHarness, unittest.TestCase):
+    """CONCUR-1 gate reactions and the G-09 grid context menu.
+
+    The coordinator must dim everything that *starts* work the moment a
+    flow holds the gate, replay a refresh that was asked for while busy,
+    and the grid view must open its own context popover with the item
+    under the pointer.
+    """
+
+    START_ACTIONS = (
+        "install",
+        "cleanup_residuals",
+        "check_updates",
+        "check_appector_updates",
+        "refresh",
+    )
+
+    def test_a_busy_flow_dims_every_action_that_starts_work(self):
+        self._populate()
+        flow = self.window.begin_flow("removal")
+        self.assertIsNotNone(flow)
+
+        for name in self.START_ACTIONS:
+            action = getattr(self.window, f"action_{name}")
+            self.assertFalse(
+                action.get_enabled(), f"win.{name} stayed enabled while busy"
+            )
+        self.assertFalse(self.window.reload_button.get_sensitive())
+
+        self.window._finish_flow(flow, "ok")
+        self.window._release_flow(flow)
+
+        for name in self.START_ACTIONS:
+            action = getattr(self.window, f"action_{name}")
+            self.assertTrue(
+                action.get_enabled(), f"win.{name} stayed dark after release"
+            )
+        self.assertTrue(self.window.reload_button.get_sensitive())
+
+    def test_remove_marked_is_dark_while_busy_even_with_removable_marks(self):
+        # The sensitivity table says "remove" from the counts; the gate
+        # ANDs on top, so a held flow wins over a full selection.
+        apps = self._populate()
+        self.window.selection.select_item(0, False)
+        self.assertTrue(_wait_until(lambda: self.window.selected_count == 1))
+        self.window.on_mark_clicked()
+        self.assertTrue(self.window.action_remove_marked.get_enabled())
+
+        flow = self.window.begin_flow("removal")
+        self.assertIsNotNone(flow)
+        self.assertFalse(self.window.action_remove_marked.get_enabled())
+        self.assertFalse(self.window.remove_marked_button.get_sensitive())
+
+        self.window._finish_flow(flow, "ok")
+        self.window._release_flow(flow)
+        self.assertTrue(self.window.action_remove_marked.get_enabled())
+        self.assertTrue(self.window.remove_marked_button.get_sensitive())
+        self.assertEqual(len(apps), 3)
+
+    def test_a_second_begin_is_refused_with_an_inline_toast(self):
+        flow = self.window.begin_flow("removal")
+        self.assertIsNotNone(flow)
+
+        with patch.object(self.window, "show_toast") as toast:
+            self.assertIsNone(self.window.begin_flow("scan"))
+        toast.assert_called_once()
+        self.assertIn("removal", toast.call_args.args[0])
+
+        self.window._finish_flow(flow, "ok")
+        self.window._release_flow(flow)
+
+    def test_a_refresh_asked_while_busy_runs_after_the_gate_opens(self):
+        # Finish handlers ask for a refresh before their dialog — and the
+        # gate — is gone; the refresh must not be lost or start early.
+        self._populate()
+        started = self.run_async.call_count
+
+        flow = self.window.begin_flow("removal")
+        self.assertIsNotNone(flow)
+        self.window.reload()
+
+        self.assertTrue(self.window._pending_reload)
+        self.assertEqual(self.run_async.call_count, started)
+
+        self.window._finish_flow(flow, "ok")
+        self.window._release_flow(flow)
+
+        self.assertFalse(self.window._pending_reload)
+        self.assertEqual(self.run_async.call_count, started + 1)
+        self.assertEqual(self.run_async.call_args.kwargs["name"], "scan")
+
+    def test_right_click_on_the_grid_opens_the_grid_popover(self):
+        # A popover is bound to one parent widget, so the grid needs its
+        # own; the item under the pointer comes from the card chain
+        # (G-09), because Gtk.GridView has no get_row_at_y.
+        self._populate()
+        self.window.grid_view_button.set_active(True)
+        self.window.present()
+
+        def _point_under_a_card():
+            grid_alloc = self.window.grid_view.get_allocation()
+            if not self.window.grid_view.get_mapped() or grid_alloc.width <= 0:
+                # Unmapped cards carry a placeholder 6x6 allocation, so a
+                # positive size alone would pass before the first frame.
+                return None
+            for widget in _descendants(self.window.grid_view):
+                item = getattr(widget, "_app_item", None)
+                if item is None:
+                    continue
+                alloc = widget.get_allocation()
+                if alloc.width <= 0 or alloc.height <= 0:
+                    continue
+                # Allocations are parent-relative: walk up to the grid
+                # view to get a point in its coordinate system.
+                x, y = alloc.x, alloc.y
+                node = widget.get_parent()
+                while node is not None and node is not self.window.grid_view:
+                    node_alloc = node.get_allocation()
+                    x += node_alloc.x
+                    y += node_alloc.y
+                    node = node.get_parent()
+                return item, x + alloc.width // 2, y + alloc.height // 2
+            return None
+
+        self.assertTrue(
+            _wait_until(lambda: _point_under_a_card() is not None),
+            "the grid never allocated a card",
+        )
+        item, x, y = _point_under_a_card()
+
+        self.window.on_right_click_released(
+            None, 1, x, y, view=self.window.grid_view
+        )
+
+        self.assertIs(self.window.context_item, item)
+        self.assertTrue(self.window.grid_context_popover.get_visible())
+        self.assertFalse(
+            self.window.context_popover.get_visible(),
+            "the column-view popover opened for a grid right-click",
+        )
+        menu = self.window.grid_context_popover.get_menu_model()
+        self.assertIsNotNone(menu)
+        self.assertGreater(menu.get_n_items(), 0)
+
+    def test_show_message_is_an_adw_alert(self):
+        # G-09: one message-dialog species across the app.
+        dialog = self.window.show_message("Something happened", "Details.")
+        try:
+            self.assertIsInstance(dialog, Adw.AlertDialog)
+            self.assertEqual(dialog.get_heading(), "Something happened")
+            self.assertEqual(dialog.get_body(), "Details.")
+        finally:
+            dialog.close()
 
 
 if __name__ == "__main__":

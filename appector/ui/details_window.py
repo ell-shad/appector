@@ -267,9 +267,31 @@ class DetailsWindow(DetailsCard):
     # Removal entry point
     # ------------------------------------------------------------
 
+    def _finish_flow(self, flow, outcome):
+        """Terminal-transition and release the parent's flow (CONCUR-1).
+
+        The details card borrows the main window's coordinator: the gate
+        is app-wide, so every path that ends a details flow goes through
+        the window's guarded helpers (ownership check, pending refresh).
+        A flow of None means no coordinator parent — nothing to end.
+        """
+        if flow is None:
+            return
+        self._parent_window._finish_flow(flow, outcome)
+        self._parent_window._release_flow(flow)
+
     def start_removal(self, _dialog=None):
         if self._removal_in_progress:
             return
+
+        # CONCUR-1: one operation app-wide. begin_flow returns None while
+        # another flow holds the gate — it has already toasted inline.
+        parent = self._parent_window
+        flow = None
+        if parent is not None and hasattr(parent, "begin_flow"):
+            flow = parent.begin_flow("details-removal")
+            if flow is None:
+                return
 
         manager = getattr(self.app, "manager", "")
 
@@ -278,18 +300,19 @@ class DetailsWindow(DetailsCard):
             if self.remove_button:
                 self.remove_button.set_sensitive(False)
             run_async(
-                self.apt_simulation_worker,
-                on_error=lambda error: self._recovery(f"{error}"),
+                lambda: self.apt_simulation_worker(flow),
+                on_error=lambda error: self._recovery(flow, f"{error}"),
                 name="details-apt-preview",
             )
         else:
-            self.show_non_apt_confirm()
+            self.show_non_apt_confirm(flow)
 
-    def _recovery(self, message):
+    def _recovery(self, flow, message):
         """A crashed worker must re-enable the Remove button."""
         self._removal_in_progress = False
         if self.remove_button:
             self.remove_button.set_sensitive(True)
+        self._finish_flow(flow, "failed")
         self.show_result(False, f"The removal preview failed:\n{message}")
         return False
 
@@ -303,10 +326,17 @@ class DetailsWindow(DetailsCard):
             paths = paths.splitlines()
         return [str(path) for path in paths] or None
 
-    def show_non_apt_confirm(self):
+    def show_non_apt_confirm(self, flow=None):
         name = getattr(self.app, "name", "this app")
 
+        # CONCUR-1: consent is a state of the flow, and declining it ends
+        # the flow. ``ConfirmPlanDialog`` closes itself *before* running
+        # the accept handler, so the verdict is read one idle turn later,
+        # when both paths (accept and decline) have had their say.
+        confirmed = {"accepted": False}
+
         def on_confirm():
+            confirmed["accepted"] = True
             self._removal_in_progress = True
             # CANCEL-1: this flow gets the same cancellable dialog as APT
             # removal, so blocking close never leaves the user with a modal
@@ -316,17 +346,30 @@ class DetailsWindow(DetailsCard):
                 self._parent_window,
                 f"Removing {name}",
                 cancel_token=self._removal_cancel,
+                flow=flow,
             )
+            if flow is not None:
+                self._parent_window.coordinator.attach_dialog(
+                    self._removal_progress
+                )
+                flow.start_running()
             self._removal_progress.present(self._parent_window)
             self._removal_progress.set_status(f"Removing {name}…")
             self.set_can_close(False)
             if self.remove_button:
                 self.remove_button.set_sensitive(False)
             run_async(
-                self.removal_worker,
-                on_error=self._removal_failed,
+                lambda: self.removal_worker(flow, self._removal_cancel),
+                on_error=lambda error: self._removal_failed(flow, error),
                 name="details-removal",
             )
+
+        def check_consent(*_args):
+            if confirmed["accepted"]:
+                return False
+            # Declined (Escape, Cancel, or a click away): nothing ran.
+            self._finish_flow(flow, "cancelled")
+            return False
 
         dialog = ConfirmPlanDialog(
             self._parent_window,
@@ -339,25 +382,30 @@ class DetailsWindow(DetailsCard):
             destructive=True,
             on_confirm=on_confirm,
         )
+        dialog.connect(
+            "closed", lambda *_args: GLib.idle_add(check_consent)
+        )
+        if flow is not None:
+            flow.ask_confirmation()
         dialog.set_disk_estimate_async(
             lambda: get_removal_size_estimate([self.app])
         )
         dialog.present(self._parent_window)
 
-    def removal_worker(self):
-        cancel = getattr(self, "_removal_cancel", None)
+    def removal_worker(self, flow, cancel):
         success, message = execute_removal(
             self.app,
             cancel=cancel.event if cancel is not None else None,
         )
         GLib.idle_add(
             self.on_removal_finished,
+            flow,
             success,
             message,
             bool(cancel is not None and cancel.cancelled and not success),
         )
 
-    def _removal_failed(self, error):
+    def _removal_failed(self, flow, error):
         """A crashed removal worker must finish its dialog and free the card."""
         progress = getattr(self, "_removal_progress", None)
         if progress is not None:
@@ -368,6 +416,7 @@ class DetailsWindow(DetailsCard):
         self.set_can_close(True)
         if self.remove_button:
             self.remove_button.set_sensitive(True)
+        self._finish_flow(flow, "failed")
         self.show_result(False, f"The removal failed unexpectedly:\n{error}")
         return False
 
@@ -375,17 +424,20 @@ class DetailsWindow(DetailsCard):
     # APT removal flow
     # ------------------------------------------------------------
 
-    def apt_simulation_worker(self):
+    def apt_simulation_worker(self, flow):
         success, message, plan, warnings = prepare_apt_removal(self.app)
         GLib.idle_add(
             self.on_apt_simulation_finished,
+            flow,
             success,
             message,
             plan,
             warnings,
         )
 
-    def on_apt_simulation_finished(self, success, message, plan=None, warnings=None):
+    def on_apt_simulation_finished(
+        self, flow, success, message, plan=None, warnings=None
+    ):
         warnings = warnings or ""
         self._apt_plan = plan
         self._removal_in_progress = False
@@ -394,6 +446,9 @@ class DetailsWindow(DetailsCard):
             self.remove_button.set_sensitive(True)
 
         if not success:
+            # The preview never reached consent; end the flow that waited
+            # behind it (CONCUR-1).
+            self._finish_flow(flow, "failed")
             self.show_result(False, message)
             return False
 
@@ -405,7 +460,13 @@ class DetailsWindow(DetailsCard):
             if line.startswith("• ")
         ]
 
+        # CONCUR-1: consent bookkeeping for the flow that waited through
+        # the simulation. Defined before the dialog so both closures share
+        # one flag.
+        confirmed = {"accepted": False}
+
         def on_confirm():
+            confirmed["accepted"] = True
             self._removal_in_progress = True
             # The card cannot be dismissed while its removal runs; its
             # progress dialog cancels first.
@@ -419,14 +480,29 @@ class DetailsWindow(DetailsCard):
                 self._parent_window,
                 f"Removing {name} with APT",
                 cancel_token=self._apt_cancel,
+                flow=flow,
             )
+            if flow is not None:
+                self._parent_window.coordinator.attach_dialog(
+                    self._apt_progress
+                )
+                flow.start_running()
             self._apt_progress.present(self._parent_window)
             self._apt_progress.set_status(f"Removing {name}…")
             run_async(
-                self.apt_removal_worker,
-                on_error=self._apt_removal_failed,
+                lambda: self.apt_removal_worker(
+                    flow, plan, self._apt_cancel
+                ),
+                on_error=lambda error: self._apt_removal_failed(flow, error),
                 name="details-apt-removal",
             )
+
+        def check_consent(*_args):
+            if confirmed["accepted"]:
+                return False
+            # Declined (Escape, Cancel, or a click away): nothing ran.
+            self._finish_flow(flow, "cancelled")
+            return False
 
         dialog = ConfirmPlanDialog(
             self._parent_window,
@@ -446,24 +522,29 @@ class DetailsWindow(DetailsCard):
             destructive=True,
             on_confirm=on_confirm,
         )
+        dialog.connect(
+            "closed", lambda *_args: GLib.idle_add(check_consent)
+        )
+        if flow is not None:
+            flow.ask_confirmation()
         dialog.present(self._parent_window)
         return False
 
-    def apt_removal_worker(self):
-        cancel = getattr(self, "_apt_cancel", None)
+    def apt_removal_worker(self, flow, plan, cancel):
         success, message = execute_apt_removal(
             self.app,
-            plan=getattr(self, "_apt_plan", None),
+            plan=plan,
             cancel=cancel.event if cancel is not None else None,
         )
         GLib.idle_add(
             self.on_removal_finished,
+            flow,
             success,
             message,
             bool(cancel is not None and cancel.cancelled and not success),
         )
 
-    def _apt_removal_failed(self, error):
+    def _apt_removal_failed(self, flow, error):
         """A crashed removal worker must finish its dialog and free the card."""
         progress = getattr(self, "_apt_progress", None)
         if progress is not None:
@@ -476,6 +557,7 @@ class DetailsWindow(DetailsCard):
         self.set_can_close(True)
         if self.remove_button:
             self.remove_button.set_sensitive(True)
+        self._finish_flow(flow, "failed")
         self.show_result(False, f"The removal failed unexpectedly:\n{error}")
         return False
 
@@ -483,9 +565,16 @@ class DetailsWindow(DetailsCard):
     # Removal result
     # ------------------------------------------------------------
 
-    def on_removal_finished(self, success, message, cancelled=False):
+    def on_removal_finished(self, flow, success, message, cancelled=False):
         self._removal_in_progress = False
         self.set_can_close(True)
+
+        # The flow ends before the dialog closes: a terminal flow is the
+        # only state the coordinator will release (CONCUR-1).
+        if cancelled:
+            self._finish_flow(flow, "cancelled")
+        else:
+            self._finish_flow(flow, "ok" if success else "failed")
 
         progress = getattr(self, "_apt_progress", None)
         if progress is None:
@@ -529,21 +618,15 @@ class DetailsWindow(DetailsCard):
             # Parent the result dialog to the main window: a parentless
             # dialog can appear behind it or on the wrong monitor.
             parent = getattr(self, "_parent_window", None)
-            dialog = Gtk.MessageDialog(
-                transient_for=parent,
-                modal=True,
+            # G-09: an Adw alert instead of the mixed Gtk.MessageDialog.
+            dialog = Adw.AlertDialog.new(
+                "Removal completed" if success else "Removal failed",
+                message,
             )
-            dialog.set_property(
-                "message-type",
-                Gtk.MessageType.INFO if success else Gtk.MessageType.ERROR,
-            )
-            dialog.set_property(
-                "text", "Removal completed" if success else "Removal failed"
-            )
-            dialog.set_property("secondary-text", message)
-            dialog.add_button("Close", Gtk.ResponseType.CLOSE)
-            dialog.connect("response", lambda d, _r: d.close())
-            dialog.present()
+            dialog.add_response("close", "Close")
+            dialog.set_default_response("close")
+            dialog.set_close_response("close")
+            dialog.present(parent)
         except Exception:
             pass
         return False
