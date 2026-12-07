@@ -28,6 +28,17 @@ def _app(manager="APT", package_id="demo-pkg", **extra):
 class AptRemovalPlanBindingTests(unittest.TestCase):
     """S4: execute_apt_removal must refuse to run without / against the plan."""
 
+    def setUp(self):
+        # These tests stub the helper and the simulation but exercise the
+        # real execution path, which consults the live UX-1 probe; pin it
+        # to "quiet system" so a genuinely running apt on the test
+        # machine cannot flip the outcome.
+        patcher = patch(
+            "appector.actions.running_package_manager", return_value=None
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _run(self, plan, simulated_removed):
         from appector.helper_client import HelperResult
 

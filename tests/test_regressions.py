@@ -172,6 +172,38 @@ class UX1AptLockAdvisoryTests(unittest.TestCase):
         ):
             self.assertIsNone(actions.running_package_manager())
 
+    def test_probe_skips_the_idle_unattended_upgrade_shutdown_daemon(self):
+        # The shutdown helper is resident from boot and holds no lock; its
+        # comm is the same 15 characters as the real worker's, so it must
+        # be told apart by the command line — otherwise every APT
+        # operation on a stock Ubuntu install is refused forever.
+        with (
+            patch("appector.actions.os.listdir", return_value=["4242"]),
+            patch("appector.actions.os.getpid", return_value=1),
+            patch("appector.actions._proc_comm", return_value="unattended-upgr"),
+            patch(
+                "appector.actions._cmdline",
+                return_value="/usr/bin/python3 /usr/share/unattended-upgrades/"
+                "unattended-upgrade-shutdown --wait-for-signal",
+            ),
+        ):
+            self.assertIsNone(actions.running_package_manager())
+
+    def test_probe_still_detects_a_real_unattended_upgrade_worker(self):
+        with (
+            patch("appector.actions.os.listdir", return_value=["4242"]),
+            patch("appector.actions.os.getpid", return_value=1),
+            patch("appector.actions._proc_comm", return_value="unattended-upgr"),
+            patch(
+                "appector.actions._cmdline",
+                return_value="/usr/bin/python3 /usr/share/unattended-upgrades/"
+                "unattended-upgrade --verbose",
+            ),
+        ):
+            self.assertEqual(
+                actions.running_package_manager(), "unattended-upgrades"
+            )
+
     def test_list_refresh_does_not_authenticate_when_busy(self):
         with (
             patch("appector.actions.running_package_manager",
@@ -842,6 +874,18 @@ class S12FlatpakHttpsOnlyTests(unittest.TestCase):
 
 class AptListsStalenessTests(unittest.TestCase):
     """F-03: no unprivileged apt-get update; warn only when lists are old."""
+
+    def setUp(self):
+        # These tests drive the real update-check path with only the
+        # subprocess edges stubbed; pin the live UX-1 probe to "quiet
+        # system" so a package manager running on the test machine
+        # (e.g. a real unattended-upgrades window) cannot replace the
+        # expected notes with the busy-manager note.
+        patcher = patch(
+            "appector.actions.running_package_manager", return_value=None
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_age_uses_the_newest_list_file(self):
         with tempfile.TemporaryDirectory() as temporary:

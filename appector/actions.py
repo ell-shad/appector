@@ -393,6 +393,25 @@ def _proc_comm(pid):
         return ""
 
 
+def _cmdline(pid):
+    """Read one process's command line (world-readable, needs no root)."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as handle:
+            return handle.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+# UX-1: long-lived daemons whose /proc/<pid>/comm matches a package
+# manager but which never take the dpkg lock. unattended-upgrade-shutdown
+# is resident from boot, waiting for SIGTERM; the real unattended-upgrade
+# worker shares its 15-character comm, so the two are told apart by the
+# command line — only the shutdown helper runs that script. Treating it
+# as busy would refuse every APT operation on a stock Ubuntu install
+# (same argument as the packagekitd exclusion below).
+_IDLE_DAEMON_CMDLINE_MARKERS = ("unattended-upgrade-shutdown",)
+
+
 def running_package_manager():
     """UX-1: best-effort pre-auth probe for a busy APT/dpkg front end.
 
@@ -409,8 +428,11 @@ def running_package_manager():
         if not name.isdigit() or int(name) == own:
             continue
         label = APT_LOCK_PROCESS_NAMES.get(_proc_comm(name))
-        if label:
-            return label
+        if not label:
+            continue
+        if any(marker in _cmdline(name) for marker in _IDLE_DAEMON_CMDLINE_MARKERS):
+            continue  # idle daemon: resident at boot, holds no lock
+        return label
     return None
 
 
