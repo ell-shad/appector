@@ -77,6 +77,9 @@ EOF
 
 cat > "$STAGING/usr/bin/appector" <<'EOF'
 #!/bin/sh
+# /usr/lib/appector belongs to the package: bytecode caches written there at
+# runtime are not owned by dpkg and would outlive an uninstall.
+export PYTHONDONTWRITEBYTECODE=1
 export PYTHONPATH="/usr/lib${PYTHONPATH:+:$PYTHONPATH}"
 exec /usr/bin/python3 -m appector "$@"
 EOF

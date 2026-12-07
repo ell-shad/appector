@@ -79,6 +79,30 @@ class InstalledHelperTests(unittest.TestCase):
         self.assertTrue(HELPER_PATH.is_absolute())
         self.assertEqual(str(HELPER_PATH), "/usr/lib/appector/appector-helper")
 
+    def test_helper_does_not_cache_bytecode_in_the_package_directory(self):
+        """A helper run must not leave unowned .pyc files next to it.
+
+        /usr/lib/appector belongs to the .deb; a cache written there at
+        runtime survives `apt-get purge` and kept the directory alive after
+        the package was removed.
+        """
+        lines = [
+            line.strip()
+            for line in HELPER_SOURCE.read_text(encoding="utf-8").splitlines()
+        ]
+        setting = "sys.dont_write_bytecode = True"
+        self.assertIn(setting, lines)
+        imported = next(
+            index
+            for index, line in enumerate(lines)
+            if line.startswith("from appector.helper import")
+        )
+        self.assertLess(
+            lines.index(setting),
+            imported,
+            "bytecode caching is disabled only after the appector import",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

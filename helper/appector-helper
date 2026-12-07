@@ -13,6 +13,11 @@ from a source checkout.
 import os
 import sys
 
+# The helper runs as root and imports appector from /usr/lib/appector, which
+# the package owns. Bytecode written there is not owned by dpkg, so it would
+# survive an uninstall; a helper run must not create it.
+sys.dont_write_bytecode = True
+
 _HERE = os.path.dirname(os.path.abspath(os.path.realpath(__file__)))
 for candidate in (_HERE, os.path.join(_HERE, "..", ".."), "/usr/lib"):
     if candidate and os.path.isdir(os.path.join(candidate, "appector")):
