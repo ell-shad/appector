@@ -19,6 +19,9 @@ import uuid
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from appector.actions import app_key
+from appector.models import AppEntry
+
 try:
     import gi
 
@@ -27,6 +30,7 @@ try:
 
     from gi.repository import Adw, GLib, Gtk
 
+    from appector.ui.details_window import DetailsWindow
     from appector.ui.progress_dialog import TaskProgressDialog
     from appector.ui.tasks import CancelToken
     from appector.window import MainWindow
@@ -58,6 +62,33 @@ def _application():
     return Adw.Application(
         application_id=f"com.appector.appector.test.t{uuid.uuid4().hex}"
     )
+
+
+def _sample_apps():
+    """Three removable apps, one per manager the window treats differently."""
+    return [
+        AppEntry(
+            name="Gimp",
+            manager="Flatpak",
+            source="Flathub",
+            package_id="org.gimp.GIMP",
+            version="2.10.36",
+        ),
+        AppEntry(
+            name="Firefox",
+            manager="Snap",
+            source="Snap Store",
+            package_id="firefox",
+            version="121.0",
+        ),
+        AppEntry(
+            name="Vim",
+            manager="APT",
+            source="Ubuntu 24.04",
+            package_id="vim",
+            version="2:9.1.0",
+        ),
+    ]
 
 
 @unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
@@ -152,6 +183,173 @@ class MainWindowLifecycleTests(unittest.TestCase):
         state = self._ui_state()
         self.assertIsNotNone(state)
         self.assertEqual(state["view_mode"], "grid")
+
+
+@unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
+class MainWindowSelectionAndRowTests(unittest.TestCase):
+    """Selection, row activation and marking on the real list model.
+
+    The lifecycle tests stop at "the window is up"; these drive the rows
+    themselves: selecting, activating a row, the row checkbox, the action
+    bar's Mark/Unmark, and what a rescan does to a selection. The list is
+    populated with fixed entries instead of scanning the machine.
+    """
+
+    def setUp(self):
+        state_home = tempfile.TemporaryDirectory()
+        self.addCleanup(state_home.cleanup)
+        self.state_home = state_home.name
+        patcher = patch.dict(os.environ, {"XDG_STATE_HOME": self.state_home})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        self.app = _application()
+        self.run_async = Mock()
+        async_patcher = patch("appector.window.run_async", self.run_async)
+        async_patcher.start()
+        self.addCleanup(async_patcher.stop)
+
+        self.window = MainWindow(self.app)
+        self.addCleanup(self._destroy_window)
+
+    def _destroy_window(self):
+        pending = getattr(self.window, "_search_debounce_id", None)
+        if pending is not None:
+            GLib.source_remove(pending)
+            self.window._search_debounce_id = None
+        self.window.destroy()
+
+    def _populate(self, apps=None):
+        apps = list(apps or _sample_apps())
+        self.window.populate_apps(apps)
+        self.assertTrue(
+            _wait_until(
+                lambda: self.window.selection.get_n_items() == len(apps)
+            ),
+            "the filter model never exposed the populated rows",
+        )
+        return apps
+
+    def _selected_keys(self):
+        return {app_key(item) for item in self.window.get_selected_items()}
+
+    def _marked_file(self):
+        path = Path(self.state_home) / "appector" / "marked.json"
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def test_selecting_a_row_updates_the_action_bar(self):
+        self._populate()
+
+        self.window.selection.select_item(0, True)
+
+        self.assertTrue(_wait_until(lambda: self.window.selected_count == 1))
+        selected = self.window.get_selected_items()
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(self.window.selection_label.get_label(), "1 selected")
+        self.assertTrue(self.window.mark_button.get_sensitive())
+        self.assertTrue(self.window.action_revealer.get_reveal_child())
+        # Nothing is marked yet, so Unmark stays out of the way.
+        self.assertFalse(self.window.unmark_button.get_visible())
+
+    def test_marking_two_selected_rows_marks_and_persists_both(self):
+        self._populate()
+        self.window.selection.select_item(0, False)
+        self.window.selection.select_item(1, False)
+        self.assertTrue(_wait_until(lambda: self.window.selected_count == 2))
+        keys = self._selected_keys()
+
+        self.window.on_mark_clicked()
+
+        self.assertEqual(self.window.marked_keys, keys)
+        self.assertEqual(self._marked_file()["marked"], sorted(keys))
+        self.assertEqual(
+            self.window.remove_marked_summary.get_label(),
+            "2 removable apps marked",
+        )
+        self.assertTrue(self.window.remove_marked_button.get_sensitive())
+        self.assertTrue(self.window.remove_action_revealer.get_reveal_child())
+        # Marking rebuilds the rows, so this also checks the rebuild keeps the
+        # selection and shows the mark on the new item objects.
+        self.assertEqual(self._selected_keys(), keys)
+        self.assertTrue(
+            all(item.marked for item in self.window.get_selected_items())
+        )
+
+    def test_unmarking_selected_rows_clears_the_marks(self):
+        self._populate()
+        self.window.selection.select_item(0, True)
+        self.assertTrue(_wait_until(lambda: self.window.selected_count == 1))
+        self.window.on_mark_clicked()
+        self.assertTrue(self.window.unmark_button.get_visible())
+
+        self.window.on_unmark_clicked()
+
+        self.assertEqual(self.window.marked_keys, set())
+        self.assertEqual(self._marked_file()["marked"], [])
+        self.assertEqual(
+            self.window.remove_marked_summary.get_label(),
+            "0 removable apps marked",
+        )
+        self.assertFalse(self.window.remove_marked_button.get_sensitive())
+        self.assertFalse(self.window.remove_action_revealer.get_reveal_child())
+        self.assertFalse(self.window.unmark_button.get_visible())
+
+    def test_the_row_checkbox_marks_that_row_only(self):
+        self._populate()
+        item = self.window.selection.get_item(0)
+        check = Gtk.CheckButton()
+
+        check.set_active(True)
+        self.window.on_check_toggled(check, item)
+
+        self.assertTrue(item.marked)
+        self.assertEqual(item.marked_label, "✓")
+        self.assertEqual(self.window.marked_keys, {app_key(item)})
+        self.assertEqual(self._marked_file()["marked"], [app_key(item)])
+
+        check.set_active(False)
+        self.window.on_check_toggled(check, item)
+
+        self.assertFalse(item.marked)
+        self.assertEqual(item.marked_label, "")
+        self.assertEqual(self.window.marked_keys, set())
+
+    def test_activating_a_row_opens_details_for_that_row(self):
+        self._populate()
+        item = self.window.selection.get_item(1)
+        opened = []
+        real_dialog = DetailsWindow
+
+        def _build(parent, app):
+            dialog = real_dialog(parent, app)
+            opened.append((dialog, app))
+            return dialog
+
+        with patch("appector.window.DetailsWindow", side_effect=_build):
+            self.window.on_activate(self.window.column_view, 1)
+
+        self.assertEqual(len(opened), 1, "activating a row opened no details")
+        dialog, opened_app = opened[0]
+        self.assertEqual(opened_app.package_id, item.package_id)
+        self.assertEqual(dialog.get_title(), item.name)
+        dialog.force_close()
+
+    def test_a_rescan_keeps_the_selected_rows_selected(self):
+        self._populate()
+        self.window.selection.select_item(0, True)
+        self.assertTrue(_wait_until(lambda: self.window.selected_count == 1))
+        keys = self._selected_keys()
+
+        # A rescan builds new AppItem objects for the same apps; the selection
+        # must follow the apps, not the old objects' positions.
+        self._populate(_sample_apps())
+
+        self.assertEqual(self._selected_keys(), keys)
+        self.assertTrue(
+            _wait_until(
+                lambda: self.window.selection_label.get_label() == "1 selected"
+            )
+        )
 
 
 @unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
