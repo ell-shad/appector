@@ -361,8 +361,9 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       the search debounce, and view switching (stack + saved `ui.json`), plus application
       activation (one window, held CLI files flushed once). It skips without a display and runs
       in the `ui-smoke` job. Selection and row-level interactions are still untested, and the
-      suite has not been observed green on a display yet. CI now also runs on pushes to
-      `freebuff/**`, so this branch's push is the first executed evidence for it.
+      suite has not been observed green on a display yet: `ui-smoke` now executes in CI but
+      failed inside the Xvfb step on runs 47635909178, 47673638292 (PR) and 47674385607
+      (`main` after the merge), so not one of the assertions above has passed on a display.
 - [ ] Workflow-level tests: refresh → mark → preview → confirm → execute → refresh; install;
       cancellation; batch partial failure; post-operation refresh.
       `tests/test_ui_lifecycle.py` covers the cancellation dialog's lifecycle (running task
@@ -382,9 +383,13 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       helper and cancels a real removal of a fixture package whose `prerm` sleeps: it proves apt
       (not dpkg) receives SIGTERM, the maintainer script finishes, the helper reports
       `cancelled`, and `dpkg --audit` is clean. The module skips on every other machine. Still
-      open: a real polkit prompt, residual purge, multiarch, and Snap/Flatpak scope. CI now
-      triggers on pushes to `freebuff/**`, so the branch push is the first time either new job
-      executes; until it is green, the container behaviour above is a design expectation.
+      open: a real polkit prompt, residual purge, multiarch, and Snap/Flatpak scope. The job now
+      executes in CI but has never reached the package: "Build the .deb" fails within a second
+      of the container checkout on runs 47635909178, 47673638292 and 47674385607, so the helper
+      and apt behaviour described above is still a design expectation, not an observation. The
+      first suspects are tools the bare `ubuntu:24.04` image may not ship (`gzip` is invoked
+      twice) and `git log` refusing the mounted checkout, which would leave `SOURCE_DATE_EPOCH`
+      empty and make the script exit early.
 - [x] Package-install test validating helper ownership, permissions, installed path, polkit
       action IDs.
       `scripts/verify-deb-package.sh` checks the built `.deb` as an installation would: the helper

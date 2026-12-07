@@ -82,7 +82,15 @@ class InstalledPackageTests(unittest.TestCase):
         self.assertIn(__version__, result.output)
 
 
-def _build_slow_package(directory: Path, marker: Path) -> Path:
+def _wait_for_file(path: Path, timeout: float) -> bool:
+    """Wait for dpkg to finish a maintainer script that runs after a cancel."""
+    deadline = time.monotonic() + timeout
+    while not path.exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    return path.exists()
+
+
+def _build_slow_package(directory: Path, started: Path, done: Path) -> Path:
     """Build a .deb whose prerm takes long enough to cancel mid-transaction."""
     staging = directory / f"{FIXTURE}_1.0_all"
     control = staging / "DEBIAN"
@@ -105,7 +113,11 @@ def _build_slow_package(directory: Path, marker: Path) -> Path:
     # package instead of being killed mid-transaction by the cancel.
     prerm = control / "prerm"
     prerm.write_text(
-        f"#!/bin/sh\nset -e\nsleep 5\ntouch {marker}\nexit 0\n",
+        "#!/bin/sh\nset -e\n"
+        f"touch {started}\n"
+        "sleep 5\n"
+        f"touch {done}\n"
+        "exit 0\n",
         encoding="utf-8",
     )
     prerm.chmod(0o755)
@@ -144,10 +156,12 @@ class RealAptCancellationTests(unittest.TestCase):
     def setUpClass(cls):
         cls._temporary = tempfile.TemporaryDirectory()
         cls.root = Path(cls._temporary.name)
-        cls.marker = Path("/var/tmp") / f"{FIXTURE}-prerm-{os.getpid()}"
-        if cls.marker.exists():
-            cls.marker.unlink()
-        cls.package = _build_slow_package(cls.root, cls.marker)
+        cls.started = Path("/var/tmp") / f"{FIXTURE}-prerm-started-{os.getpid()}"
+        cls.marker = Path("/var/tmp") / f"{FIXTURE}-prerm-done-{os.getpid()}"
+        for path in (cls.started, cls.marker):
+            if path.exists():
+                path.unlink()
+        cls.package = _build_slow_package(cls.root, cls.started, cls.marker)
 
         installed = _proc.run(
             [APT_GET, "install", "-y", str(cls.package)], timeout=600
@@ -161,8 +175,9 @@ class RealAptCancellationTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         _proc.run([APT_GET, "purge", "-y", FIXTURE], timeout=600)
-        if cls.marker.exists():
-            cls.marker.unlink()
+        for path in (cls.started, cls.marker):
+            if path.exists():
+                path.unlink()
         cls._temporary.cleanup()
 
     def test_helper_cancel_lets_dpkg_finish_the_package(self):
@@ -175,19 +190,26 @@ class RealAptCancellationTests(unittest.TestCase):
         )
         cancel = threading.Event()
 
-        def on_output(line):
-            # Cancel only once apt is actually past the simulation and inside
-            # dpkg, so the run reaches the real removal path.
-            if not cancel.is_set() and "Removing" in line:
-                cancel.set()
+        # Cancel only once dpkg is provably inside this package's prerm, so the
+        # stop lands on apt while dpkg is mid-transaction. Triggering on apt's
+        # "Removing" line races dpkg and can kill the run before prerm starts.
+        def _cancel_from_prerm():
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline and not self.started.exists():
+                time.sleep(0.05)
+            cancel.set()
 
-        started = time.monotonic()
+        threading.Thread(target=_cancel_from_prerm, daemon=True).start()
+
+        began = time.monotonic()
         result = helper_client.remove_apt(
-            [FIXTURE], plan, cancel=cancel, output_callback=on_output
+            [FIXTURE], plan, cancel=cancel, output_callback=lambda _line: None
         )
-        elapsed = time.monotonic() - started
+        elapsed = time.monotonic() - began
 
-        self.assertTrue(cancel.is_set(), "apt never reached the removal step")
+        self.assertTrue(
+            self.started.exists(), "dpkg never reached the package's prerm"
+        )
         self.assertIn(
             "output",
             [event.get("type") for event in result.events],
@@ -198,15 +220,25 @@ class RealAptCancellationTests(unittest.TestCase):
         # SIGTERM goes to apt, not to dpkg: the prerm finishes and writes the
         # marker even though the operation was cancelled.
         self.assertTrue(
-            self.marker.exists(),
+            _wait_for_file(self.marker, 30),
             "dpkg's prerm was killed mid-package instead of finishing",
         )
         # The run finished well inside apt's 90 s grace, so apt exited after
         # the current package rather than hanging until the escalation.
         self.assertLess(elapsed, 60)
 
+        # dpkg finishes the package after apt is gone; wait for the package to
+        # leave the installed state before auditing it.
+        deadline = time.monotonic() + 30
+        while "install ok installed" in _package_status() and time.monotonic() < deadline:
+            time.sleep(0.1)
+
         audit = _proc.run([DPKG, "--audit"], timeout=120)
-        self.assertEqual(audit.output.strip(), "", "dpkg is left in a broken state")
+        self.assertEqual(
+            audit.output.strip().replace("\n", " | "),
+            "",
+            "dpkg is left in a broken state",
+        )
         self.assertNotIn("install ok installed", _package_status())
 
 
