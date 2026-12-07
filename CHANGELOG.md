@@ -50,7 +50,13 @@ therefore cannot see pre-releases.
   the policy's risk row per item), that confirmation stays disabled until the
   estimate lands, that confirming runs the plan through the progress dialog
   with purge off, that successful items are unmarked and the state file
-  cleared, that the progress dialog closes, and that a rescan is requested.
+  cleared, that the progress dialog closes, and that a rescan is requested. A
+  second case covers a mixed batch — one success, one failure, one cancelled
+  with the cancel token set — and checks the dialog says "Stopped (partial)"
+  (never "Cancelled."), that no "Removal finished" message is shown, that
+  only the successful item is unmarked so the others can be retried, that each
+  result line and the summary reach the details view, and that the refresh is
+  still requested.
 - A disposable `vm-integration` CI job installs the built `.deb` in a
   throwaway Ubuntu container and runs `tests/test_vm_integration.py`
   (`APPECTOR_VM_INTEGRATION=1`): it checks the installed helper, policy and
