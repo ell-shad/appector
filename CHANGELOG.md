@@ -14,6 +14,30 @@ therefore cannot see pre-releases.
 
 ### Added
 
+- A successful install now closes its progress dialog. Both install finish
+  handlers (file batch and Flatpak app-ID batch) called `close()` while the
+  dialog still refused to close (it only allows that once the work is marked
+  finished), so the dialog and its disabled Close button stayed on screen after
+  "Installation finished". It is finished first, then closed. The file-batch
+  path is covered by the new Xvfb test; the Flatpak app-ID path has the same
+  fix but no test of its own.
+- File icons are decoded once. A bounded LRU in `appector/ui/icons.py`, keyed by
+  path and pixel size, backs `set_image_from_icon`, so rescanning or marking a
+  row no longer re-reads the same PNG for every rebuild. A file that fails to
+  load is retried next time instead of staying a blank icon for the session.
+  Theme icon names are left to GTK's own theme cache.
+- The window's action rules live in one place. `appector/ui/sensitivity.py`
+  derives which actions are available from the counts the window already
+  tracks, and the selection bar, the marked-items bar and the context menu all
+  read that table instead of each computing `count > 0` at its own call site.
+  A blocked mark still cannot enable a removal preview. The first step of the
+  flow-coordinator work in the roadmap; a handler can still toggle a button
+  directly until the coordinator owns the state.
+- `tests/test_ui_lifecycle.py` now drives AppImage installation through the
+  window: the real progress dialog and finish handler, with only the installer
+  and async dispatch stubbed. A successful install closes the dialog and names
+  the installer's message before rescanning; a failed one keeps it open reading
+  "Failed." with the message in the details view.
 - Cancelling a running operation: the progress dialog stays on
   "Cancelling…" until the worker reports a terminal state, cannot be closed
   while work runs, and batch removal, available updates, orphaned-package

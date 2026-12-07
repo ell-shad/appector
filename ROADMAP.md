@@ -275,8 +275,24 @@ Turn three reviews into one tracked backlog; no product code changes.
       `close()` worked while a flow is running.
 - [ ] Disable action buttons reactively off coordinator state instead of per-handler sensitivity
       toggles; destructive actions enabled only while selection + preview + policy are current.
+      **Step taken (2026-12-07):** the availability rules now live in one place,
+      `appector/ui/sensitivity.py` — `sensitivity_state(...)` turns the counts the window
+      already tracks into a frozen `UiSensitivity` that `update_selection_ui`,
+      `update_marked_ui` and the context menu all read, instead of each call site computing
+      `count > 0` inline. `tests/test_ui_sensitivity.py` pins the table (a blocked mark alone
+      must not enable removal; filters and Clear all need any mark at all). The coordinator
+      still has to *own* that state; until then a handler can still enable a button directly.
 - [ ] **G-06** — icon pixbuf cache; incremental mark updates via property changes +
   `filter.changed()`; `SorterChange.DIFFERENT` instead of the sorter-reset hack.
+      **Icon cache done (2026-12-07):** `appector/ui/icons.py` keeps decoded file icons in a
+      bounded LRU keyed by (path, size) with the loader injected, and `set_image_from_icon`
+      goes through it, so a rebuild or a mark no longer re-decodes the same PNG. A failed
+      decode is not cached, so a fixed file is picked up next bind. Theme icon names are
+      deliberately not cached (GTK caches those itself and invalidates on theme change).
+      `tests/test_ui_icons.py` pins hit/miss, per-size entries, retry after failure, LRU
+      eviction. No speedup was measured — this environment has no GTK, so the claim is
+      "one decode per icon" by construction, not a benchmark. Still open: incremental mark
+      updates and `SorterChange.DIFFERENT`.
 - [x] **G-08** — remove `set_focusable(False)` where keyboard access is needed, rename the
       check-glyph column header, accessible labels on view toggles. Scope buttons and manager
       chips are tabbable again, the mark checkbox stays focusable and labelled, the column
@@ -377,6 +393,16 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       checked for the right app and title, not its contents.
 - [ ] Workflow-level tests: refresh → mark → preview → confirm → execute → refresh; install;
       cancellation; batch partial failure; post-operation refresh.
+      `InstallWorkflowTests` covers the AppImage install path: the real "Installing apps"
+      progress dialog, the worker loop and the finish handler run with only
+      `install_appimage_batch` and the async dispatch stubbed. Success checks the dialog's
+      title and status, that the output callback's line reaches the details view, that a
+      successful install closes the dialog and shows "Installation finished" with the
+      installer's message, and that a rescan is requested with the reload button disabled.
+      Failure checks that the dialog stays open reading "Failed.", stays closable, shows the
+      installer's message, shows no success message, and still refreshes. Not covered: the
+      `.deb` review chain (`DebReviewDialog` + `install_deb_batch`), the `.flatpakref` review
+      dialog, the mixed-file batch, and the delete-source checkbox.
       `tests/test_ui_lifecycle.py` covers the cancellation dialog's lifecycle (running task
       cannot be closed, Cancel says "Cancelling…" and waits, a terminal state frees Close,
       a partial stop reads "Stopped (partial)." and closing a running dialog cancels it).
@@ -535,6 +561,12 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       hint is listed, the stale-list note no longer says `sudo`, and TryExec hides a bare
       unresolved name but keeps an executable path visible.
 - [x] **HYG-1** — gitignore patterns + fixtures so artifacts never land in the tree.
+- [x] **CI pinning audit (2026-12-07)** — every third-party action in `ci.yml`,
+      `release.yml` and `apt-repository.yml` is pinned to a commit SHA (checkout, setup-python,
+      attest-build-provenance, upload/download-artifact, configure-pages, upload-pages-artifact,
+      deploy-pages), each workflow declares top-level `permissions: contents: read`, and write
+      scopes appear only on the jobs that need them (`pages: write` + `id-token: write` for the
+      publishing jobs, `issues: write` for the archive failure alert). No change was needed.
 
 ---
 
