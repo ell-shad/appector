@@ -34,11 +34,6 @@ try:
     # Widget construction needs an initialized GTK. Without a display
     # (plain headless runners) initialization fails, so skip.
     GTK_AVAILABLE = Gtk.init_check()
-    if GTK_AVAILABLE:
-        # `app.run()` normally initialises libadwaita through AdwApplication's
-        # startup; these tests build windows without running the application,
-        # so do it explicitly (Adw.ApplicationWindow and friends assume it).
-        Adw.init()
 except Exception:
     GTK_AVAILABLE = False
 
@@ -199,7 +194,13 @@ class ProgressDialogLifecycleTests(unittest.TestCase):
         dialog.present(self.parent)
         # force_close ignores can-close, so cleanup cannot get stuck on a
         # dialog a test deliberately left unclosable.
-        self.addCleanup(dialog.force_close)
+        def _finish_dialog():
+            # force_close() emits "closed" from the main loop; drain it here so
+            # no timer survives into the next test.
+            dialog.force_close()
+            _wait_until(lambda: dialog._finished, timeout=2)
+
+        self.addCleanup(_finish_dialog)
         return dialog
 
     def test_a_running_task_cannot_be_closed(self):
