@@ -10,6 +10,7 @@ runs and executes under ``xvfb-run`` in CI. The scan worker is replaced by a
 mock: the point is the widget/coordinator state, not scanning the machine.
 """
 
+import contextlib
 import json
 import os
 import tempfile
@@ -17,6 +18,7 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from appector.actions import CANCELLED_MESSAGE, app_key
@@ -370,54 +372,82 @@ class MainWindowSelectionAndRowTests(_MainWindowHarness, unittest.TestCase):
 class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
     """Mark -> preview -> confirm -> execute -> refresh, end to end.
 
-    The destructive step (`execute_batch_removal`) and the disk-size estimate
-    are stubbed; everything else is real: the marked-removal entry point, the
-    confirmation dialog the user actually sees, the progress dialog, the
-    per-result bookkeeping and the refresh request. Snap and Flatpak entries
-    are used so the workflow takes the direct preview path (an APT batch first
-    runs the dependency-preview worker, which is a separate mechanism).
+    Every case drives the window's own entry points and stubs only what would
+    act on the system: `execute_batch_removal`, the APT dependency preview and
+    the disk-size estimate. `_removal_workflow` applies those patches and hands
+    back what the window built, so each test asserts instead of re-wiring the
+    same six patches.
     """
 
-    def test_marked_apps_are_previewed_confirmed_removed_and_refreshed(self):
-        removable = [
-            app for app in _sample_apps() if app.manager != "APT"
-        ]
-        self._populate(removable)
-        self.window.selection.select_item(0, False)
-        self.window.selection.select_item(1, False)
-        self.assertTrue(_wait_until(lambda: self.window.selected_count == 2))
+    def _select_and_mark(self, apps):
+        self._populate(apps)
+        for position in range(len(apps)):
+            self.window.selection.select_item(position, False)
+        self.assertTrue(
+            _wait_until(lambda: self.window.selected_count == len(apps))
+        )
         self.window.on_mark_clicked()
-        self.assertEqual(len(self.window.marked_keys), 2)
 
-        dialogs = []
-        plan = {}
+    @staticmethod
+    def _report(dialog):
+        """The details-view text of a progress dialog."""
+        buffer_ = dialog._buffer
+        return buffer_.get_text(
+            buffer_.get_start_iter(), buffer_.get_end_iter(), False
+        )
+
+    @staticmethod
+    def _close_leftovers(state):
+        for dialog in [*state.confirm_dialogs, *state.progress_dialogs]:
+            try:
+                dialog.force_close()
+            except Exception:
+                pass
+
+    @contextlib.contextmanager
+    def _removal_workflow(
+        self,
+        execution,
+        *,
+        prepare=None,
+        estimate="Estimated space to be freed: about 40 MiB.",
+    ):
+        """Patch the system edges and collect what the workflow builds.
+
+        Yields a namespace with the confirm dialogs and their constructor
+        arguments (`plans`), every progress dialog, the async request names
+        (`requests`) and the patched `message` mock.
+        """
+        state = SimpleNamespace(
+            confirm_dialogs=[],
+            plans={},
+            progress_dialogs=[],
+            requests=[],
+            execution=execution,
+            prepare=prepare,
+            message=None,
+        )
         real_confirm = ConfirmPlanDialog
+        real_progress = TaskProgressDialog
 
         def _build_confirm(*args, **kwargs):
-            plan["title"] = args[1]
-            plan.update(kwargs)
+            state.plans["title"] = args[1]
+            state.plans.update(kwargs)
             dialog = real_confirm(*args, **kwargs)
-            dialogs.append(dialog)
+            state.confirm_dialogs.append(dialog)
             return dialog
 
-        def _close_leftover_dialogs():
-            for leftover in dialogs:
-                try:
-                    leftover.force_close()
-                except Exception:
-                    pass
-
-        self.addCleanup(_close_leftover_dialogs)
-
-        results = [(app, True, "removed") for app in removable]
-        execution = Mock(return_value=(results, "Removed 2 apps."))
-        requested = []
+        def _build_progress(*args, **kwargs):
+            dialog = real_progress(*args, **kwargs)
+            state.progress_dialogs.append(dialog)
+            return dialog
 
         def _inline(work, on_done=None, on_error=None, **kwargs):
             name = kwargs.get("name")
-            requested.append(name)
+            state.requests.append(name)
             if name == "scan":
-                # The refresh is the assertion; do not scan the machine.
+                # The refresh is asserted, not performed: do not scan this
+                # machine.
                 return
             try:
                 result = work()
@@ -432,37 +462,65 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             if on_done is not None:
                 on_done(work())
 
-        with (
+        patches = [
             patch("appector.window.run_async", side_effect=_inline),
             patch("appector.ui.tasks.run_async", side_effect=_inline_estimate),
             patch("appector.window.ConfirmPlanDialog", side_effect=_build_confirm),
+            patch("appector.window.TaskProgressDialog", side_effect=_build_progress),
             patch(
                 "appector.window.get_removal_size_estimate",
-                return_value="Estimated space to be freed: about 40 MiB.",
+                return_value=estimate,
             ),
             patch("appector.window.execute_batch_removal", execution),
-            patch.object(self.window, "show_message") as message,
-        ):
+        ]
+        if prepare is not None:
+            patches.append(
+                patch(
+                    "appector.window.prepare_apt_batch_preview",
+                    side_effect=prepare,
+                )
+            )
+
+        with contextlib.ExitStack() as stack:
+            for active in patches:
+                stack.enter_context(active)
+            state.message = stack.enter_context(
+                patch.object(self.window, "show_message")
+            )
+            self.addCleanup(self._close_leftovers, state)
+            yield state
+
+    # -- cases --------------------------------------------------------------
+
+    def test_marked_apps_are_previewed_confirmed_removed_and_refreshed(self):
+        removable = [app for app in _sample_apps() if app.manager != "APT"]
+        self._select_and_mark(removable)
+        self.assertEqual(len(self.window.marked_keys), 2)
+
+        results = [(app, True, "removed") for app in removable]
+        execution = Mock(return_value=(results, "Removed 2 apps."))
+
+        with self._removal_workflow(execution) as flow:
             self.window.on_remove_marked_clicked()
 
-            self.assertEqual(len(dialogs), 1, "no preview was shown")
-            self.assertEqual(plan["title"], "Remove 2 marked apps?")
+            self.assertEqual(len(flow.confirm_dialogs), 1, "no preview")
+            self.assertEqual(flow.plans["title"], "Remove 2 marked apps?")
             self.assertEqual(
-                sorted(plan["selected"]),
+                sorted(flow.plans["selected"]),
                 ["Firefox (Snap)", "Gimp (Flatpak)"],
             )
-            self.assertEqual(plan["confirm_label"], "Remove")
-            self.assertTrue(plan["destructive"])
-            # No APT cascade here: the preview must not invent one.
-            self.assertIsNone(plan["also_removed"])
-            self.assertIsNone(plan["files_to_delete"])
-            # Every row carries the policy's risk reason.
+            self.assertEqual(flow.plans["confirm_label"], "Remove")
+            self.assertTrue(flow.plans["destructive"])
+            self.assertIsNone(flow.plans["also_removed"])
+            self.assertIsNone(flow.plans["files_to_delete"])
             self.assertEqual(
-                sorted(name for name, _risk, _reason in plan["risk_rows"]),
+                sorted(
+                    name for name, _risk, _reason in flow.plans["risk_rows"]
+                ),
                 ["Firefox", "Gimp"],
             )
 
-            dialog = dialogs[0]
+            dialog = flow.confirm_dialogs[0]
             self.assertEqual(dialog._confirm_button.get_label(), "Remove")
             self.assertTrue(
                 dialog._confirm_button.get_sensitive(),
@@ -478,39 +536,28 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             self.assertEqual(
                 execution.call_count, 1, "confirming did not run the plan"
             )
-            executed = execution.call_args.args[0]
             self.assertEqual(
-                [app.package_id for app in executed],
+                [app.package_id for app in execution.call_args.args[0]],
                 [app.package_id for app in removable],
             )
             self.assertFalse(execution.call_args.kwargs.get("purge", False))
 
-            # on_batch_finished runs from the main loop after the worker.
             self.assertTrue(
                 _wait_until(lambda: self.window.marked_keys == set()),
                 "successful removals were not cleared from the marked set",
             )
-
             self.assertEqual(self._marked_file()["marked"], [])
-            self.assertIsNone(
-                self.window.install_progress_dialog,
-                "the progress dialog stayed open after success",
-            )
-            message.assert_called_once()
-            self.assertEqual(message.call_args.args[0], "Removal finished")
-            # The refresh is requested through the real reload path, and the
-            # window shows it is scanning again.
-            self.assertEqual(requested[-1], "scan")
-            self.assertEqual(requested.count("scan"), 1)
+            self.assertIsNone(self.window.install_progress_dialog)
+            flow.message.assert_called_once()
+            self.assertEqual(flow.message.call_args.args[0], "Removal finished")
+            self.assertEqual(flow.requests[-1], "scan")
+            self.assertEqual(flow.requests.count("scan"), 1)
             self.assertFalse(self.window.reload_button.get_sensitive())
             self.assertEqual(
                 self.window.window_title.get_subtitle(), "Scanning…"
             )
 
-
     def test_a_mixed_result_keeps_failures_marked_and_says_stopped(self):
-        # The executor's own wording for an item it cancelled; pinned below so
-        # a change to the wire text fails here instead of drifting silently.
         self.assertEqual("Cancelled.", CANCELLED_MESSAGE)
 
         apps = [
@@ -525,32 +572,8 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             ),
         ]
         by_id = {app.package_id: app for app in apps}
-        self._populate(apps)
-        for position in range(3):
-            self.window.selection.select_item(position, False)
-        self.assertTrue(_wait_until(lambda: self.window.selected_count == 3))
-        self.window.on_mark_clicked()
+        self._select_and_mark(apps)
         self.assertEqual(len(self.window.marked_keys), 3)
-
-        dialogs = []
-        plan = {}
-        real_confirm = ConfirmPlanDialog
-
-        def _build_confirm(*args, **kwargs):
-            plan["title"] = args[1]
-            plan.update(kwargs)
-            dialog = real_confirm(*args, **kwargs)
-            dialogs.append(dialog)
-            return dialog
-
-        def _close_leftover_dialogs():
-            for leftover in dialogs:
-                try:
-                    leftover.force_close()
-                except Exception:
-                    pass
-
-        self.addCleanup(_close_leftover_dialogs)
 
         results = [
             (by_id["firefox"], True, "Removed snap firefox"),
@@ -558,68 +581,38 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             (by_id["manual:krita"], False, "Cancelled."),
         ]
         summary = "Stopped: 1 removed, 1 failed, 1 cancelled."
-        executed = []
 
         def _execute(apps_to_remove, progress_callback=None, purge=False,
                      apt_plan=None, cancel=None):
-            executed.append(list(apps_to_remove))
             if cancel is not None:
                 # What the Cancel button does while the worker is running.
                 cancel.set()
             return results, summary
 
         execution = Mock(side_effect=_execute)
-        requested = []
 
-        def _inline(work, on_done=None, on_error=None, **kwargs):
-            name = kwargs.get("name")
-            requested.append(name)
-            if name == "scan":
-                return
-            try:
-                result = work()
-            except Exception as error:
-                if on_error is not None:
-                    on_error(error)
-                return
-            if on_done is not None:
-                on_done(result)
-
-        def _inline_estimate(work, on_done=None, on_error=None, **kwargs):
-            if on_done is not None:
-                on_done(work())
-
-        with (
-            patch("appector.window.run_async", side_effect=_inline),
-            patch("appector.ui.tasks.run_async", side_effect=_inline_estimate),
-            patch("appector.window.ConfirmPlanDialog", side_effect=_build_confirm),
-            patch(
-                "appector.window.get_removal_size_estimate",
-                return_value="Estimated space to be freed: about 60 MiB.",
-            ),
-            patch("appector.window.execute_batch_removal", execution),
-            patch.object(self.window, "show_message") as message,
-        ):
+        with self._removal_workflow(execution) as flow:
             self.window.on_remove_marked_clicked()
 
-            self.assertEqual(len(dialogs), 1, "no preview was shown")
-            self.assertEqual(plan["title"], "Remove 3 marked apps?")
-            self.assertEqual(len(plan["selected"]), 3)
-            # Only the Manual entry has paths to delete, and they are exact.
-            self.assertEqual(plan["files_to_delete"], ["/opt/krita"])
-            self.assertIsNone(plan["also_removed"])
+            self.assertEqual(len(flow.confirm_dialogs), 1, "no preview")
+            self.assertEqual(flow.plans["title"], "Remove 3 marked apps?")
+            self.assertEqual(len(flow.plans["selected"]), 3)
+            self.assertEqual(flow.plans["files_to_delete"], ["/opt/krita"])
+            self.assertIsNone(flow.plans["also_removed"])
             self.assertEqual(
-                sorted(name for name, _risk, _reason in plan["risk_rows"]),
+                sorted(
+                    name for name, _risk, _reason in flow.plans["risk_rows"]
+                ),
                 ["Firefox", "Gimp", "Krita"],
             )
 
-            dialogs[0]._on_confirm_clicked(dialogs[0]._confirm_button)
+            flow.confirm_dialogs[0]._on_confirm_clicked(
+                flow.confirm_dialogs[0]._confirm_button
+            )
 
             self.assertEqual(execution.call_count, 1)
-            self.assertEqual(len(executed[0]), 3)
-            self.assertFalse(
-                execution.call_args.kwargs.get("purge", False)
-            )
+            self.assertEqual(len(execution.call_args.args[0]), 3)
+            self.assertFalse(execution.call_args.kwargs.get("purge", False))
 
             progress = self.window.install_progress_dialog
             self.assertIsNotNone(
@@ -627,42 +620,35 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             )
             self.assertTrue(_wait_until(lambda: progress._finished))
 
-            # A batch stopped mid-way is "Stopped (partial)", never "Cancelled",
-            # and it is not reported as a completed removal.
             self.assertEqual(
                 progress._status_label.get_label(), "Stopped (partial)."
             )
             self.assertTrue(progress.get_can_close())
-            message.assert_not_called()
+            flow.message.assert_not_called()
 
-            # Only the successful item is unmarked, so the user can retry the
-            # other two, and the state file agrees.
             self.assertEqual(
                 self.window.marked_keys,
-                {app_key(by_id["org.gimp.GIMP"]), app_key(by_id["manual:krita"])},
+                {
+                    app_key(by_id["org.gimp.GIMP"]),
+                    app_key(by_id["manual:krita"]),
+                },
             )
             self.assertEqual(
                 self._marked_file()["marked"],
                 sorted(self.window.marked_keys),
             )
 
-            # Every result and the executor's summary reach the details view.
-            report = progress._buffer.get_text(
-                progress._buffer.get_start_iter(),
-                progress._buffer.get_end_iter(),
-                False,
-            )
+            report = self._report(progress)
             self.assertIn("[OK] Firefox: Removed snap firefox", report)
             self.assertIn("[FAIL] Gimp: removal failed: permission denied", report)
             self.assertIn("[FAIL] Krita: Cancelled.", report)
             self.assertIn(summary, report)
 
-            self.assertEqual(requested[-1], "scan")
+            self.assertEqual(flow.requests[-1], "scan")
             self.assertFalse(self.window.reload_button.get_sensitive())
             self.assertEqual(
                 self.window.window_title.get_subtitle(), "Scanning…"
             )
-
 
     def test_an_all_failed_batch_keeps_every_item_marked_and_says_failed(self):
         apps = [
@@ -682,28 +668,7 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             ),
         ]
         by_id = {app.package_id: app for app in apps}
-        self._populate(apps)
-        self.window.selection.select_item(0, False)
-        self.window.selection.select_item(1, False)
-        self.assertTrue(_wait_until(lambda: self.window.selected_count == 2))
-        self.window.on_mark_clicked()
-
-        dialogs = []
-        real_confirm = ConfirmPlanDialog
-
-        def _build_confirm(*args, **kwargs):
-            dialog = real_confirm(*args, **kwargs)
-            dialogs.append(dialog)
-            return dialog
-
-        def _close_leftover_dialogs():
-            for leftover in dialogs:
-                try:
-                    leftover.force_close()
-                except Exception:
-                    pass
-
-        self.addCleanup(_close_leftover_dialogs)
+        self._select_and_mark(apps)
 
         results = [
             (by_id["firefox"], False, "snapd is not running"),
@@ -711,41 +676,14 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
         ]
         summary = "Both removals failed."
         execution = Mock(return_value=(results, summary))
-        requested = []
 
-        def _inline(work, on_done=None, on_error=None, **kwargs):
-            name = kwargs.get("name")
-            requested.append(name)
-            if name == "scan":
-                return
-            try:
-                result = work()
-            except Exception as error:
-                if on_error is not None:
-                    on_error(error)
-                return
-            if on_done is not None:
-                on_done(result)
-
-        def _inline_estimate(work, on_done=None, on_error=None, **kwargs):
-            if on_done is not None:
-                on_done(work())
-
-        with (
-            patch("appector.window.run_async", side_effect=_inline),
-            patch("appector.ui.tasks.run_async", side_effect=_inline_estimate),
-            patch("appector.window.ConfirmPlanDialog", side_effect=_build_confirm),
-            patch(
-                "appector.window.get_removal_size_estimate",
-                return_value="Estimated space to be freed: about 30 MiB.",
-            ),
-            patch("appector.window.execute_batch_removal", execution),
-            patch.object(self.window, "show_message") as message,
-        ):
+        with self._removal_workflow(execution) as flow:
             self.window.on_remove_marked_clicked()
 
-            self.assertEqual(len(dialogs), 1, "no preview was shown")
-            dialogs[0]._on_confirm_clicked(dialogs[0]._confirm_button)
+            self.assertEqual(len(flow.confirm_dialogs), 1, "no preview")
+            flow.confirm_dialogs[0]._on_confirm_clicked(
+                flow.confirm_dialogs[0]._confirm_button
+            )
 
             self.assertEqual(execution.call_count, 1)
             progress = self.window.install_progress_dialog
@@ -754,17 +692,13 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             )
             self.assertTrue(_wait_until(lambda: progress._finished))
 
-            # Every item failed without a cancellation: the dialog says
-            # "Failed." (not "Stopped" and not "Cancelled"), shows an empty
-            # progress bar, and can be closed.
             self.assertEqual(progress._status_label.get_label(), "Failed.")
             self.assertEqual(progress._progress_bar.get_fraction(), 0.0)
             self.assertTrue(progress.get_can_close())
             self.assertFalse(progress._cancel_button.get_visible())
             self.assertTrue(progress._close_button.get_visible())
-            message.assert_not_called()
+            flow.message.assert_not_called()
 
-            # Nothing succeeded, so every mark survives for a retry.
             self.assertEqual(
                 self.window.marked_keys, {app_key(app) for app in apps}
             )
@@ -773,17 +707,12 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
                 sorted(self.window.marked_keys),
             )
 
-            report = progress._buffer.get_text(
-                progress._buffer.get_start_iter(),
-                progress._buffer.get_end_iter(),
-                False,
-            )
+            report = self._report(progress)
             self.assertIn("[FAIL] Firefox: snapd is not running", report)
             self.assertIn("[FAIL] Gimp: flatpak exited 1", report)
             self.assertIn(summary, report)
 
-            # The window still refreshes after a failure.
-            self.assertEqual(requested[-1], "scan")
+            self.assertEqual(flow.requests[-1], "scan")
             self.assertFalse(self.window.reload_button.get_sensitive())
             self.assertEqual(
                 self.window.window_title.get_subtitle(), "Scanning…"
@@ -806,11 +735,7 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
                 version="7.2-1",
             ),
         ]
-        self._populate(apps)
-        self.window.selection.select_item(0, False)
-        self.window.selection.select_item(1, False)
-        self.assertTrue(_wait_until(lambda: self.window.selected_count == 2))
-        self.window.on_mark_clicked()
+        self._select_and_mark(apps)
 
         cascade = ["vim", "vim-runtime", "xxd"]
         warning = "Removing vim also removes the vim-tiny metapackage."
@@ -825,81 +750,16 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             "warnings": [warning],
             "plan": {"simulate": "passed"},
         }
-
-        dialogs = []
-        plan = {}
-        real_confirm = ConfirmPlanDialog
-
-        def _build_confirm(*args, **kwargs):
-            plan["title"] = args[1]
-            plan.update(kwargs)
-            dialog = real_confirm(*args, **kwargs)
-            dialogs.append(dialog)
-            return dialog
-
-        progress_dialogs = []
-        real_progress = TaskProgressDialog
-
-        def _build_progress(*args, **kwargs):
-            dialog = real_progress(*args, **kwargs)
-            progress_dialogs.append(dialog)
-            return dialog
-
-        def _close_leftovers():
-            for leftover in [*dialogs, *progress_dialogs]:
-                try:
-                    leftover.force_close()
-                except Exception:
-                    pass
-
-        self.addCleanup(_close_leftovers)
-
         prepare = Mock(return_value=apt_preview)
         results = [(app, True, "removed") for app in apps]
         execution = Mock(return_value=(results, "Removed 2 apps."))
-        requested = []
 
-        def _inline(work, on_done=None, on_error=None, **kwargs):
-            name = kwargs.get("name")
-            requested.append(name)
-            if name == "scan":
-                return
-            try:
-                result = work()
-            except Exception as error:
-                if on_error is not None:
-                    on_error(error)
-                return
-            if on_done is not None:
-                on_done(result)
-
-        def _inline_estimate(work, on_done=None, on_error=None, **kwargs):
-            if on_done is not None:
-                on_done(work())
-
-        with (
-            patch("appector.window.run_async", side_effect=_inline),
-            patch("appector.ui.tasks.run_async", side_effect=_inline_estimate),
-            patch("appector.window.ConfirmPlanDialog", side_effect=_build_confirm),
-            patch("appector.window.TaskProgressDialog", side_effect=_build_progress),
-            patch(
-                "appector.window.prepare_apt_batch_preview",
-                side_effect=prepare,
-            ),
-            patch(
-                "appector.window.get_removal_size_estimate",
-                return_value="Estimated space to be freed: about 20 MiB.",
-            ),
-            patch("appector.window.execute_batch_removal", execution),
-            patch.object(self.window, "show_message") as message,
-        ):
+        with self._removal_workflow(execution, prepare=prepare) as flow:
             self.window.on_remove_marked_clicked()
 
-            # An APT batch first runs the dependency check in the background,
-            # so the user sees "Preparing removal" rather than a frozen window.
             preparing = [
                 dialog
-                for dialog in progress_dialogs
+                for dialog in flow.progress_dialogs
                 if dialog.get_title() == "Preparing removal"
             ]
             self.assertEqual(
@@ -916,28 +776,26 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             )
 
             self.assertTrue(
-                _wait_until(lambda: len(dialogs) == 1),
+                _wait_until(lambda: len(flow.confirm_dialogs) == 1),
                 "the dependency cascade never reached a preview",
             )
-            # The dependency-check dialog is dismissed once the plan exists.
             self.assertIsNone(self.window.progress_dialog)
 
-            self.assertEqual(plan["title"], "Remove 2 marked apps?")
-            # The full apt cascade is in the preview, not just the two apps.
-            self.assertEqual(plan["also_removed"], cascade)
-            self.assertIn(warning, plan["warnings"])
+            self.assertEqual(flow.plans["title"], "Remove 2 marked apps?")
+            self.assertEqual(flow.plans["also_removed"], cascade)
+            self.assertIn(warning, flow.plans["warnings"])
             self.assertFalse(
-                any("skipped" in text for text in plan["warnings"]),
+                any("skipped" in text for text in flow.plans["warnings"]),
                 "nothing was skipped, so nothing may claim it was",
             )
             self.assertTrue(
-                any("Timeshift" in note for note in plan["notes"]),
+                any("Timeshift" in note for note in flow.plans["notes"]),
                 "the APT snapshot reminder is missing",
             )
 
             checks = [
                 widget
-                for widget in _descendants(plan["extra_widget"])
+                for widget in _descendants(flow.plans["extra_widget"])
                 if isinstance(widget, Gtk.CheckButton)
             ]
             self.assertEqual(len(checks), 1)
@@ -950,7 +808,9 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             )
 
             checks[0].set_active(True)
-            dialogs[0]._on_confirm_clicked(dialogs[0]._confirm_button)
+            flow.confirm_dialogs[0]._on_confirm_clicked(
+                flow.confirm_dialogs[0]._confirm_button
+            )
 
             self.assertTrue(
                 execution.call_args.kwargs.get("purge"),
@@ -963,10 +823,9 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             )
 
             self.assertTrue(_wait_until(lambda: self.window.marked_keys == set()))
-            message.assert_called_once()
-            self.assertEqual(message.call_args.args[0], "Removal finished")
-            self.assertEqual(requested[-1], "scan")
-
+            flow.message.assert_called_once()
+            self.assertEqual(flow.message.call_args.args[0], "Removal finished")
+            self.assertEqual(flow.requests[-1], "scan")
 
     def test_blocked_and_unsafe_apt_items_are_dropped_with_a_reason(self):
         # Bash is refused by the safety policy, the second id apt would refuse
@@ -992,12 +851,7 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             package_id="nano",
             version="7.2-1",
         )
-        self._populate([blocked, unsafe, good])
-        self.window.selection.select_item(0, False)
-        self.window.selection.select_item(1, False)
-        self.window.selection.select_item(2, False)
-        self.assertTrue(_wait_until(lambda: self.window.selected_count == 3))
-        self.window.on_mark_clicked()
+        self._select_and_mark([blocked, unsafe, good])
         # A policy-blocked package cannot be marked from the UI, but a mark
         # staged before it was blocked survives in marked.json.
         self.window.marked_keys.add(app_key(blocked))
@@ -1015,74 +869,10 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             "warnings": [],
             "plan": {"simulate": "passed"},
         }
-
-        dialogs = []
-        plan = {}
-        real_confirm = ConfirmPlanDialog
-
-        def _build_confirm(*args, **kwargs):
-            plan["title"] = args[1]
-            plan.update(kwargs)
-            dialog = real_confirm(*args, **kwargs)
-            dialogs.append(dialog)
-            return dialog
-
-        progress_dialogs = []
-        real_progress = TaskProgressDialog
-
-        def _build_progress(*args, **kwargs):
-            dialog = real_progress(*args, **kwargs)
-            progress_dialogs.append(dialog)
-            return dialog
-
-        def _close_leftovers():
-            for leftover in [*dialogs, *progress_dialogs]:
-                try:
-                    leftover.force_close()
-                except Exception:
-                    pass
-
-        self.addCleanup(_close_leftovers)
-
         prepare = Mock(return_value=apt_preview)
-        results = [(good, True, "removed")]
-        execution = Mock(return_value=(results, "Removed 1 app."))
-        requested = []
+        execution = Mock(return_value=([(good, True, "removed")], "Removed 1 app."))
 
-        def _inline(work, on_done=None, on_error=None, **kwargs):
-            name = kwargs.get("name")
-            requested.append(name)
-            if name == "scan":
-                return
-            try:
-                result = work()
-            except Exception as error:
-                if on_error is not None:
-                    on_error(error)
-                return
-            if on_done is not None:
-                on_done(result)
-
-        def _inline_estimate(work, on_done=None, on_error=None, **kwargs):
-            if on_done is not None:
-                on_done(work())
-
-        with (
-            patch("appector.window.run_async", side_effect=_inline),
-            patch("appector.ui.tasks.run_async", side_effect=_inline_estimate),
-            patch("appector.window.ConfirmPlanDialog", side_effect=_build_confirm),
-            patch("appector.window.TaskProgressDialog", side_effect=_build_progress),
-            patch(
-                "appector.window.prepare_apt_batch_preview",
-                side_effect=prepare,
-            ),
-            patch(
-                "appector.window.get_removal_size_estimate",
-                return_value="Estimated space to be freed: about 8 MiB.",
-            ),
-            patch("appector.window.execute_batch_removal", execution),
-            patch.object(self.window, "show_message"),
-        ):
+        with self._removal_workflow(execution, prepare=prepare) as flow:
             self.window.on_remove_marked_clicked()
 
             # The policy-blocked package is filtered before the worker runs;
@@ -1094,43 +884,120 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             )
 
             self.assertTrue(
-                _wait_until(lambda: len(dialogs) == 1),
+                _wait_until(lambda: len(flow.confirm_dialogs) == 1),
                 "a partially blocked batch showed no preview",
             )
 
-            # Only the survivor is in the plan; the dropped two are explained
-            # in the warnings rather than disappearing silently.
-            self.assertEqual(plan["selected"], ["Nano (APT)"])
-            self.assertEqual(plan["also_removed"], ["nano"])
+            self.assertEqual(flow.plans["selected"], ["Nano (APT)"])
+            self.assertEqual(flow.plans["also_removed"], ["nano"])
             self.assertIn(
                 "1 marked item(s) were skipped by the safety policy.",
-                plan["warnings"],
+                flow.plans["warnings"],
             )
             self.assertIn(
                 f"Vim Script was dropped from the plan: {reason}",
-                plan["warnings"],
+                flow.plans["warnings"],
             )
 
-            dialogs[0]._on_confirm_clicked(dialogs[0]._confirm_button)
+            flow.confirm_dialogs[0]._on_confirm_clicked(
+                flow.confirm_dialogs[0]._confirm_button
+            )
 
-            executed = execution.call_args.args[0]
             self.assertEqual(
-                [app.package_id for app in executed],
+                [app.package_id for app in execution.call_args.args[0]],
                 ["nano"],
                 "the executor received an item the preview dropped",
             )
             self.assertFalse(execution.call_args.kwargs.get("purge", False))
 
-            self.assertTrue(_wait_until(lambda: self.window.marked_keys == {
-                app_key(blocked),
-                app_key(unsafe),
-            }))
-            # The dropped items stay staged, so the user can deal with them.
+            self.assertTrue(
+                _wait_until(
+                    lambda: self.window.marked_keys
+                    == {app_key(blocked), app_key(unsafe)}
+                )
+            )
             self.assertEqual(
                 self._marked_file()["marked"],
                 sorted([app_key(blocked), app_key(unsafe)]),
             )
-            self.assertEqual(requested[-1], "scan")
+            self.assertEqual(flow.requests[-1], "scan")
+
+    def test_an_all_blocked_apt_batch_shows_the_blocked_message(self):
+        apps = [
+            AppEntry(
+                name="Vim",
+                manager="APT",
+                source="Ubuntu 24.04",
+                package_id="vim",
+                version="2:9.1.0",
+            ),
+            AppEntry(
+                name="Nano",
+                manager="APT",
+                source="Ubuntu 24.04",
+                package_id="nano",
+                version="7.2-1",
+            ),
+        ]
+        self._select_and_mark(apps)
+
+        reason = "Simulation would remove critical packages."
+        apt_preview = {
+            "has_apt": True,
+            "apt_ok": False,
+            "preview": (
+                "Blocked by safety policy.\n\n"
+                "APT simulation says the following critical packages would be "
+                "removed:\n\n  libc6"
+            ),
+            "blocked": [("Vim", reason), ("Nano", reason)],
+            "blocked_keys": {app_key(app) for app in apps},
+            "removed_packages": [],
+            "warnings": [],
+            "plan": None,
+        }
+        prepare = Mock(return_value=apt_preview)
+        execution = Mock()
+
+        with self._removal_workflow(execution, prepare=prepare) as flow:
+            self.window.on_remove_marked_clicked()
+
+            self.assertEqual(prepare.call_count, 1)
+            self.assertEqual(
+                [app.package_id for app in prepare.call_args.args[0]],
+                ["vim", "nano"],
+            )
+
+            self.assertTrue(
+                _wait_until(lambda: flow.message.called),
+                "an all-blocked batch said nothing",
+            )
+            # Nothing is offered for confirmation, nothing runs, and the
+            # dependency-check dialog is dismissed first.
+            self.assertEqual(
+                flow.confirm_dialogs, [], "an all-blocked batch offered a plan"
+            )
+            self.assertIsNone(self.window.progress_dialog)
+            execution.assert_not_called()
+
+            flow.message.assert_called_once()
+            title, body = flow.message.call_args.args[:2]
+            self.assertEqual(title, "APT batch removal blocked")
+            self.assertIn("Blocked by safety policy.", body)
+            self.assertIn("Blocked/skipped APT apps:", body)
+            self.assertIn(f"• Vim: {reason}", body)
+            self.assertIn(f"• Nano: {reason}", body)
+
+            # The batch never reached execution, so nothing was cleared and no
+            # refresh was requested. The marks stay put for the user.
+            self.assertNotIn("scan", flow.requests)
+            self.assertEqual(
+                self.window.marked_keys, {app_key(app) for app in apps}
+            )
+            self.assertEqual(
+                self._marked_file()["marked"],
+                sorted(app_key(app) for app in apps),
+            )
 
 
 @unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
