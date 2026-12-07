@@ -200,10 +200,20 @@ jobs:
         # No runtime packages are installed by hand here: apt must satisfy
         # the package's own Depends, which is part of what this job checks.
         run: |
-          package=$(find dist -maxdepth 1 -name '*.deb' -print -quit)
+          set -eu
+          # apt only treats an argument as a local file with a leading ./ or /.
+          package=$(find ./dist -maxdepth 1 -name '*.deb' -print -quit)
           test -n "$package"
           sh ./scripts/verify-deb-package.sh "$package"
-          apt-get install --yes "$package"
+          set +e
+          apt-get install --yes "$package" >/tmp/apt-install.log 2>&1
+          status=$?
+          set -e
+          tail -n 20 /tmp/apt-install.log
+          if [ "$status" -ne 0 ]; then
+            echo "::error::apt-get install exited $status: $(tail -n 3 /tmp/apt-install.log | tr '\n' '|')"
+            exit "$status"
+          fi
           test -x /usr/lib/appector/appector-helper
           test -f /usr/share/polkit-1/actions/com.appector.appector.policy
 
