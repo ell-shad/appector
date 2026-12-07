@@ -69,7 +69,10 @@ therefore cannot see pre-releases.
   id is filtered out by `blocked_keys` before the plan is built, only the
   surviving item is listed (with only its own removal cascade), both drops are
   explained in the warnings, the executor receives only the survivor, and the
-  dropped marks stay staged.
+  dropped marks stay staged. The branch where the preview drops every item is
+  covered too: the dependency dialog is dismissed, no plan is built, nothing is
+  executed or refreshed, the "APT batch removal blocked" message carries apt's
+  output plus each blocked name and reason, and the marks survive.
 - A disposable `vm-integration` CI job installs the built `.deb` in a
   throwaway Ubuntu container and runs `tests/test_vm_integration.py`
   (`APPECTOR_VM_INTEGRATION=1`): it checks the installed helper, policy and
