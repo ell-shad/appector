@@ -1000,6 +1000,81 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             )
 
 
+    def test_a_dropped_apt_item_does_not_take_a_surviving_snap_item_with_it(self):
+        vim = AppEntry(
+            name="Vim",
+            manager="APT",
+            source="Ubuntu 24.04",
+            package_id="vim",
+            version="2:9.1.0",
+        )
+        firefox = AppEntry(
+            name="Firefox",
+            manager="Snap",
+            source="Snap Store",
+            package_id="firefox",
+            version="121.0",
+        )
+        self._select_and_mark([vim, firefox])
+
+        reason = "Simulation would remove critical packages."
+        apt_preview = {
+            "has_apt": True,
+            "apt_ok": False,
+            "preview": "Blocked by safety policy.",
+            "blocked": [("Vim", reason)],
+            "blocked_keys": {app_key(vim)},
+            "removed_packages": [],
+            "warnings": [],
+            "plan": None,
+        }
+        prepare = Mock(return_value=apt_preview)
+        execution = Mock(return_value=([(firefox, True, "removed")], "Removed 1 app."))
+
+        with self._removal_workflow(execution, prepare=prepare) as flow:
+            self.window.on_remove_marked_clicked()
+
+            # The window hands the whole batch to the dependency check; the
+            # preview keeps only the APT apps (pinned in test_apt_preview).
+            self.assertEqual(prepare.call_count, 1)
+            self.assertEqual(
+                [app.package_id for app in prepare.call_args.args[0]],
+                ["vim", "firefox"],
+            )
+
+            self.assertTrue(
+                _wait_until(lambda: len(flow.confirm_dialogs) == 1),
+                "dropping the APT item also dropped the Snap one",
+            )
+            self.assertEqual(flow.plans["selected"], ["Firefox (Snap)"])
+            self.assertIsNone(
+                flow.plans["also_removed"],
+                "a blocked APT batch must not contribute a cascade",
+            )
+            self.assertIn(
+                f"Vim was dropped from the plan: {reason}",
+                flow.plans["warnings"],
+            )
+            self.assertFalse(
+                any("skipped" in text for text in flow.plans["warnings"]),
+                "a policy-blocked batch is not the same as a skipped mark",
+            )
+
+            flow.confirm_dialogs[0]._on_confirm_clicked(
+                flow.confirm_dialogs[0]._confirm_button
+            )
+
+            self.assertEqual(
+                [app.package_id for app in execution.call_args.args[0]],
+                ["firefox"],
+            )
+            self.assertTrue(
+                _wait_until(lambda: self.window.marked_keys == {app_key(vim)})
+            )
+            self.assertEqual(self._marked_file()["marked"], [app_key(vim)])
+            self.assertEqual(flow.requests[-1], "scan")
+
+
 @unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
 class ApplicationActivationTests(unittest.TestCase):
     """The composition root builds one window and routes opened files to it."""
