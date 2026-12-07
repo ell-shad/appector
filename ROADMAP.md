@@ -387,11 +387,17 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       button stays disabled until the estimate lands, that confirming passes the marked apps
       with `purge=False` to the executor, that the successes leave the marked set and
       `marked.json`, that the progress dialog closes, and that a rescan is requested with the
-      spinner/subtitle state a user would see. Still not executed as a workflow: the APT
-      dependency-preview path (`apt-prepare` worker → cascade), a failed or partial batch
-      (the `Stopped (partial)` dialog is only driven directly), installation, and the refresh
-      that would actually repopulate the list (the scan is stubbed, so the post-removal list
-      state is unverified).
+      spinner/subtitle state a user would see. A second case feeds one success, one failure and
+      one cancelled item with the cancel token set from inside the stubbed executor, so the
+      mixed path runs through the workflow: the dialog stays open reading "Stopped (partial).",
+      no "Removal finished" message claims completion, only the successful app leaves the
+      marked set and `marked.json` (the failed and cancelled ones stay marked for a retry), and
+      the details view carries each `[OK]`/`[FAIL]` line plus the executor's summary. Still not
+      executed as a workflow: the APT dependency-preview path (`apt-prepare` worker → cascade),
+      what the real executor actually classifies as failed versus cancelled (the result list is
+      supplied by the stub; the VM job covers only a whole-operation cancel), an all-failure
+      batch (the `finish_failure` branch), installation, and the refresh that would actually
+      repopulate the list (the scan is stubbed, so the post-removal list state is unverified).
 - [x] Mutation-style tests for the new gates (user-Flatpak `is_blocked`, metadata gate).
       The call-site tests pin both: blocking or gating removal makes them fail, and
       `MetadataGateTests` covers the remove and autoremove call sites, not just the helper.
