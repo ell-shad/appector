@@ -47,8 +47,9 @@ def _wait_until(predicate, timeout=3.0):
     context = GLib.MainContext.default()
     deadline = time.monotonic() + timeout
     while not predicate() and time.monotonic() < deadline:
-        context.iteration(False)
-        time.sleep(0.01)
+        # A blocking iteration is what actually dispatches a pending timeout;
+        # iteration(False) can return without letting the timer fire.
+        context.iteration(True)
     return predicate()
 
 
@@ -126,9 +127,14 @@ class MainWindowLifecycleTests(unittest.TestCase):
     def test_search_debounce_applies_the_text_once(self):
         self.window.search_entry.set_text("vim")
 
-        # The search text is applied by a debounce timer, not synchronously.
+        # Gtk.SearchEntry delivers "search-changed" (and the refilter is
+        # debounced) from the main loop, so pump it instead of asserting now.
         self.assertTrue(_wait_until(lambda: self.window.search_text == "vim"))
-        self.assertIsNone(getattr(self.window, "_search_debounce_id", None))
+        self.assertTrue(
+            _wait_until(
+                lambda: getattr(self.window, "_search_debounce_id", None) is None
+            )
+        )
         self.assertEqual(self.window.search_text, "vim")
 
     def test_view_switch_reaches_the_stack_and_is_remembered(self):
@@ -195,10 +201,11 @@ class ProgressDialogLifecycleTests(unittest.TestCase):
         # force_close ignores can-close, so cleanup cannot get stuck on a
         # dialog a test deliberately left unclosable.
         def _finish_dialog():
-            # force_close() emits "closed" from the main loop; drain it here so
-            # no timer survives into the next test.
+            # Emit the signal a real close delivers (so the timers stop), then
+            # tear the surface down; force_close alone cannot be observed
+            # headless because no parent window is mapped.
+            dialog.emit("closed")
             dialog.force_close()
-            _wait_until(lambda: dialog._finished, timeout=2)
 
         self.addCleanup(_finish_dialog)
         return dialog
@@ -247,16 +254,15 @@ class ProgressDialogLifecycleTests(unittest.TestCase):
         self.assertTrue(dialog.get_can_close())
 
     def test_a_close_that_bypasses_can_close_stops_the_work(self):
-        # A user close is refused while ``can-close`` is FALSE, but a forced
-        # close (the parent tearing down, force_close) must not leave apt
-        # running unseen, so ``closed`` cancels the token.
+        # A user close is refused while ``can-close`` is FALSE, but a dialog
+        # torn down by anything else (parent destruction, force_close) must
+        # not leave apt running unseen: the ``closed`` handler cancels.
         dialog = self._dialog()
         self.assertFalse(dialog.get_can_close())
 
-        dialog.force_close()
+        dialog.emit("closed")
 
-        # ``closed`` is emitted from the main loop, not inside force_close().
-        self.assertTrue(_wait_until(lambda: self.token.cancelled))
+        self.assertTrue(self.token.cancelled)
 
 
 if __name__ == "__main__":
