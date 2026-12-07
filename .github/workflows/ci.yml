@@ -156,9 +156,16 @@ jobs:
             python3-gi xvfb
 
       - name: Construct the real dialogs and drive the window lifecycle under Xvfb
-        run: >-
-          xvfb-run -a python3 -m unittest
-          tests.test_ui_smoke tests.test_ui_lifecycle -v
+        run: |
+          set +e
+          xvfb-run -a python3 -m unittest tests.test_ui_smoke tests.test_ui_lifecycle -v \
+            >/tmp/ui-smoke.log 2>&1
+          status=$?
+          cat /tmp/ui-smoke.log
+          if [ "$status" -ne 0 ]; then
+            echo "::error::ui-smoke exited $status: $(grep -E '^(FAIL|ERROR):|Error:|^Ran |^FAILED' /tmp/ui-smoke.log | tail -n 8 | tr '\n' '|')"
+          fi
+          exit "$status"
 
   # TEST-1: a disposable Ubuntu machine, thrown away after the run. This is
   # the only tier that installs the built .deb, talks to the installed helper
@@ -173,13 +180,21 @@ jobs:
       - name: Install the container prerequisites
         run: |
           apt-get update
-          apt-get install --yes --no-install-recommends ca-certificates git
+          apt-get install --yes --no-install-recommends ca-certificates git gzip
 
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Build the .deb
-        run: ./scripts/build-deb.sh
+        run: |
+          set +e
+          ./scripts/build-deb.sh >/tmp/build-deb.log 2>&1
+          status=$?
+          tail -n 20 /tmp/build-deb.log
+          if [ "$status" -ne 0 ]; then
+            echo "::error::build-deb.sh exited $status: $(tail -n 3 /tmp/build-deb.log | tr '\n' '|')"
+          fi
+          exit "$status"
 
       - name: Install the .deb the way a user does
         # No runtime packages are installed by hand here: apt must satisfy

@@ -34,6 +34,11 @@ try:
     # Widget construction needs an initialized GTK. Without a display
     # (plain headless runners) initialization fails, so skip.
     GTK_AVAILABLE = Gtk.init_check()
+    if GTK_AVAILABLE:
+        # `app.run()` normally initialises libadwaita through AdwApplication's
+        # startup; these tests build windows without running the application,
+        # so do it explicitly (Adw.ApplicationWindow and friends assume it).
+        Adw.init()
 except Exception:
     GTK_AVAILABLE = False
 
