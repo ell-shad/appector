@@ -21,6 +21,7 @@ from .ui.confirm_dialog import ConfirmPlanDialog
 from .ui.review_dialogs import FlatpakRefReviewDialog
 from .ui.progress_dialog import TaskProgressDialog
 from .ui.tasks import CancelToken, run_async
+from .ui.sensitivity import sensitivity_state
 from . import __version__
 from .updater import check_for_update
 from .actions import (
@@ -4642,12 +4643,17 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.selection_label.set_label(f"{self.selected_count} selected")
 
-        self.mark_button.set_sensitive(self.selected_count > 0)
+        state = sensitivity_state(
+            selected_count=self.selected_count,
+            selected_marked_count=self.selected_marked_count,
+        )
 
-        self.unmark_button.set_visible(self.selected_marked_count > 0)
-        self.unmark_button.set_sensitive(self.selected_marked_count > 0)
+        self.mark_button.set_sensitive(state.mark)
 
-        self.action_revealer.set_reveal_child(self.selected_count > 0)
+        self.unmark_button.set_visible(state.unmark_visible)
+        self.unmark_button.set_sensitive(state.unmark)
+
+        self.action_revealer.set_reveal_child(state.action_bar)
 
         self.update_context_menu_state()
 
@@ -4940,6 +4946,10 @@ class MainWindow(Adw.ApplicationWindow):
         removable_marked = [app for app in marked_entries if can_remove(app)]
         self.removable_marked_count = len(removable_marked)
         marked_available = len(self.marked_keys) > 0
+        state = sensitivity_state(
+            marked_keys=len(self.marked_keys),
+            removable_marked=self.removable_marked_count,
+        )
 
         if hasattr(self, "remove_marked_summary"):
             count = self.removable_marked_count
@@ -4949,24 +4959,22 @@ class MainWindow(Adw.ApplicationWindow):
             )
 
         if hasattr(self, "action_remove_marked"):
-            self.action_remove_marked.set_enabled(self.removable_marked_count > 0)
+            self.action_remove_marked.set_enabled(state.remove_marked)
 
 
         if hasattr(self, "remove_marked_button"):
             self.remove_marked_button.set_tooltip_text(
                 f"Preview removal of {self.removable_marked_count} marked app(s)"
             )
-            self.remove_marked_button.set_sensitive(
-                self.removable_marked_count > 0
-            )
+            self.remove_marked_button.set_sensitive(state.remove_marked)
 
         if hasattr(self, "remove_action_revealer"):
             self.remove_action_revealer.set_reveal_child(
-                self.removable_marked_count > 0
+                state.remove_revealer
             )
 
         if hasattr(self, "marked_only_toggle"):
-            self.marked_only_toggle.set_sensitive(marked_available)
+            self.marked_only_toggle.set_sensitive(state.marked_only)
 
             if not marked_available and self.marked_only:
                 self.marked_only = False
@@ -4976,10 +4984,10 @@ class MainWindow(Adw.ApplicationWindow):
         self.update_context_menu_state()
 
         if hasattr(self, "action_clear_all_marks"):
-            self.action_clear_all_marks.set_enabled(len(self.marked_keys) > 0)
+            self.action_clear_all_marks.set_enabled(state.clear_marks)
 
         if hasattr(self, "clear_all_marks_button"):
-            self.clear_all_marks_button.set_sensitive(len(self.marked_keys) > 0)
+            self.clear_all_marks_button.set_sensitive(state.clear_marks)
 
     def mark_items(self, items):
         changed = False

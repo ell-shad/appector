@@ -14,6 +14,18 @@ therefore cannot see pre-releases.
 
 ### Added
 
+- The window's action rules live in one place. `appector/ui/sensitivity.py`
+  derives which actions are available from the counts the window already
+  tracks, and the selection bar, the marked-items bar and the context menu all
+  read that table instead of each computing `count > 0` at its own call site.
+  A blocked mark still cannot enable a removal preview. The first step of the
+  flow-coordinator work; a handler can still toggle a button
+  directly until the coordinator owns the state.
+- `tests/test_ui_lifecycle.py` now drives AppImage installation through the
+  window: the real progress dialog and finish handler, with only the installer
+  and async dispatch stubbed. A successful install closes the dialog and names
+  the installer's message before rescanning; a failed one keeps it open reading
+  "Failed." with the message in the details view.
 - Cancelling a running operation: the progress dialog stays on
   "Cancelling…" until the worker reports a terminal state, cannot be closed
   while work runs, and batch removal, available updates, orphaned-package
