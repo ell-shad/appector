@@ -1034,11 +1034,12 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
         with self._removal_workflow(execution, prepare=prepare) as flow:
             self.window.on_remove_marked_clicked()
 
+            # The window hands the whole batch to the dependency check; the
+            # preview keeps only the APT apps (pinned in test_apt_preview).
             self.assertEqual(prepare.call_count, 1)
             self.assertEqual(
                 [app.package_id for app in prepare.call_args.args[0]],
-                ["vim"],
-                "the Snapshot/Flatpak items must not go through the APT check",
+                ["vim", "firefox"],
             )
 
             self.assertTrue(
