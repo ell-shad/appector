@@ -19,7 +19,7 @@ from .ui.controllers.maintenance import MaintenanceController
 from .ui.controllers.removal import RemovalController
 from .ui.controllers.updates import UpdatesController
 from .ui.controllers.install_files import InstallFilesController
-from .ui.progress_dialog import TaskProgressDialog
+from .ui.controllers.flatpak_install import FlatpakInstallController
 from .ui.tasks import run_async
 from .ui.sensitivity import sensitivity_state
 from .ui.icons import IconPixbufCache
@@ -30,10 +30,8 @@ from .actions import (
     app_key,
 )
 from .managers.flatpak import (
-    add_flathub_remote,
     extract_flathub_app_id,
     flathub_remote_exists,
-    install_flatpak_source,
     parse_flatpak_app_inputs,
 )
 from ._proc import _log_action, state_dir
@@ -203,6 +201,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.updates = UpdatesController(self)
         # A-01 seam 5: the deb/flatpakref/AppImage file-install batch.
         self.install_files = InstallFilesController(self)
+        # A-01 seam 7: flatpak source install + Add-Flathub remote.
+        self.flatpak_install = FlatpakInstallController(self)
         # A refresh asked for while the gate was closed runs on release.
         self._pending_reload = False
         # Scan state for the coordinator observer: the refresh button is
@@ -1545,7 +1545,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         if response == Gtk.ResponseType.APPLY:
             user_install = dialog.user_check.get_active()
-            self.start_add_flathub_remote(dialog, user_install)
+            self.flatpak_install.start_add_flathub_remote(dialog, user_install)
             return
 
         if response == Gtk.ResponseType.OK:
@@ -1579,7 +1579,7 @@ class MainWindow(Adw.ApplicationWindow):
 
                 dialog.destroy()
 
-                self.start_flatpak_install(
+                self.flatpak_install.start_flatpak_install(
                     "id",
                     value,
                     user_install,
@@ -1651,162 +1651,12 @@ class MainWindow(Adw.ApplicationWindow):
 
             dialog.destroy()
 
-            self.start_flatpak_install(
+            self.flatpak_install.start_flatpak_install(
                 "id" if flathub_app_id else "ref",
                 value,
                 user_install,
                 delete_source,
             )
-    # ------------------------------------------------------------
-    # Add Flathub remote
-    # ------------------------------------------------------------
-
-    def start_add_flathub_remote(self, dialog, user_install):
-        # CONCUR-1: adding a remote mutates the system, so it takes the
-        # app-wide gate; the dialog stays as it is when the gate refuses.
-        flow = self.begin_flow("add-flathub remote")
-        if flow is None:
-            return
-
-        dialog._busy = True
-
-        dialog.status_label.set_label("Adding Flathub remote…")
-
-        dialog.add_flatpak_button.set_sensitive(False)
-        dialog.install_button.set_sensitive(False)
-
-        run_async(
-            lambda: self.add_flathub_remote_worker(flow, dialog, user_install),
-            on_error=lambda error: self._worker_failed(
-                "Flathub remote setup", error
-            ),
-            name="add-flathub",
-        )
-
-    def add_flathub_remote_worker(self, flow, dialog, user_install):
-        success, message = add_flathub_remote(user_install)
-
-        GLib.idle_add(
-            self.on_add_flathub_remote_finished,
-            flow,
-            dialog,
-            success,
-            message,
-        )
-
-    def on_add_flathub_remote_finished(self, flow, dialog, success, message):
-        # The gate opens whatever happened to the dialog: a flow may only
-        # end from its own finish path (CONCUR-1).
-        self._finish_flow(flow, "ok" if success else "failed")
-        self._release_flow(flow)
-
-        try:
-            if not dialog.get_visible():
-                return False
-        except Exception:
-            return False
-
-        dialog._busy = False
-
-        self.update_flatpak_install_dialog_state(dialog)
-
-        if not success:
-            dialog.status_label.set_label(
-                "Failed to add Flathub remote.\n\n"
-                + self._shorten_text(message, 800)
-            )
-
-        return False
-
-    # ------------------------------------------------------------
-    # Flatpak installation execution
-    # ------------------------------------------------------------
-
-    def start_flatpak_install(self, source_type, value, user_install, delete_source=False):
-        if source_type == "id":
-            label = value
-        elif value.startswith("http://") or value.startswith("https://"):
-            label = value
-        else:
-            label = Path(value).name
-
-        flow = self.begin_flow("Flatpak installation")
-        if flow is None:
-            return
-        # Consent happened in the install dialog (the user pressed
-        # Install there), so the machine walks through it at once.
-        flow.ask_confirmation()
-        flow.start_running()
-        dialog = TaskProgressDialog(
-            self, "Installing Flatpak"
-        )
-        self.coordinator.attach_dialog(dialog)
-        dialog.connect("closed", lambda *_args: self._release_flow(flow))
-        dialog.present(self)
-        dialog.set_status(f"Installing {label}…")
-
-        run_async(
-            lambda: self.flatpak_install_worker(
-                flow, dialog, source_type, value, user_install, delete_source
-            ),
-            on_error=lambda error: self._worker_failed(
-                "Flatpak installation", error
-            ),
-            name="flatpak-install",
-        )
-
-    def flatpak_install_worker(
-        self, flow, dialog, source_type, value, user_install, delete_source
-    ):
-        def output_callback(line):
-            if dialog is not None:
-                GLib.idle_add(
-                    dialog.append_output,
-                    line,
-                )
-
-        success, message = install_flatpak_source(
-            source_type,
-            value,
-            user_install,
-            output_callback=output_callback,
-            delete_source=delete_source,
-        )
-
-        GLib.idle_add(
-            self.on_flatpak_install_finished,
-            flow,
-            dialog,
-            success,
-            message,
-        )
-
-    def on_flatpak_install_finished(self, flow, dialog, success, message):
-        self._finish_flow(flow, "ok" if success else "failed")
-        if dialog is not None:
-
-            if success:
-                self._close_flow_dialog(dialog, "ok", flow=flow)
-
-                self.reload()
-
-                self.show_message(
-                    "Installation finished",
-                    (
-                        message
-                        if "installation file" in message.lower()
-                        else "Flatpak installation completed successfully."
-                    ),
-                    Gtk.MessageType.INFO,
-                )
-            else:
-                dialog.finish_failure(message)
-                # Kept open for review; the "closed" handler releases the
-                # gate.
-        else:
-            self._release_flow(flow)
-
-        return False
 
     # ------------------------------------------------------------
     # Actions for context menu

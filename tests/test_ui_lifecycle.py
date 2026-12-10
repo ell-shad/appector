@@ -1204,9 +1204,16 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
                 "appector.ui.controllers.install_files.run_async",
                 side_effect=_inline,
             ),
-            patch("appector.window.TaskProgressDialog", side_effect=_build_progress),
+            patch(
+                "appector.ui.controllers.flatpak_install.run_async",
+                side_effect=_inline,
+            ),
             patch(
                 "appector.ui.controllers.install_files.TaskProgressDialog",
+                side_effect=_build_progress,
+            ),
+            patch(
+                "appector.ui.controllers.flatpak_install.TaskProgressDialog",
                 side_effect=_build_progress,
             ),
             patch(
@@ -1296,6 +1303,50 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             self.assertEqual(flow.message.call_args.args[0], "Installation finished")
             self.assertIn(
                 "org.foo.Bar installed.", flow.message.call_args.args[1]
+            )
+
+    def test_flatpak_install_runs_in_its_own_controller(self):
+        # A-01 seam 7: the flatpak source install and the Add-Flathub
+        # remote flow live in their own controller; the install
+        # dialog's response handler routes to it.
+        self.assertIs(self.window.flatpak_install.window, self.window)
+
+        def _install(
+            source_type,
+            value,
+            user_install,
+            output_callback=None,
+            delete_source=False,
+        ):
+            if output_callback is not None:
+                output_callback("Installing org.foo.Bar…")
+            return True, "org.foo.Bar installed."
+
+        with self._install_workflow(Mock()) as flow, patch(
+            "appector.ui.controllers.flatpak_install.install_flatpak_source",
+            side_effect=_install,
+        ) as install:
+            self.window.flatpak_install.start_flatpak_install(
+                "id", "org.foo.Bar", True
+            )
+
+            progress = self.window.coordinator.dialog
+            self.assertIsNotNone(
+                progress, "no flatpak install progress dialog appeared"
+            )
+            self.assertEqual(progress.get_title(), "Installing Flatpak")
+            self.assertTrue(_wait_until(lambda: progress._finished))
+
+            install.assert_called_once()
+            self.assertIsNone(
+                self.window.coordinator.dialog,
+                "a successful flatpak install left its dialog attached",
+            )
+            flow.message.assert_called_once()
+            self.assertEqual(flow.message.call_args.args[0], "Installation finished")
+            self.assertIn(
+                "Flatpak installation completed successfully.",
+                flow.message.call_args.args[1],
             )
 
     @staticmethod
