@@ -1545,10 +1545,9 @@ def prepare_apt_removal(app, purge=False):
     success, output, removed_packages = simulate_apt_remove_multiple([package_id], purge=purge)
 
     if not success:
-        message = (
-            "APT simulation failed.\n\n"
-            f"{output}"
-        )
+        # ASYNC-1: the single-app preview shows the mapped sentence —
+        # lock wording, apt's E: line — never raw simulation output.
+        message = describe_exit(None, output, "APT simulation")
         return False, message, None, ""
 
     removed_base_names = {_base_package_name(p) for p in removed_packages}
@@ -2479,9 +2478,10 @@ def execute_apt_autoremove(output_callback=None, plan=None, cancel=None):
     )
     if returncode != 0:
         _log_action("APT_AUTOREMOVE_BLOCKED reason=simulation-failed")
-        return False, (
-            "Autoremove was not started: the APT simulation failed.\n\n"
-            f"{simulate_output}"
+        # ASYNC-1: the blocked-autoremove message is a mapped sentence;
+        # raw simulation output stays in the log.
+        return False, describe_exit(
+            returncode, simulate_output, "Autoremove simulation"
         )
 
     actual_removed = _parse_apt_simulation_removed_packages(simulate_output)

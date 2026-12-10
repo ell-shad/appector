@@ -10,7 +10,11 @@ confirmation and critical-package and size checks, the plan — runs for real.
 import unittest
 from unittest.mock import patch
 
-from appector.actions import app_key, prepare_apt_batch_preview
+from appector.actions import (
+    app_key,
+    prepare_apt_batch_preview,
+    prepare_apt_removal,
+)
 from appector.models import AppEntry
 from appector.policy import APT_MAX_REMOVALS
 from appector.result import apt_lock_busy_message
@@ -160,6 +164,45 @@ class SimulationFailureTests(unittest.TestCase):
             "APT simulation failed: E: Unable to locate package frobnicator",
         )
         self.assertNotIn("second line", preview["preview"])
+
+
+class SingleRemovalSimulationFailureTests(unittest.TestCase):
+    """ASYNC-1: the single-app preview maps its failure like the batch one."""
+
+    def _failure_message(self, raw):
+        with patch(
+            "appector.actions.simulate_apt_remove_multiple",
+            return_value=(False, raw, []),
+        ):
+            success, message, _plan, _warnings = prepare_apt_removal(
+                _apt("Nano", "nano")
+            )
+        self.assertFalse(success)
+        return message
+
+    def test_a_lock_complaint_becomes_the_shared_busy_wording(self):
+        raw = (
+            "E: Could not open lock file /var/lib/dpkg/lock-frontend\n"
+            "noise line must never reach the dialog\n"
+        )
+        message = self._failure_message(raw)
+
+        self.assertEqual(
+            message, apt_lock_busy_message("the APT simulation run")
+        )
+        self.assertNotIn("noise line", message)
+
+    def test_the_error_line_is_quoted_and_the_rest_dropped(self):
+        raw = (
+            "E: Unable to locate package nano\n"
+            "second line must never reach the dialog\n"
+        )
+        message = self._failure_message(raw)
+
+        self.assertEqual(
+            message, "APT simulation failed: E: Unable to locate package nano"
+        )
+        self.assertNotIn("second line", message)
 
     def test_a_package_the_simulation_did_not_confirm_blocks_the_batch(self):
         apps = [_apt("Nano", "nano"), _apt("Vim", "vim")]
