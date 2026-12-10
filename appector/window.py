@@ -22,6 +22,7 @@ from .ui.controllers.install_files import InstallFilesController
 from .ui.controllers.flatpak_install import FlatpakInstallController
 from .ui.controllers.install_dialog import InstallDialogController
 from .ui.controllers.filtering import FilteringController
+from .ui.controllers.selection import SelectionController
 from .ui.tasks import run_async
 from .ui.sensitivity import sensitivity_state
 from .ui.icons import IconPixbufCache
@@ -204,6 +205,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.install_dialog = InstallDialogController(self)
         # A-01 seam 9: the list's filtering + sorting handlers.
         self.filtering = FilteringController(self)
+        # A-01 seam 10: selection counts + UI bookkeeping.
+        self.selection_ui = SelectionController(self)
         # A refresh asked for while the gate was closed runs on release.
         self._pending_reload = False
         # Scan state for the coordinator observer: the refresh button is
@@ -351,7 +354,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.filter_model = Gtk.FilterListModel.new(self.list_store, self.custom_filter)
         self.sort_model = Gtk.SortListModel.new(self.filter_model)
         self.selection = Gtk.MultiSelection.new(self.sort_model)
-        self.selection.connect("selection-changed", self.on_selection_changed)
+        self.selection.connect("selection-changed", self.selection_ui.on_selection_changed)
 
         self.column_view = Gtk.ColumnView(model=self.selection)
         self.column_view.set_show_column_separators(True)
@@ -2566,7 +2569,7 @@ class MainWindow(Adw.ApplicationWindow):
                 pass
 
         self.update_marked_ui()
-        self.update_selection_ui()
+        self.selection_ui.update_selection_ui()
 
     # ------------------------------------------------------------
     # Icon + name column
@@ -2818,7 +2821,7 @@ class MainWindow(Adw.ApplicationWindow):
             else:
                 self.context_item = None
 
-        self.update_selection_ui()
+        self.selection_ui.update_selection_ui()
         self.update_context_menu_state()
 
         menu_model = self.build_context_menu_model()
@@ -2883,69 +2886,9 @@ class MainWindow(Adw.ApplicationWindow):
     def on_action_remove_marked(self, action, param):
         self.on_remove_marked_clicked()
 
-    # ------------------------------------------------------------
-    # Selection
-    # ------------------------------------------------------------
-
-    def on_selection_changed(self, *args):
-        if self._selection_ui_pending:
-            return
-
-        self._selection_ui_pending = True
-        GLib.idle_add(self.update_selection_ui)
-
-    def update_selection_ui(self):
-        selected_items = self.get_selected_items()
-
-        self.selected_count = len(selected_items)
-
-        self.selected_marked_count = sum(
-            1
-            for item in selected_items
-            if getattr(item, "marked", False)
-        )
-
-        self.selection_label.set_label(f"{self.selected_count} selected")
-
-        state = sensitivity_state(
-            selected_count=self.selected_count,
-            selected_marked_count=self.selected_marked_count,
-        )
-
-        self.mark_button.set_sensitive(state.mark)
-
-        self.unmark_button.set_visible(state.unmark_visible)
-        self.unmark_button.set_sensitive(state.unmark)
-
-        self.action_revealer.set_reveal_child(state.action_bar)
-
-        self.update_context_menu_state()
-
-        self._selection_ui_pending = False
-
-        return False
-
     def get_selected_items(self):
-        items = []
-
-        try:
-            n = self.selection.get_n_items()
-        except Exception:
-            try:
-                n = self.sort_model.get_n_items()
-            except Exception:
-                n = 0
-
-        for position in range(n):
-            try:
-                if self.selection.is_selected(position):
-                    item = self.selection.get_item(position)
-                    if item:
-                        items.append(item)
-            except Exception:
-                continue
-
-        return items
+        """A-01: selection bookkeeping lives in the controller."""
+        return self.selection_ui.get_selected_items()
 
     # ------------------------------------------------------------
     # Scanning
@@ -3121,7 +3064,7 @@ class MainWindow(Adw.ApplicationWindow):
             GLib.idle_add(_restore_scroll)
 
         self.update_marked_ui()
-        self.update_selection_ui()
+        self.selection_ui.update_selection_ui()
 
     def detect_duplicates(self):
         mark_duplicate_apps(self.current_apps)

@@ -378,10 +378,10 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       - dialog builders into `appector/ui/`;
       - MainWindow as **composition root** (layout + signal wiring only), target ≲1,200 lines.
       - Extract selection/filter/persisted-mark state into an owned state module (R2).
-      *Progress (2026-12-10): **seams 1-9 landed — maintenance, removal, updates, the
+      *Progress (2026-12-10): **seams 1-10 landed — maintenance, removal, updates, the
       whole install-files family (deb + flatpakref), flatpak installation, the
-      install dialog and now the list's filtering + sorting are extracted (seven
-      controller modules, nine seams).** Seam 1: the leftover-purge
+      install dialog, the list's filtering + sorting and the selection bookkeeping
+      are extracted (eight controller modules, ten seams).** Seam 1: the leftover-purge
       workflow (preview scan → selection → simulation plan/consent → purge execution;
       nine methods) → `appector/ui/controllers/maintenance.py`
       (`MaintenanceController`; reaches the window only via `self.window`, owns its
@@ -426,22 +426,28 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       `filter_func` + `_focus_is_editable` calls, the scope region's
       `_is_advanced_item`, and `removal.py`'s focus check); the residuals handler
       pin became a class→handlers map so both controllers' GTK signatures stay
-      covered, and `ScopeFilterTests`' stub now hosts the controller.
-      `window.py` 6,344 → **3,560 lines** (−2,784); thirty-four dead imports
-      dropped along the way (the window no longer builds any
+      covered, and `ScopeFilterTests`' stub now hosts the controller. Seam 10:
+      selection bookkeeping — the coalescing selection-changed handler, the count /
+      label / button / revealer refresh and the selected-items reader (three
+      methods) → `appector/ui/controllers/selection.py` (`SelectionController`,
+      registered as `self.selection_ui` because `self.selection` is already the
+      Gtk selection model); `window.py` keeps `get_selected_items` as a one-line
+      delegate (lifecycle tests and the context-menu actions call it) and
+      reroutes the signal connection plus the three `update_selection_ui()`
+      calls directly. `window.py` 6,344 → **3,503 lines** (−2,841); thirty-four
+      dead imports dropped along the way (the window no longer builds any
       `TaskProgressDialog`); the Flatpak functions import from `managers.flatpak`
       directly (A-03 direction); the shared `_shorten_text` helper stays.
       Tests first — `tests/test_maintenance_controller.py` (14 executed GUI cases
       on a shared `MainWindowHarness`), the `_removal_workflow` and
       `_install_workflow` families in `tests/test_ui_lifecycle.py` re-pointed at
       their controller modules, new GUI cases for the flatpakref app-id batch, the
-      flatpak source install, the install-dialog controller and the filtering
-      controller, plus delegate/ownership cases for removal, updates and
+      flatpak source install, the install-dialog, filtering and selection
+      controllers, plus delegate/ownership cases for removal, updates and
       file-install. **Not visually verified** (headless env; executed under
-      Xvfb). Next seams: selection state, then mark persistence / marking /
-      bulk marking, then the scope-filter region (which keeps the
-      `on_remove_marked_clicked` delegate), then the remaining dialog builders →
-      `appector/ui/`.*
+      Xvfb). Next seams: mark persistence / marking / bulk marking, then the
+      scope-filter region (which keeps the `on_remove_marked_clicked` delegate),
+      then the remaining dialog builders → `appector/ui/`.*
 - [ ] **ASYNC-1** — one background primitive (single `run_in_thread(cb)` posting via
       `GLib.idle_add`; ban bare `threading.Thread` in UI code) + one result type
       `OpResult { status: ok|failed|cancelled|drift, message, details, exit_code }` +
