@@ -1261,6 +1261,43 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             self.assertIn("the file is not executable", InstallWorkflowTests._report(progress))
             self.assertEqual(flow.requests[-1], "scan")
 
+    def test_flatpakref_app_id_batch_runs_in_the_install_controller(self):
+        # A-01 seam 6: the flatpakref browsing + app-id batch flow is
+        # owned by the install controller; the window's install dialog
+        # only routes its callbacks to it.
+        self.assertIs(self.window.install_files.window, self.window)
+
+        def _install(app_ids, user_install, output_callback=None):
+            if output_callback is not None:
+                output_callback("Installing org.foo.Bar…")
+            return True, "org.foo.Bar installed.", 1
+
+        with self._install_workflow(Mock()) as flow, patch(
+            "appector.ui.controllers.install_files.install_flatpak_app_id_batch",
+            side_effect=_install,
+        ) as install:
+            self.window.install_files.start_flatpak_app_id_batch_install(
+                ["org.foo.Bar"], True
+            )
+
+            progress = self.window.coordinator.dialog
+            self.assertIsNotNone(
+                progress, "no flatpak batch progress dialog appeared"
+            )
+            self.assertEqual(progress.get_title(), "Installing Flatpak apps")
+            self.assertTrue(_wait_until(lambda: progress._finished))
+
+            install.assert_called_once()
+            self.assertIsNone(
+                self.window.coordinator.dialog,
+                "a successful flatpak batch left its dialog attached",
+            )
+            flow.message.assert_called_once()
+            self.assertEqual(flow.message.call_args.args[0], "Installation finished")
+            self.assertIn(
+                "org.foo.Bar installed.", flow.message.call_args.args[1]
+            )
+
     @staticmethod
     def _report(dialog):
         buffer_ = dialog._buffer
