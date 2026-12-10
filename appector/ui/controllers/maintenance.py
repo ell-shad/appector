@@ -1,15 +1,18 @@
-"""Leftover-configuration purge workflow (A-01 extraction).
+"""Maintenance workflows extracted from window.py (A-01): the leftover
+purge, APT autoremove and Flatpak unused-runtimes cleanup.
 
-The window used to spread this workflow over nine methods in two distant
-regions of a 6,000-line file: preview scan -> selection -> simulation
-plan (consent) -> purge execution. It lives here now — one controller
-per workflow (R2 of the Phase 5 plan) — and reaches the window only
-through ``self.window`` for the shared services: the flow gate, dialog
-hosting, marked keys, reload.
+The window used to spread these workflows over sixteen methods across
+distant regions of a 6,000-line file: preview scan -> selection ->
+simulation plan (consent) -> execution. They live here now — one
+controller per workflow family (R2 of the Phase 5 plan) — and reach the
+window only through ``self.window`` for the shared services: the flow
+gate, dialog hosting, confirm dialogs, marked keys, reload.
 
-The preview worker reports failures through ``describe_exit`` (ASYNC-1):
-the dialog shows the mapped sentence, never raw command output.
+Preview workers report failures through ``describe_exit`` (ASYNC-1): the
+dialog shows the mapped sentence, never raw command output.
 """
+
+import shutil
 
 import gi
 
@@ -19,8 +22,17 @@ gi.require_version("Adw", "1")
 from gi.repository import GLib, Gtk
 
 from ..._proc import _log_action
-from ...actions import app_key, get_removal_size_estimate
+from ...actions import (
+    app_key,
+    execute_apt_autoremove,
+    get_apt_autoremove_preview,
+    get_removal_size_estimate,
+)
 from ...flow import FlowState
+from ...managers.flatpak import (
+    execute_flatpak_unused_cleanup,
+    get_flatpak_unused_preview,
+)
 from ...policy import is_critical_apt_package_name
 from ...residual import (
     RESIDUAL_PURGE_BACKUP_KEEP,
@@ -33,17 +45,20 @@ from ...result import describe_exit
 from ...scanners import scan_leftover_configs
 from ..confirm_dialog import ConfirmPlanDialog
 from ..progress_dialog import TaskProgressDialog
-from ..tasks import run_async
+from ..tasks import CancelToken, run_async
 
 
 class MaintenanceController:
-    """The leftover-configuration purge workflow, owned end to end."""
+    """The maintenance workflows, owned end to end."""
 
     def __init__(self, window):
         self.window = window
         # Keys marked before a purge; dropped from the marks when the
         # purge finishes so the marks follow what is still installed.
         self._pending_leftover_keys = []
+        # The autoremove's cancel token: a fresh one is created each time
+        # the user accepts the preview.
+        self._autoremove_cancel = None
 
     # ------------------------------------------------------------
     # APT residual configuration cleanup
@@ -561,6 +576,332 @@ class MaintenanceController:
                 dialog.finish_failure(message)
             # Either way the dialog stays open for review; the "closed"
             # handler releases the gate.
+        else:
+            self.window._release_flow(flow)
+
+        return False
+
+    # ------------------------------------------------------------
+    # Autoremove and Flatpak runtime cleanup
+    # ------------------------------------------------------------
+
+    def on_autoremove_clicked(self, button=None):
+        if not shutil.which("apt-get"):
+            self.window.show_message(
+                "APT not available",
+                "The apt-get command was not found on this system.",
+                Gtk.MessageType.WARNING,
+            )
+            return
+
+        # Show progress while checking preview
+        flow = self.window.begin_flow("autoremove check")
+        if flow is None:
+            return
+        dialog = TaskProgressDialog(
+            self.window, "Checking orphaned packages"
+        )
+        self.window.coordinator.attach_dialog(dialog)
+        dialog.present(self.window)
+        dialog.set_status("Checking for orphaned packages…")
+
+        run_async(
+            lambda: self.autoremove_preview_worker(flow, dialog),
+            on_error=lambda error: self.window._worker_failed(
+                "autoremove check", error
+            ),
+            name="autoremove-preview",
+        )
+
+    def autoremove_preview_worker(self, flow, dialog):
+        success, packages, space_freed, raw_output, plan = get_apt_autoremove_preview()
+
+        GLib.idle_add(
+            self.on_autoremove_preview_finished,
+            flow,
+            dialog,
+            success,
+            packages,
+            space_freed,
+            raw_output,
+            plan,
+        )
+
+    def on_autoremove_preview_finished(
+        self, flow, dialog, success, packages, space_freed, raw_output, plan=None
+    ):
+        if not success:
+            self.window._finish_flow(flow, "failed")
+            self.window._close_flow_dialog(dialog, "failed", flow=flow)
+            self.window.show_message(
+                "Autoremove check failed",
+                describe_exit(None, raw_output, "Autoremove check"),
+                Gtk.MessageType.ERROR,
+            )
+            return False
+
+        # The preview's dialog is done, but the flow it belongs to waits
+        # for consent: the gate stays closed (release=False).
+        self.window._close_flow_dialog(dialog, "ok", release=False)
+
+        if not packages:
+            self.window.show_message(
+                "No orphaned packages",
+                "No orphaned APT dependencies were found.\n\n"
+                "Your system is already clean.",
+                Gtk.MessageType.INFO,
+            )
+            self.window._finish_flow(flow, "ok")
+            self.window._release_flow(flow)
+            return False
+
+        # Build confirmation dialog
+        lines = []
+        lines.append("The following orphaned packages will be removed:")
+        lines.append("")
+
+        for pkg in packages[:30]:
+            lines.append(f"• {pkg}")
+
+        if len(packages) > 30:
+            lines.append(f"• …and {len(packages) - 30} more")
+
+        if space_freed:
+            lines.append("")
+            lines.append(space_freed)
+
+        message = "\n".join(lines)
+
+        title = f"Remove {len(packages)} orphaned packages?"
+
+        def do_autoremove():
+            flow.start_running()
+            self._autoremove_cancel = CancelToken()
+            dialog = TaskProgressDialog(
+                self.window,
+                "Removing orphaned packages",
+                cancel_token=self._autoremove_cancel,
+                flow=flow,
+            )
+            self.window.coordinator.attach_dialog(dialog)
+            dialog.connect("closed", lambda *_args: self.window._release_flow(flow))
+            dialog.present(self.window)
+            dialog.set_status("Removing orphaned packages…")
+            run_async(
+                lambda: self.autoremove_worker(flow, dialog, plan),
+                on_error=lambda error: self.window._worker_failed(
+                    "autoremove", error
+                ),
+                name="autoremove",
+            )
+
+        def do_decline():
+            # Nothing has mutated the system: the flow ends right here.
+            self.window._finish_flow(flow, "cancelled")
+            self.window._release_flow(flow)
+
+        flow.ask_confirmation()
+        self.window._show_confirm_dialog(
+            title, message, "Remove", do_autoremove, on_decline=do_decline
+        )
+        return False
+
+    def autoremove_worker(self, flow, dialog, plan=None):
+        def output_callback(line):
+            if dialog is not None:
+                GLib.idle_add(
+                    dialog.append_output,
+                    line,
+                )
+
+        cancel = getattr(self.window, "_autoremove_cancel", None)
+        success, message = execute_apt_autoremove(
+            output_callback=output_callback,
+            plan=plan,
+            cancel=cancel.event if cancel is not None else None,
+        )
+
+        GLib.idle_add(
+            self.on_autoremove_finished,
+            flow,
+            dialog,
+            success,
+            message,
+            bool(cancel is not None and cancel.cancelled and not success),
+        )
+
+    def on_autoremove_finished(self, flow, dialog, success, message, cancelled=False):
+        if cancelled:
+            self.window._finish_flow(flow, "cancelled")
+        else:
+            self.window._finish_flow(flow, "ok" if success else "failed")
+        if dialog is not None:
+
+            if cancelled:
+                dialog.finish_cancelled(message)
+                self.window.reload()
+                # Kept open for review; the "closed" handler releases the
+                # gate.
+            elif success:
+                self.window._close_flow_dialog(dialog, "ok", flow=flow)
+                self.window.reload()
+                self.window.show_message(
+                    "Cleanup finished",
+                    "Orphaned packages were removed successfully.",
+                    Gtk.MessageType.INFO,
+                )
+            else:
+                dialog.finish_failure(message)
+                # Kept open for review; the "closed" handler releases the
+                # gate.
+        else:
+            self.window._release_flow(flow)
+
+        return False
+
+    # ------------------------------------------------------------
+    # Flatpak Unused Runtimes Cleanup
+    # ------------------------------------------------------------
+
+    def on_flatpak_cleanup_clicked(self, button=None):
+        if not shutil.which("flatpak"):
+            self.window.show_message(
+                "Flatpak not available",
+                "The flatpak command was not found on this system.",
+                Gtk.MessageType.WARNING,
+            )
+            return
+
+        # Show progress while checking
+        flow = self.window.begin_flow("Flatpak runtime check")
+        if flow is None:
+            return
+        dialog = TaskProgressDialog(
+            self.window, "Checking Flatpak runtimes"
+        )
+        self.window.coordinator.attach_dialog(dialog)
+        dialog.present(self.window)
+        dialog.set_status(
+            "Checking for unused Flatpak runtimes…"
+        )
+
+        run_async(
+            lambda: self.flatpak_cleanup_preview_worker(flow, dialog),
+            on_error=lambda error: self.window._worker_failed(
+                "Flatpak runtime check", error
+            ),
+            name="flatpak-cleanup-preview",
+        )
+
+    def flatpak_cleanup_preview_worker(self, flow, dialog):
+        success, preview_text, raw_output = get_flatpak_unused_preview()
+
+        GLib.idle_add(
+            self.on_flatpak_cleanup_preview_finished,
+            flow,
+            dialog,
+            success,
+            preview_text,
+            raw_output,
+        )
+
+    def on_flatpak_cleanup_preview_finished(
+        self, flow, dialog, success, preview_text, raw_output
+    ):
+        if not success:
+            self.window._finish_flow(flow, "failed")
+            self.window._close_flow_dialog(dialog, "failed", flow=flow)
+            self.window.show_message(
+                "Flatpak check failed",
+                describe_exit(None, raw_output, "Flatpak check"),
+                Gtk.MessageType.ERROR,
+            )
+            return False
+
+        # The preview's dialog is done, but the flow it belongs to waits
+        # for consent: the gate stays closed (release=False).
+        self.window._close_flow_dialog(dialog, "ok", release=False)
+
+        if not preview_text:
+            self.window.show_message(
+                "No unused runtimes",
+                "No unused Flatpak runtimes were found.",
+                Gtk.MessageType.INFO,
+            )
+            self.window._finish_flow(flow, "ok")
+            self.window._release_flow(flow)
+            return False
+
+        message = "Flatpak identified these unused runtimes for removal:\n\n" + preview_text
+
+        title = "Remove unused Flatpak runtimes?"
+
+        def do_cleanup():
+            flow.start_running()
+            dialog = TaskProgressDialog(
+                self.window, "Cleaning Flatpak runtimes"
+            )
+            self.window.coordinator.attach_dialog(dialog)
+            dialog.connect("closed", lambda *_args: self.window._release_flow(flow))
+            dialog.present(self.window)
+            dialog.set_status(
+                "Removing unused Flatpak runtimes…"
+            )
+            run_async(
+                lambda: self.flatpak_cleanup_worker(flow, dialog),
+                on_error=lambda error: self.window._worker_failed(
+                    "Flatpak cleanup", error
+                ),
+                name="flatpak-cleanup",
+            )
+
+        def do_decline():
+            # Nothing has mutated the system: the flow ends right here.
+            self.window._finish_flow(flow, "cancelled")
+            self.window._release_flow(flow)
+
+        flow.ask_confirmation()
+        self.window._show_confirm_dialog(
+            title, message, "Clean Up", do_cleanup, on_decline=do_decline
+        )
+        return False
+
+    def flatpak_cleanup_worker(self, flow, dialog):
+        def output_callback(line):
+            if dialog is not None:
+                GLib.idle_add(
+                    dialog.append_output,
+                    line,
+                )
+
+        success, message = execute_flatpak_unused_cleanup(
+            output_callback=output_callback,
+        )
+
+        GLib.idle_add(
+            self.on_flatpak_cleanup_finished,
+            flow,
+            dialog,
+            success,
+            message,
+        )
+
+    def on_flatpak_cleanup_finished(self, flow, dialog, success, message):
+        self.window._finish_flow(flow, "ok" if success else "failed")
+        if dialog is not None:
+
+            if success:
+                self.window._close_flow_dialog(dialog, "ok", flow=flow)
+                self.window.reload()
+                self.window.show_message(
+                    "Cleanup finished",
+                    "Unused Flatpak runtimes were removed successfully.",
+                    Gtk.MessageType.INFO,
+                )
+            else:
+                dialog.finish_failure(message)
+                # Kept open for review; the "closed" handler releases the
+                # gate.
         else:
             self.window._release_flow(flow)
 
