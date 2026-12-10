@@ -16,8 +16,8 @@ from .scanners import scan_all
 from .models import compare_debian_versions, mark_duplicate_apps
 from .app_item import AppItem
 from .ui.details_window import DetailsWindow
-from .ui.confirm_dialog import ConfirmPlanDialog
 from .ui.controllers.maintenance import MaintenanceController
+from .ui.controllers.removal import RemovalController
 from .ui.review_dialogs import FlatpakRefReviewDialog
 from .ui.progress_dialog import TaskProgressDialog
 from .ui.tasks import CancelToken, run_async
@@ -27,15 +27,10 @@ from .flow import FlowCoordinator, FlowState, InvalidTransition
 from . import __version__
 from .updater import check_for_update
 from .actions import (
-    CANCELLED_MESSAGE,
-    NOT_STARTED_MESSAGE,
     app_key,
-    execute_batch_removal,
-    prepare_apt_batch_preview,
     install_flatpak_ref_batch,
     check_available_updates,
     execute_available_updates,
-    get_removal_size_estimate,
 )
 from .managers.deb import install_deb_batch, review_deb_batch
 from .managers.appimage import install_appimage_batch
@@ -53,7 +48,6 @@ from .apt_metadata import enrich_apps_with_apt_metadata
 from .policy import (
     can_remove,
     is_blocked,
-    removal_risk_rows,
 )
 from .residual import (
     get_purge_backup_summaries,
@@ -209,6 +203,8 @@ class MainWindow(Adw.ApplicationWindow):
         # A-01: workflows leave window.py one controller at a time; the
         # leftover purge was the first seam (it owns its pending keys).
         self.maintenance = MaintenanceController(self)
+        # A-01 seam 3: the marked-batch removal workflow.
+        self.removal = RemovalController(self)
         # A refresh asked for while the gate was closed runs on release.
         self._pending_reload = False
         # Scan state for the coordinator observer: the refresh button is
@@ -5053,77 +5049,9 @@ class MainWindow(Adw.ApplicationWindow):
 
         return removed
 
-    # ------------------------------------------------------------
-    # APT batch preview
-    # ------------------------------------------------------------
-
-    def apt_batch_prepare_worker(self, flow, dialog, removable):
-        preview = prepare_apt_batch_preview(removable)
-
-        GLib.idle_add(
-            self.on_apt_batch_prepare_finished,
-            flow,
-            dialog,
-            removable,
-            preview,
-        )
-
-    def on_apt_batch_prepare_finished(self, flow, dialog, removable, preview):
-        # The prepare dialog's job is done either way; the confirm dialog
-        # (or the blocked message) takes over from here — so the gate
-        # stays closed (release=False).
-        self._close_flow_dialog(dialog, "ok", release=False)
-
-        if preview:
-            blocked_keys = preview.get("blocked_keys", set())
-
-            if blocked_keys:
-                removable = [
-                    app
-                    for app in removable
-                    if app_key(app) not in blocked_keys
-                ]
-
-            if preview.get("has_apt") and not preview.get("apt_ok"):
-                removable = [
-                    app
-                    for app in removable
-                    if getattr(app, "manager", "") != "APT"
-                ]
-
-        if not removable:
-            lines = []
-
-            if preview and preview.get("preview"):
-                lines.append(self._shorten_text(preview.get("preview")))
-
-            blocked = preview.get("blocked", []) if preview else []
-
-            if blocked:
-                lines.append("")
-                lines.append("Blocked/skipped APT apps:")
-                lines.append("")
-
-                for name, reason in blocked[:20]:
-                    lines.append(f"• {name}: {reason}")
-
-                if len(blocked) > 20:
-                    lines.append(f"• …and {len(blocked) - 20} more")
-
-            self.show_message(
-                "APT batch removal blocked",
-                "\n".join(lines) if lines else "APT batch removal was blocked.",
-                Gtk.MessageType.WARNING,
-            )
-            # Nothing ran: the flow ends here and the gate reopens.
-            self._finish_flow(flow, "cancelled")
-            self._release_flow(flow)
-
-            return False
-
-        self.show_batch_confirm(removable, preview, flow)
-
-        return False
+    def on_remove_marked_clicked(self, button=None):
+        """A-01: the batch-removal workflow lives in the controller."""
+        self.removal.on_remove_marked_clicked(button)
 
     def _shorten_text(self, text, limit=2500):
         if not text:
@@ -5136,314 +5064,6 @@ class MainWindow(Adw.ApplicationWindow):
 
         return text[:limit] + "\n…"
 
-    # ------------------------------------------------------------
-    # Batch removal
-    # ------------------------------------------------------------
-
-    def on_remove_marked_clicked(self, button=None):
-        # U5: accelerators are evaluated in the capture phase, so the
-        # keyboard shortcut must not fire while the user is editing text.
-        if self._focus_is_editable():
-            return
-        marked_entries = self.get_marked_entries()
-        removable = [app for app in marked_entries if can_remove(app)]
-
-        if not removable:
-            self.show_toast("No removable marked apps")
-            return
-
-        has_apt = any(
-            getattr(app, "manager", "") == "APT"
-            for app in removable
-        )
-
-        # One flow spans preview, consent and execution (CONCUR-1): the
-        # gate closes for the whole removal, not per dialog.
-        flow = self.begin_flow("removal")
-        if flow is None:
-            return
-
-        if has_apt:
-            dialog = TaskProgressDialog(
-                self, "Preparing removal"
-            )
-            self.coordinator.attach_dialog(dialog)
-            dialog.present(self)
-            dialog.set_status(
-                "Checking APT dependencies…"
-            )
-
-            run_async(
-                lambda: self.apt_batch_prepare_worker(flow, dialog, removable),
-                on_error=lambda error: self._worker_failed(
-                    "APT dependency check", error
-                ),
-                name="apt-prepare",
-            )
-        else:
-            self.show_batch_confirm(removable, None, flow)
-
-    def show_batch_confirm(self, removable, apt_preview, flow):
-        """U1: the batch confirmation is a scrollable plan dialog.
-
-        The dependency cascade ("also removed") is never truncated, the
-        buttons can never fall off-screen, and the disk estimate is computed
-        by a worker (U2) instead of blocking the GTK thread.
-        """
-        marked_entries = self.get_marked_entries()
-        skipped = [app for app in marked_entries if not can_remove(app)]
-
-        selected = [f"{app.name} ({getattr(app, 'manager', '')})" for app in removable]
-        if len(selected) > 50:
-            selected = [*selected[:50], f"…and {len(removable) - 50} more"]
-
-        # The full cascade, never truncated — this is the part that
-        # protects the user.
-        also_removed = None
-        if apt_preview:
-            also_removed = apt_preview.get("removed_packages") or None
-
-        warnings = list(apt_preview.get("warnings", [])) if apt_preview else []
-        if skipped:
-            warnings.append(
-                f"{len(skipped)} marked item(s) were skipped by the safety policy."
-            )
-        if apt_preview:
-            # Items apt's own preview refused never reach the plan. Name them
-            # and their reason instead of letting them vanish from the dialog.
-            for name, reason in apt_preview.get("blocked", []):
-                warnings.append(f"{name} was dropped from the plan: {reason}")
-
-        # Exact file paths for Manual/AppImage deletions.
-        files_to_delete = []
-        for app in removable:
-            if getattr(app, "manager", "") in {"Manual", "AppImage"}:
-                paths = getattr(app, "removal_paths", None) or []
-                if isinstance(paths, str):
-                    paths = paths.splitlines()
-                files_to_delete.extend(str(p) for p in paths)
-
-        # The policy's reason travels with each row, so the confirmation can
-        # explain a risk instead of only badging it.
-        risk_rows = removal_risk_rows(removable)
-
-        notes = []
-        if any(getattr(app, "manager", "") == "APT" for app in removable):
-            notes.append(
-                "Safety reminder: for APT changes, consider creating a "
-                "Timeshift or system snapshot before continuing."
-            )
-
-        # Purge choice as a proper child widget (U4), not an attribute
-        # bolted onto the dialog object.
-        extra_widget = None
-        has_apt = any(getattr(app, "manager", "") == "APT" for app in removable)
-        purge_holder = {}
-        if has_apt:
-            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-            purge_check = Gtk.CheckButton(
-                label="Purge APT configuration files (backup made as root first)"
-            )
-            purge_check.set_tooltip_text(
-                "The helper backs up dpkg-registered configuration files "
-                "before purging; if a file cannot be safely backed up, the "
-                "purge does not run. The backup is kept in your private "
-                "Appector state."
-            )
-            purge_note = Gtk.Label(
-                label=(
-                    "A copy is kept under your Appector state directory "
-                    "(purge-backups). If any affected configuration file "
-                    "cannot be safely copied, the purge is cancelled. This "
-                    "backup does not automatically restore files."
-                )
-            )
-            purge_note.set_xalign(0)
-            purge_note.set_wrap(True)
-            purge_note.add_css_class("dim-label")
-            box.append(purge_check)
-            box.append(purge_note)
-            extra_widget = box
-            purge_holder["check"] = purge_check
-
-        apt_package_ids = (
-            apt_preview.get("removed_packages", []) if apt_preview else []
-        )
-
-        def on_confirm():
-            confirmed["accepted"] = True
-            purge = bool(
-                purge_holder.get("check") and purge_holder["check"].get_active()
-            )
-            self.start_batch_removal(removable, purge, apt_preview, flow)
-
-        dialog = ConfirmPlanDialog(
-            self,
-            f"Remove {len(removable)} marked apps?",
-            heading=(
-                "Review the plan below. The list of additional packages is "
-                "complete — scroll it, and copy any part of it."
-            ),
-            selected=selected,
-            also_removed=also_removed,
-            files_to_delete=files_to_delete or None,
-            warnings=warnings or None,
-            risk_rows=risk_rows,
-            notes=notes or None,
-            confirm_label="Remove",
-            destructive=True,
-            on_confirm=on_confirm,
-            extra_widget=extra_widget,
-        )
-
-        # CONCUR-1: consent is a state of the flow, and declining it ends
-        # the flow. ``ConfirmPlanDialog`` closes itself *before* running
-        # the accept handler, so the verdict is read one idle turn later,
-        # when both paths (accept and decline) have had their say.
-        confirmed = {"accepted": False}
-
-        def on_dialog_closed(*_args):
-            GLib.idle_add(check_consent)
-
-        def check_consent():
-            if confirmed["accepted"]:
-                return False
-            # Declined (Escape, Cancel, or a click away): nothing ran.
-            self._finish_flow(flow, "cancelled")
-            self._release_flow(flow)
-            return False
-
-        dialog.connect("closed", on_dialog_closed)
-        flow.ask_confirmation()
-        # U2: the size estimate runs in a worker; the dialog starts with a
-        # spinner and a disabled confirm button until the estimate lands.
-        dialog.set_disk_estimate_async(
-            lambda: get_removal_size_estimate(
-                removable, apt_package_ids=apt_package_ids
-            )
-        )
-        dialog.present(self)
-
-    def start_batch_removal(self, removable, purge, apt_preview, flow):
-        """Continuation of the confirmed batch plan."""
-        # The remove controls went dark when the flow began; the
-        # coordinator observer keeps them dark until it releases.
-        flow.start_running()
-
-        self._batch_cancel = CancelToken()
-        dialog = TaskProgressDialog(
-            self,
-            "Removing apps",
-            cancel_token=self._batch_cancel,
-            flow=flow,
-        )
-        self.coordinator.attach_dialog(dialog)
-        dialog.present(self)
-        dialog.set_status("Preparing removal…")
-
-        apt_plan = apt_preview.get("plan") if apt_preview else None
-        # The dialog is captured in the closure (G-07): the worker never
-        # reads a shared attribute that a later flow could have replaced.
-        dialog.connect("closed", lambda *_args: self._release_flow(flow))
-        run_async(
-            lambda: self.batch_worker(flow, dialog, removable, purge, apt_plan),
-            on_error=lambda error: self._worker_failed("removal", error),
-            name="batch-removal",
-        )
-
-    def batch_worker(self, flow, dialog, apps, purge=False, apt_plan=None):
-        def progress_callback(current, total, message):
-            if dialog is not None:
-                line = f"[{current}/{total}] {message}"
-                GLib.idle_add(
-                    dialog.append_output,
-                    line,
-                )
-                GLib.idle_add(
-                    dialog.set_status,
-                    message,
-                )
-
-        results, summary = execute_batch_removal(
-            apps,
-            progress_callback=progress_callback,
-            purge=purge,
-            apt_plan=apt_plan,
-            cancel=self._batch_cancel.event,
-        )
-
-        GLib.idle_add(self.on_batch_finished, flow, dialog, results, summary)
-
-    def on_batch_finished(self, flow, dialog, results, summary):
-        for app, success, _message in results:
-            if success:
-                self.marked_keys.discard(app_key(app))
-
-        self.save_marked_keys()
-
-        success_count = sum(1 for _, success, _ in results if success)
-        failed_count = len(results) - success_count
-
-        lines = []
-
-        for app, success, message in results[:30]:
-            status = "OK" if success else "FAIL"
-            name = getattr(app, "name", "Unknown")
-            first_line = (message or "").splitlines()[0] if message else ""
-
-            lines.append(f"[{status}] {name}: {first_line}")
-
-        if len(results) > 30:
-            lines.append(f"…and {len(results) - 30} more")
-
-        detailed = "\n".join(lines)
-
-        if dialog is not None and detailed:
-            dialog.append_output("")
-            dialog.append_output(detailed)
-
-        stopped = self._batch_cancel.cancelled and any(
-            (message or "").startswith((CANCELLED_MESSAGE, NOT_STARTED_MESSAGE))
-            for _app, _success, message in results
-        )
-        if stopped and dialog is not None:
-            # Some items may have completed or failed before the stop took
-            # effect; the dialog says "Stopped", and the summary lists each
-            # state separately rather than calling a partial run cancelled.
-            self._finish_flow(flow, "cancelled", completed=success_count)
-            # The refresh runs only once the flow is terminal: a live
-            # flow's reload is deferred until the gate opens (CONCUR-1).
-            self.reload()
-            dialog.finish_cancelled(
-                summary, partial=success_count > 0
-            )
-            # The dialog stays open for review; the gate releases when the
-            # user closes it (the connect("closed") set up above).
-            return False
-
-        if failed_count == 0:
-            self._finish_flow(flow, "ok")
-            self.reload()
-            self._close_flow_dialog(
-                dialog,
-                "ok",
-                summary or "Removal completed successfully.",
-                flow=flow,
-            )
-
-            self.show_message(
-                "Removal finished",
-                summary if summary else "Removal completed successfully.",
-                Gtk.MessageType.INFO,
-            )
-        else:
-            self._finish_flow(flow, "failed")
-            self.reload()
-            if dialog is not None:
-                dialog.finish_failure(summary)
-                # Kept open for review; release happens on close.
-
-        return False
 
     # ------------------------------------------------------------
     # Message dialog helper

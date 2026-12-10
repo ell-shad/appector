@@ -13,6 +13,7 @@ from unittest.mock import patch
 from appector.actions import app_key, prepare_apt_batch_preview
 from appector.models import AppEntry
 from appector.policy import APT_MAX_REMOVALS
+from appector.result import apt_lock_busy_message
 
 
 def _apt(name, package_id=None, version="1.0"):
@@ -118,7 +119,12 @@ class SimulationFailureTests(unittest.TestCase):
             preview = prepare_apt_batch_preview(apps)
 
         self.assertFalse(preview["apt_ok"])
-        self.assertEqual(preview["preview"], "E: Could not open lock file")
+        # ASYNC-1: a lock complaint becomes the shared busy wording
+        # instead of raw apt output.
+        self.assertEqual(
+            preview["preview"],
+            apt_lock_busy_message("the APT simulation run"),
+        )
         self.assertEqual(
             [reason for _name, reason in preview["blocked"]],
             ["APT simulation failed.", "APT simulation failed."],
@@ -135,6 +141,25 @@ class SimulationFailureTests(unittest.TestCase):
 
         self.assertFalse(preview["apt_ok"])
         self.assertEqual(preview["preview"], "APT simulation failed.")
+
+    def test_failure_output_is_reduced_to_its_error_line(self):
+        """ASYNC-1: dialogs get the mapped sentence, never raw stderr."""
+        raw = (
+            "Reading package lists... Done\n"
+            "E: Unable to locate package frobnicator\n"
+            "second line must never reach the dialog\n"
+        )
+        with patch(
+            "appector.actions.simulate_apt_remove_multiple",
+            return_value=(False, raw, []),
+        ):
+            preview = prepare_apt_batch_preview([_apt("Nano", "nano")])
+
+        self.assertEqual(
+            preview["preview"],
+            "APT simulation failed: E: Unable to locate package frobnicator",
+        )
+        self.assertNotIn("second line", preview["preview"])
 
     def test_a_package_the_simulation_did_not_confirm_blocks_the_batch(self):
         apps = [_apt("Nano", "nano"), _apt("Vim", "vim")]

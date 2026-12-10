@@ -175,6 +175,17 @@ class MainWindowLifecycleTests(unittest.TestCase):
         message.assert_called_once()
         self.assertIn("scanner exploded", message.call_args.args[1])
 
+    def test_removal_workflow_lives_in_the_controller(self):
+        # A-01 seam 3: the window keeps only a delegate entry point, so
+        # the action handler and these tests have one stable call site.
+        self.assertIs(self.window.removal.window, self.window)
+        with patch.object(
+            self.window.removal, "on_remove_marked_clicked"
+        ) as handler:
+            self.window.on_remove_marked_clicked()
+
+        handler.assert_called_once()
+
     def test_search_debounce_applies_the_text_once(self):
         self.window.search_entry.set_text("vim")
 
@@ -483,19 +494,32 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
 
         patches = [
             patch("appector.window.run_async", side_effect=_inline),
-            patch("appector.ui.tasks.run_async", side_effect=_inline_estimate),
-            patch("appector.window.ConfirmPlanDialog", side_effect=_build_confirm),
-            patch("appector.window.TaskProgressDialog", side_effect=_build_progress),
             patch(
-                "appector.window.get_removal_size_estimate",
+                "appector.ui.controllers.removal.run_async",
+                side_effect=_inline,
+            ),
+            patch("appector.ui.tasks.run_async", side_effect=_inline_estimate),
+            patch(
+                "appector.ui.controllers.removal.ConfirmPlanDialog",
+                side_effect=_build_confirm,
+            ),
+            patch(
+                "appector.ui.controllers.removal.TaskProgressDialog",
+                side_effect=_build_progress,
+            ),
+            patch(
+                "appector.ui.controllers.removal.get_removal_size_estimate",
                 return_value=estimate,
             ),
-            patch("appector.window.execute_batch_removal", execution),
+            patch(
+                "appector.ui.controllers.removal.execute_batch_removal",
+                execution,
+            ),
         ]
         if prepare is not None:
             patches.append(
                 patch(
-                    "appector.window.prepare_apt_batch_preview",
+                    "appector.ui.controllers.removal.prepare_apt_batch_preview",
                     side_effect=prepare,
                 )
             )
