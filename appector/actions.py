@@ -559,7 +559,12 @@ def check_available_updates(interactive=True):
             count = len(updates) - before_count
             checks.append(("APT", count))
         else:
-            errors.append(f"APT: {output or 'Update check failed.'}")
+            # ASYNC-1: the results dialog renders this list; it gets the
+            # mapped sentence — lock wording, apt's E: line — never raw
+            # `apt list` output.
+            errors.append(
+                describe_exit(returncode, output, "APT update check")
+            )
     else:
         notes.append("APT is not available on this system.")
 
@@ -582,7 +587,15 @@ def check_available_updates(interactive=True):
                     env={**os.environ, "LC_ALL": "C"},
                 )
             except (OSError, subprocess.TimeoutExpired) as error:
-                errors.append(f"Flatpak ({scope.removeprefix('--')}): {error}")
+                errors.append(
+                    describe_exit(
+                        124
+                        if isinstance(error, subprocess.TimeoutExpired)
+                        else None,
+                        str(error),
+                        f"Flatpak update check ({scope.removeprefix('--')})",
+                    )
+                )
                 continue
             if result.returncode:
                 output = "\n".join(
@@ -591,8 +604,11 @@ def check_available_updates(interactive=True):
                     if item.strip()
                 )
                 errors.append(
-                    f"Flatpak ({scope.removeprefix('--')}): "
-                    f"{output or 'Update check failed.'}"
+                    describe_exit(
+                        result.returncode,
+                        output,
+                        f"Flatpak update check ({scope.removeprefix('--')})",
+                    )
                 )
             else:
                 successful_checks += 1
@@ -639,7 +655,9 @@ def check_available_updates(interactive=True):
                     for item in (result.stdout, result.stderr)
                     if item.strip()
                 )
-                errors.append(f"Snap: {output or 'Update check failed.'}")
+                errors.append(
+                    describe_exit(result.returncode, output, "Snap update check")
+                )
             else:
                 successful_checks += 1
                 before_count = len(updates)
@@ -657,7 +675,15 @@ def check_available_updates(interactive=True):
                     })
                 checks.append(("Snap", len(updates) - before_count))
         except (OSError, subprocess.TimeoutExpired) as error:
-            errors.append(f"Snap: {error}")
+            errors.append(
+                describe_exit(
+                    124
+                    if isinstance(error, subprocess.TimeoutExpired)
+                    else None,
+                    str(error),
+                    "Snap update check",
+                )
+            )
     else:
         notes.append("Snap is not available on this system.")
 
@@ -734,7 +760,11 @@ def prepare_available_updates(updates):
                 uses_apt=True,
             )
             if returncode != 0:
-                errors.append(f"APT: the upgrade simulation failed.\n{output}")
+                # ASYNC-1: the upgrade plan's error list is dialog-facing;
+                # the mapped sentence replaces raw simulation output.
+                errors.append(
+                    describe_exit(returncode, output, "APT upgrade simulation")
+                )
             else:
                 simulated_removed = _parse_apt_simulation_removed_packages(output)
                 upgrade_ok, upgrade_message = check_apt_upgrade_plan(
