@@ -13,6 +13,12 @@ from ._proc import (
     _run_command_raw,
     _run_command_stream,
 )
+# ASYNC-1: the shared exit-code/stderr mapping and lock wording live in
+# the GTK-free result module; imported here for the message sites below.
+from .result import (
+    apt_lock_busy_message,
+    is_apt_lock_busy,
+)
 from . import helper_client
 from .helper_client import HelperUnavailable
 from .paths import appimage_dir, legacy_appimage_dir
@@ -363,14 +369,8 @@ def apt_lists_age_days(lists_dir=None) -> float | None:
     return max(0.0, (time.time() - newest) / 86400.0)
 
 
-# APT prints one of these when another manager (unattended-upgrades, a
-# package manager, a manual apt run) holds the lists or dpkg lock.
-APT_LOCK_MARKERS = (
-    "could not get lock",
-    "could not open lock file",
-    "unable to acquire the dpkg",
-    "is another process using it",
-)
+# APT lock markers and the shared busy wording moved to result.py
+# (ASYNC-1): one mapping for every dialog that shows a command outcome.
 
 
 # UX-1: process names that mean another package manager is working.
@@ -436,19 +436,6 @@ def running_package_manager():
     return None
 
 
-def apt_lock_busy_message(label):
-    """The one wording used before and after authentication (UX-1)."""
-    return (
-        f"Another package manager is running right now ({label}). "
-        "Nothing was changed. Wait for it to finish, then retry."
-    )
-
-
-def _apt_lock_is_held(message):
-    lowered = (message or "").lower()
-    return any(marker in lowered for marker in APT_LOCK_MARKERS)
-
-
 def _refresh_apt_lists():
     """Ask the privileged helper to refresh the APT package lists.
 
@@ -484,7 +471,7 @@ def _refresh_apt_lists():
             "APT package lists; upgrade the Appector package to use fresh "
             "update data."
         )
-    if _apt_lock_is_held(result.message):
+    if is_apt_lock_busy(result.message):
         return False, apt_lock_busy_message("the APT lists lock is held")
     return False, f"Refreshing the APT package lists reported a failure: {first_line}"
 
@@ -1672,7 +1659,7 @@ def execute_apt_removal(app, purge=False, plan=None, cancel=None):
         if backup_note:
             message = f"{message}\n\n{backup_note}"
     else:
-        if _apt_lock_is_held(message):
+        if is_apt_lock_busy(message):
             message = apt_lock_busy_message("the dpkg lock was held")
         _log_action(f"APT_REMOVE_FAILED {key} error={message}")
         if backup_note:
@@ -2313,7 +2300,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
                     apt_message = result.message or (
                         "Removed." if result.ok else "APT removal failed."
                     )
-                    if not result.ok and _apt_lock_is_held(apt_message):
+                    if not result.ok and is_apt_lock_busy(apt_message):
                         apt_message = apt_lock_busy_message("the dpkg lock was held")
                     events_note = ""
                     for event in result.events:
