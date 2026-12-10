@@ -378,50 +378,44 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       - dialog builders into `appector/ui/`;
       - MainWindow as **composition root** (layout + signal wiring only), target ≲1,200 lines.
       - Extract selection/filter/persisted-mark state into an owned state module (R2).
-      *Progress (2026-12-10): **seams 1-6 landed — maintenance, removal, updates and
-      the whole install-files family (deb + flatpakref, R2's first four controller
-      families) are extracted.** Seam 1: the leftover-purge workflow (preview scan →
-      selection → simulation plan/consent → purge execution; nine methods) moved to
-      `appector/ui/controllers/maintenance.py` (`MaintenanceController`; reaches the
-      window only via `self.window`, owns its pending-mark keys). Seam 2: APT
-      autoremove and Flatpak unused-runtimes cleanup joined the same controller
-      (both menu entries wire to `self.maintenance`). Seam 3: the marked-batch
-      removal workflow (APT dependency preview, scrollable plan with purge choice,
-      execution with cancel token, results bookkeeping; seven methods) →
+      *Progress (2026-12-10): **seams 1-7 landed — maintenance, removal, updates, the
+      whole install-files family (deb + flatpakref) and flatpak installation are
+      extracted (seven controllers' worth of workflow).** Seam 1: the leftover-purge
+      workflow (preview scan → selection → simulation plan/consent → purge execution;
+      nine methods) → `appector/ui/controllers/maintenance.py`
+      (`MaintenanceController`; reaches the window only via `self.window`, owns its
+      pending-mark keys). Seam 2: APT autoremove and Flatpak unused-runtimes cleanup
+      joined the same controller (both menu entries wire to `self.maintenance`).
+      Seam 3: the marked-batch removal workflow (seven methods) →
       `appector/ui/controllers/removal.py` (`RemovalController`);
-      `window.py` keeps `on_remove_marked_clicked` as a one-line delegate so the
-      action handler and tests keep one stable entry point. Seam 4: the update
-      check (progress → structured APT/Flatpak/Snap report → results dialog with
-      per-item selection) and update installation (execution with cancel token,
-      outcome reporting; six methods) → `appector/ui/controllers/updates.py`
-      (`UpdatesController`); `window.py` keeps `on_check_updates_clicked` as a
-      one-line delegate for the `check-updates` window action and its signature
-      test. Seam 5: the deb/flatpakref/AppImage file-install batch (path hand-off,
-      deb review worker + per-package review dialog with consent, batch install
-      with progress dialog, outcome reporting; nine methods) →
-      `appector/ui/controllers/install_files.py` (`InstallFilesController`, which
-      also owns the staged flatpakref review state); `window.py` keeps
-      `on_install_clicked` (window action), `open_install_files` (app activation)
-      and `start_install_files_batch` (drop handler, lifecycle tests) as one-line
-      delegates, and the flatpak dialog's AppImage confirmation calls the
-      controller directly. Seam 6: flatpakref browsing (file chooser → installer
-      dialog paths) and the flatpak app-id batch install (the dialog's
-      `on_browse`/batch callbacks now route straight to the controller, no
-      delegates needed; the orphan "Flatpak .flatpakref batch installation"
-      section header moved with its methods) join the same controller.
-      `window.py` 6,344 → **4,280 lines** (−2,064); twenty-eight dead imports
-      dropped along the way; the Flatpak functions import from `managers.flatpak`
+      `window.py` keeps `on_remove_marked_clicked` as a one-line delegate.
+      Seam 4: the update check + update installation (six methods) →
+      `appector/ui/controllers/updates.py` (`UpdatesController`); `window.py` keeps
+      `on_check_updates_clicked` as a one-line delegate for the window action and
+      its signature test. Seam 5: the deb/flatpakref/AppImage file-install batch
+      (nine methods) → `appector/ui/controllers/install_files.py`
+      (`InstallFilesController`, which also owns the staged flatpakref review
+      state); `window.py` keeps `on_install_clicked`, `open_install_files` and
+      `start_install_files_batch` as one-line delegates. Seam 6: flatpakref
+      browsing + the flatpak app-id batch join the same controller (the dialog's
+      `on_browse`/batch callbacks route straight to it — no delegates; the orphan
+      batch section header moved with its methods). Seam 7: flatpak source
+      installation + Add-Flathub remote (six methods, two regions) →
+      `appector/ui/controllers/flatpak_install.py` (`FlatpakInstallController`);
+      the install dialog's response handler routes its three call sites directly to
+      the controller. `window.py` 6,344 → **4,130 lines** (−2,214); thirty-one dead
+      imports dropped along the way (the window no longer builds any
+      `TaskProgressDialog`); the Flatpak functions import from `managers.flatpak`
       directly (A-03 direction); the shared `_shorten_text` and
-      `_classify_install_paths` helpers stay (the flatpak install dialog still
-      uses them).
+      `_classify_install_paths` helpers stay (the install dialog still uses them).
       Tests first — `tests/test_maintenance_controller.py` (14 executed GUI cases
-      on a shared `MainWindowHarness`), the five `_removal_workflow` cases and the
-      two `_install_workflow` cases in `tests/test_ui_lifecycle.py` re-pointed at
-      their controller modules, a new flatpakref app-id batch GUI case, plus
-      delegate/ownership cases for removal, updates and file-install.
-      **Not visually verified** (headless env; executed under Xvfb). Next seams:
-      the flatpak install-execution + Add-Flathub-remote regions, dialog builders →
-      `appector/ui/`, selection/filter/mark state.*
+      on a shared `MainWindowHarness`), the `_removal_workflow` and
+      `_install_workflow` families in `tests/test_ui_lifecycle.py` re-pointed at
+      their controller modules, new GUI cases for the flatpakref app-id batch and
+      the flatpak source install, plus delegate/ownership cases for removal,
+      updates and file-install. **Not visually verified** (headless env; executed
+      under Xvfb). Next seams: the install-dialog handlers + dialog builders →
+      `appector/ui/`, then selection/filter/mark state.*
 - [ ] **ASYNC-1** — one background primitive (single `run_in_thread(cb)` posting via
       `GLib.idle_add`; ban bare `threading.Thread` in UI code) + one result type
       `OpResult { status: ok|failed|cancelled|drift, message, details, exit_code }` +
