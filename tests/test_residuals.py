@@ -369,15 +369,11 @@ class SignalSignatureTests(unittest.TestCase):
             "on_close_request": ("widget",),
             "on_selection_changed": ("widget",),
             "on_filter_items_changed": ("widget",),
-            "on_sorter_changed": ("widget", "pspec"),
             "on_activate": ("widget", "position"),
             "on_reload_clicked": ("button",),
             "on_check_updates_clicked": ("button",),
             "on_view_mode_toggled": ("button", "mode"),
-            "on_marked_only_toggled": ("button",),
-            "on_duplicates_only_toggled": ("button",),
             "on_scope_toggled": ("button", "scope"),
-            "on_search_changed": ("entry",),
         }
         values = {
             "widget": object(),
@@ -399,20 +395,30 @@ class SignalSignatureTests(unittest.TestCase):
                     object(), *(values[kind] for kind in extras)
                 )
 
-        # A-01: the install dialog's handlers moved to their controller,
-        # but the dialog still connects them the same way, so the
-        # signature guarantee must hold there too.
+        # A-01: handlers connected to widget signals moved to their
+        # controllers, but the dialog still connects them the same way,
+        # so the signature guarantee must hold there too.
+        from appector.ui.controllers.filtering import FilteringController
         from appector.ui.controllers.install_dialog import InstallDialogController
 
         controller_handlers = {
-            "on_flatpak_batch_text_changed": ("buffer", "dialog"),
+            InstallDialogController: {
+                "on_flatpak_batch_text_changed": ("buffer", "dialog"),
+            },
+            FilteringController: {
+                "on_search_changed": ("entry",),
+                "on_marked_only_toggled": ("button",),
+                "on_duplicates_only_toggled": ("button",),
+                "on_sorter_changed": ("widget", "pspec"),
+            },
         }
-        for name, extras in controller_handlers.items():
-            with self.subTest(handler=name):
-                handler = getattr(InstallDialogController, name)
-                inspect.signature(handler).bind(
-                    object(), *(values[kind] for kind in extras)
-                )
+        for cls, class_handlers in controller_handlers.items():
+            for name, extras in class_handlers.items():
+                with self.subTest(handler=name):
+                    handler = getattr(cls, name)
+                    inspect.signature(handler).bind(
+                        object(), *(values[kind] for kind in extras)
+                    )
 
 
 class _SignalStub:
@@ -587,10 +593,13 @@ class ScopeFilterTests(unittest.TestCase):
         stub.show_advanced_apps = True
         stub.hide_basic_apps = False
         stub.show_leftovers = True
-        stub.filter_func = window_module.MainWindow.filter_func.__get__(stub)
-        stub._is_advanced_item = (
-            window_module.MainWindow._is_advanced_item.__get__(stub)
-        )
+        # A-01: the predicate moved to its controller; the stub is the
+        # controller's window, so window-owned state reads still work.
+        from appector.ui.controllers.filtering import FilteringController
+
+        stub.filtering = FilteringController(stub)
+        stub.filter_func = stub.filtering.filter_func
+        stub._is_advanced_item = stub.filtering._is_advanced_item
         stub._entry_hidden_by_advanced_options = (
             window_module.MainWindow._entry_hidden_by_advanced_options.__get__(stub)
         )

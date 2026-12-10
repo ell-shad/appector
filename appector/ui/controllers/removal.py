@@ -119,7 +119,7 @@ class RemovalController:
     def on_remove_marked_clicked(self, button=None):
         # U5: accelerators are evaluated in the capture phase, so the
         # keyboard shortcut must not fire while the user is editing text.
-        if self.window._focus_is_editable():
+        if self.window.filtering._focus_is_editable():
             return
         marked_entries = self.window.get_marked_entries()
         removable = [app for app in marked_entries if can_remove(app)]

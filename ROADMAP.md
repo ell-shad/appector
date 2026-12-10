@@ -378,10 +378,10 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       - dialog builders into `appector/ui/`;
       - MainWindow as **composition root** (layout + signal wiring only), target ≲1,200 lines.
       - Extract selection/filter/persisted-mark state into an owned state module (R2).
-      *Progress (2026-12-10): **seams 1-8 landed — maintenance, removal, updates, the
-      whole install-files family (deb + flatpakref), flatpak installation and the
-      install dialog itself are extracted (eight controllers' worth of workflow).**
-      Seam 1: the leftover-purge
+      *Progress (2026-12-10): **seams 1-9 landed — maintenance, removal, updates, the
+      whole install-files family (deb + flatpakref), flatpak installation, the
+      install dialog and now the list's filtering + sorting are extracted (seven
+      controller modules, nine seams).** Seam 1: the leftover-purge
       workflow (preview scan → selection → simulation plan/consent → purge execution;
       nine methods) → `appector/ui/controllers/maintenance.py`
       (`MaintenanceController`; reaches the window only via `self.window`, owns its
@@ -413,18 +413,34 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       `window.py` keeps no delegate (its seven external call sites reroute straight
       to `self.install_dialog`), and the `on_flatpak_batch_text_changed`
       signature pin in `tests/test_residuals.py` moved with the handler to the
-      controller class. `window.py` 6,344 → **3,664 lines** (−2,680); thirty-four
-      dead imports dropped along the way (the window no longer builds any
+      controller class. Seam 9:
+      filtering + sorting — the list predicate `filter_func` (scope / marked-only /
+      duplicates / manager chips / search text), `_is_advanced_item`, the focus
+      helper the bulk-marking actions consult, the debounced search handler, the
+      three filter toggles, the manager chip counts and the sorter hook (nine
+      methods) → `appector/ui/controllers/filtering.py` (`FilteringController`);
+      the window keeps the filter *state* (`search_text`, `marked_only`,
+      `duplicates_only`, `active_manager_filters`, the debounce id) and wires its
+      widgets straight to `self.filtering` — twelve call sites rerouted (the
+      `CustomFilter`/sorter/search/toggle/chip connections, the bulk-marking
+      `filter_func` + `_focus_is_editable` calls, the scope region's
+      `_is_advanced_item`, and `removal.py`'s focus check); the residuals handler
+      pin became a class→handlers map so both controllers' GTK signatures stay
+      covered, and `ScopeFilterTests`' stub now hosts the controller.
+      `window.py` 6,344 → **3,560 lines** (−2,784); thirty-four dead imports
+      dropped along the way (the window no longer builds any
       `TaskProgressDialog`); the Flatpak functions import from `managers.flatpak`
       directly (A-03 direction); the shared `_shorten_text` helper stays.
       Tests first — `tests/test_maintenance_controller.py` (14 executed GUI cases
       on a shared `MainWindowHarness`), the `_removal_workflow` and
       `_install_workflow` families in `tests/test_ui_lifecycle.py` re-pointed at
       their controller modules, new GUI cases for the flatpakref app-id batch, the
-      flatpak source install and the install-dialog controller, plus
-      delegate/ownership cases for removal, updates and file-install. **Not
-      visually verified** (headless env; executed under Xvfb). Next seams:
-      selection/filter/mark state, then the remaining dialog builders →
+      flatpak source install, the install-dialog controller and the filtering
+      controller, plus delegate/ownership cases for removal, updates and
+      file-install. **Not visually verified** (headless env; executed under
+      Xvfb). Next seams: selection state, then mark persistence / marking /
+      bulk marking, then the scope-filter region (which keeps the
+      `on_remove_marked_clicked` delegate), then the remaining dialog builders →
       `appector/ui/`.*
 - [ ] **ASYNC-1** — one background primitive (single `run_in_thread(cb)` posting via
       `GLib.idle_add`; ban bare `threading.Thread` in UI code) + one result type
