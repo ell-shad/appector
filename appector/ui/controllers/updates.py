@@ -1,6 +1,6 @@
 """The update-check and update-installation workflows (A-01 extraction).
 
-The window used to spread these workflows over five methods: the update
+The window used to spread these workflows over six methods: the update
 check (progress dialog → structured APT/Flatpak/Snap report → the
 results dialog with its per-item selection), the execution of the
 selected updates with its cancel token, and the outcome reporting. It

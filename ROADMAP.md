@@ -378,8 +378,8 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       - dialog builders into `appector/ui/`;
       - MainWindow as **composition root** (layout + signal wiring only), target ≲1,200 lines.
       - Extract selection/filter/persisted-mark state into an owned state module (R2).
-      *Progress (2026-12-10): **seams 1-3 landed — maintenance and removal (R2's
-      first two families) are extracted.** Seam 1: the leftover-purge workflow
+      *Progress (2026-12-10): **seams 1-4 landed — maintenance, removal and updates
+      (R2's first three families) are extracted.** Seam 1: the leftover-purge workflow
       (preview scan → selection → simulation plan/consent → purge execution; nine
       methods) moved to `appector/ui/controllers/maintenance.py`
       (`MaintenanceController`; reaches the window only via `self.window`, owns its
@@ -389,16 +389,22 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       plan with purge choice, execution with cancel token, results bookkeeping;
       seven methods) → `appector/ui/controllers/removal.py` (`RemovalController`);
       `window.py` keeps `on_remove_marked_clicked` as a one-line delegate so the
-      action handler and tests keep one stable entry point. `window.py` 6,344 →
-      **5,115 lines** (−1,229); eighteen dead imports dropped along the way; the
-      Flatpak functions import from `managers.flatpak` directly (A-03 direction);
-      the shared `_shorten_text` helper stays (the install flow still uses it).
+      action handler and tests keep one stable entry point. Seam 4: the update
+      check (progress → structured APT/Flatpak/Snap report → results dialog with
+      per-item selection) and update installation (execution with cancel token,
+      outcome reporting; six methods) → `appector/ui/controllers/updates.py`
+      (`UpdatesController`); `window.py` keeps `on_check_updates_clicked` as a
+      one-line delegate for the `check-updates` window action and its signature
+      test. `window.py` 6,344 → **4,864 lines** (−1,480); twenty dead imports
+      dropped along the way; the Flatpak functions import from `managers.flatpak`
+      directly (A-03 direction); the shared `_shorten_text` helper stays (the
+      install flow still uses it).
       Tests first — `tests/test_maintenance_controller.py` (14 executed GUI cases
       on a shared `MainWindowHarness`), the five existing `_removal_workflow`
       cases in `tests/test_ui_lifecycle.py` re-pointed at the controller module,
-      plus a delegate/ownership case. **Not visually verified** (headless env;
-      executed under Xvfb). Next seams: updates, .deb/flatpakref flows, dialog
-      builders → `appector/ui/`, selection/filter/mark state.*
+      plus delegate/ownership cases for removal and updates. **Not visually
+      verified** (headless env; executed under Xvfb). Next seams: .deb/flatpakref
+      flows, dialog builders → `appector/ui/`, selection/filter/mark state.*
 - [ ] **ASYNC-1** — one background primitive (single `run_in_thread(cb)` posting via
       `GLib.idle_add`; ban bare `threading.Thread` in UI code) + one result type
       `OpResult { status: ok|failed|cancelled|drift, message, details, exit_code }` +
@@ -414,16 +420,24 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       one `run_in_thread(cb)` primitive — it already threads + marshals via
       `GLib.idle_add`; no bare `threading.Thread` exists in UI code (the threads in
       `helper.py`/`helper_client.py` are the helper protocol, not UI). Raw-stderr
-      dialog sites migrated so far: leftover preview, autoremove preview, Flatpak
-      check (all via `describe_exit` at the UI boundary) and the APT
-      batch-simulation failure inside `actions.prepare_apt_batch_preview` (mapped
-      at the source: a lock complaint becomes the shared busy wording, `E:` lines
-      are quoted, everything else degrades) — paired with the A-01 maintenance and
-      removal seams. 21 mapping tests in `tests/test_op_result.py` +
-      `tests/test_apt_preview.py`. **Remaining:** migrate the other
-      `returncode != 0` message sites and the Flatpak update-check error lists in
-      `actions.py` onto `describe_exit` as the updates workflow is extracted; then
-      tick.*
+      sites migrated so far, all via `describe_exit`: at the UI boundary (leftover
+      preview, autoremove preview, Flatpak check) and at the source inside
+      `actions.py` — the APT batch-simulation failure
+      (`prepare_apt_batch_preview`), the six update-check error lists
+      (`check_available_updates`: APT/Flatpak/Snap non-zero exits → mapped error
+      lines, timeouts → canonical wording, plus the APT upgrade-simulation error
+      in `prepare_available_updates`), the single-app preview failure
+      (`prepare_apt_removal`) and the blocked-autoremove message
+      (`execute_apt_autoremove`). A lock complaint becomes the shared busy
+      wording, `E:`/`error:` lines are quoted as the reason, everything else
+      degrades — paired with the A-01 maintenance, removal and updates seams.
+      31 mapping tests across `tests/test_op_result.py`,
+      `tests/test_apt_preview.py`, `tests/test_update_check_errors.py` and
+      `tests/test_gates.py`. **Remaining:** the two success-path diagnostic tails
+      under curated headers (`prepare_apt_removal` / `prepare_apt_batch_preview`
+      "did not confirm" blocks append the *successful* `apt -s` plan as evidence —
+      decide at tick time whether they stay or get truncated) and a final audit
+      that no `execute_*` message still interpolates command output; then tick.*
 - [x] **A-03** — finish ADR-0002: callers import `appector.managers.flatpak` directly; move
       .deb review/install → `managers/deb.py`, AppImage → `managers/appimage.py`.
       `actions.py` dropped from ~3260 to ~2290 lines; the shared Trash helper lives in
