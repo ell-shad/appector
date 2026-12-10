@@ -1413,6 +1413,28 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             "clearing marked-only must show the item again",
         )
 
+    def test_selection_bookkeeping_lives_in_its_own_controller(self):
+        # A-01 seam 10: selection counts + UI updates are owned by
+        # SelectionController; the window keeps get_selected_items as
+        # the pinned entry point for tests and action handlers.
+        self.assertIs(self.window.selection_ui.window, self.window)
+        self.assertFalse(
+            hasattr(type(self.window), "update_selection_ui"),
+            "selection UI bookkeeping still sits on the window",
+        )
+        self.assertFalse(
+            hasattr(type(self.window), "on_selection_changed"),
+            "the selection-changed handler still sits on the window",
+        )
+
+        # The pinned delegate reaches the controller.
+        self.assertEqual(self.window.get_selected_items(), [])
+
+        # And the controller updates the window-owned UI from it.
+        self.window.selection_ui.update_selection_ui()
+        self.assertEqual(self.window.selected_count, 0)
+        self.assertFalse(self.window._selection_ui_pending)
+
     @staticmethod
     def _report(dialog):
         buffer_ = dialog._buffer
