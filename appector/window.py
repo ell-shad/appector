@@ -33,7 +33,6 @@ from .managers.flatpak import (
     add_flathub_remote,
     extract_flathub_app_id,
     flathub_remote_exists,
-    install_flatpak_app_id_batch,
     install_flatpak_source,
     parse_flatpak_app_inputs,
 )
@@ -1205,7 +1204,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         dialog = build_install_dialog(
             self,
-            on_browse=self.on_flatpakref_browse_clicked,
+            on_browse=self.install_files.on_flatpakref_browse_clicked,
             on_response=self.on_flatpak_install_response,
             on_mode_changed=self.on_flatpak_install_mode_changed,
             on_state_changed=self.on_flatpak_install_state_changed,
@@ -1567,7 +1566,7 @@ class MainWindow(Adw.ApplicationWindow):
                         return
 
                     dialog.destroy()
-                    self.start_flatpak_app_id_batch_install(
+                    self.install_files.start_flatpak_app_id_batch_install(
                         batch_ids,
                         user_install,
                     )
@@ -1720,122 +1719,6 @@ class MainWindow(Adw.ApplicationWindow):
         return False
 
     # ------------------------------------------------------------
-    # Flatpakref browsing
-    # ------------------------------------------------------------
-
-    def on_flatpakref_browse_clicked(self, button, dialog):
-        if hasattr(Gtk, "FileDialog"):
-            file_dialog = Gtk.FileDialog.new()
-            file_dialog.set_title("Select installation files")
-
-            installer_filter = Gtk.FileFilter()
-            installer_filter.set_name(
-                "Installable files (*.deb, *.flatpakref, *.AppImage)"
-            )
-            installer_filter.add_pattern("*.deb")
-            installer_filter.add_pattern("*.flatpakref")
-            installer_filter.add_pattern("*.AppImage")
-            installer_filter.add_pattern("*.appimage")
-
-            all_filter = Gtk.FileFilter()
-            all_filter.set_name("All files")
-            all_filter.add_pattern("*")
-
-            filters = Gio.ListStore.new(Gtk.FileFilter)
-            filters.append(installer_filter)
-            filters.append(all_filter)
-
-            file_dialog.set_filters(filters)
-
-            if hasattr(file_dialog, "open_multiple"):
-                def callback(fd, result):
-                    try:
-                        files_model = fd.open_multiple_finish(result)
-                    except GLib.Error as error:
-                        # U6: cancelling the file chooser is not an error.
-                        if error.domain == "gtk-dialog-error-quark" and error.code in (
-                            0,
-                            1,
-                        ):
-                            return
-                        return
-                    except Exception:
-                        return
-
-                    paths = []
-
-                    if files_model:
-                        for i in range(files_model.get_n_items()):
-                            file = files_model.get_item(i)
-
-                            if file:
-                                path = file.get_path()
-
-                                if path:
-                                    paths.append(path)
-
-                    if paths:
-                        self._set_installer_dialog_paths(dialog, paths)
-                        dialog.mode_ref_button.set_active(True)
-
-                dialog._file_dialog_callback = callback
-                file_dialog.open_multiple(self, None, callback)
-                return
-
-        # Fallback for older GTK file chooser
-        chooser = Gtk.FileChooserDialog(
-            transient_for=self,
-            modal=True,
-            action=Gtk.FileChooserAction.OPEN,
-        )
-
-        chooser.set_property("title", "Select installation files")
-        chooser.set_select_multiple(True)
-
-        chooser.add_button("Cancel", Gtk.ResponseType.CANCEL)
-        chooser.add_button("Open", Gtk.ResponseType.OK)
-
-        installer_filter = Gtk.FileFilter()
-        installer_filter.set_name(
-            "Installable files (*.deb, *.flatpakref, *.AppImage)"
-        )
-        installer_filter.add_pattern("*.deb")
-        installer_filter.add_pattern("*.flatpakref")
-        installer_filter.add_pattern("*.AppImage")
-        installer_filter.add_pattern("*.appimage")
-
-        chooser.add_filter(installer_filter)
-
-        chooser.connect(
-            "response",
-            self.on_flatpakref_chooser_response,
-            dialog,
-        )
-
-        chooser.present()
-
-    def on_flatpakref_chooser_response(self, chooser, response, dialog):
-        if response == Gtk.ResponseType.OK:
-            files = chooser.get_files()
-            paths = []
-
-            if files:
-                for i in range(files.get_n_items()):
-                    file = files.get_item(i)
-
-                    if file:
-                        path = file.get_path()
-
-                        if path:
-                            paths.append(path)
-
-            if paths:
-                self._set_installer_dialog_paths(dialog, paths)
-                dialog.mode_ref_button.set_active(True)
-
-        chooser.destroy()
-
-    # ------------------------------------------------------------
     # Flatpak installation execution
     # ------------------------------------------------------------
 
@@ -1924,88 +1807,6 @@ class MainWindow(Adw.ApplicationWindow):
             self._release_flow(flow)
 
         return False
-
-    def start_flatpak_app_id_batch_install(self, app_ids, user_install):
-        flow = self.begin_flow("Flatpak installation")
-        if flow is None:
-            return
-        # Consent: the user picked these apps in the install dialog.
-        flow.ask_confirmation()
-        flow.start_running()
-        dialog = TaskProgressDialog(
-            self,
-            "Installing Flatpak apps",
-        )
-        self.coordinator.attach_dialog(dialog)
-        dialog.connect("closed", lambda *_args: self._release_flow(flow))
-        dialog.present(self)
-        dialog.set_status(
-            f"Installing {len(app_ids)} Flatpak app(s)…"
-        )
-
-        run_async(
-            lambda: self.flatpak_app_id_batch_install_worker(
-                flow, dialog, app_ids, user_install
-            ),
-            on_error=lambda error: self._worker_failed(
-                "Flatpak installation", error
-            ),
-            name="flatpak-batch",
-        )
-
-    def flatpak_app_id_batch_install_worker(
-        self, flow, dialog, app_ids, user_install
-    ):
-        def output_callback(line):
-            if dialog is not None:
-                GLib.idle_add(
-                    dialog.append_output,
-                    line,
-                )
-
-        success, message, success_count = install_flatpak_app_id_batch(
-            app_ids,
-            user_install,
-            output_callback=output_callback,
-        )
-        GLib.idle_add(
-            self.on_flatpak_app_id_batch_install_finished,
-            flow,
-            dialog,
-            success,
-            message,
-            success_count,
-        )
-
-    def on_flatpak_app_id_batch_install_finished(
-        self, flow, dialog, success, message, _success_count
-    ):
-        self._finish_flow(flow, "ok" if success else "failed")
-        if dialog is not None:
-            self.reload()
-
-            if success:
-                # Finish first: close() is refused while the dialog still
-                # blocks closing, so a bare close() would leave the dialog
-                # on screen for good (and hold the gate with it).
-                self._close_flow_dialog(dialog, "ok", "Installation finished.", flow=flow)
-                self.show_message(
-                    "Installation finished",
-                    message,
-                    Gtk.MessageType.INFO,
-                )
-            else:
-                dialog.finish_failure(message)
-                # Kept open for review; the "closed" handler releases the
-                # gate.
-        else:
-            self._release_flow(flow)
-
-        return False
-
-    # ------------------------------------------------------------
-    # Flatpak .flatpakref batch installation
-    # ------------------------------------------------------------
 
     # ------------------------------------------------------------
     # Actions for context menu
