@@ -19,6 +19,7 @@ from unittest.mock import Mock, patch
 
 from appector.actions import app_key
 from appector.models import AppEntry
+from appector.result import apt_lock_busy_message
 
 try:
     import gi
@@ -76,8 +77,9 @@ def _leftover(package_id, name=None):
     )
 
 
-@unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
-class MaintenanceControllerTests(unittest.TestCase):
+class MainWindowHarness(unittest.TestCase):
+    """Shared window/flow harness: temp state, mocked scans, inline async."""
+
     def setUp(self):
         state_home = tempfile.TemporaryDirectory()
         self.addCleanup(state_home.cleanup)
@@ -127,6 +129,8 @@ class MaintenanceControllerTests(unittest.TestCase):
             patch.object(maintenance, "list_purge_backups", return_value=[]),
         )
 
+@unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
+class MaintenanceControllerTests(MainWindowHarness):
     def test_entry_runs_the_preview_and_reports_no_leftovers(self):
         scan, details, estimate, backups = self._preview_patches([])
         with scan, details, estimate, backups, patch.object(
@@ -263,6 +267,169 @@ class MaintenanceControllerTests(unittest.TestCase):
 
     def test_window_owns_the_controller(self):
         self.assertIs(self.controller.window, self.window)
+
+
+@unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
+class CleanupFlowsControllerTests(MainWindowHarness):
+    """Seam 2: autoremove and Flatpak runtime cleanup join the controller.
+
+    Subclassing reuses the window/flow harness; each test drives one
+    preview outcome and, where it reaches consent, the accept/decline
+    verdict through the real flow gate.
+    """
+
+    def _which(self, path):
+        # CI images may not ship flatpak; the check is shutil.which only.
+        return patch.object(
+            maintenance, "shutil", Mock(which=Mock(return_value=path))
+        )
+
+    def test_autoremove_preview_without_packages_reports_clean(self):
+        with self._which("/usr/bin/apt-get"), patch.object(
+            maintenance, "get_apt_autoremove_preview",
+            return_value=(True, [], "", "", None),
+        ), patch.object(self.window, "show_message") as message:
+            self.controller.on_autoremove_clicked()
+            self.assertTrue(
+                _wait_until(lambda: message.called), "no result shown"
+            )
+
+        self.assertEqual(message.call_args.args[0], "No orphaned packages")
+        self.assertFalse(self.window.coordinator.busy)
+
+    def test_autoremove_failure_maps_raw_output_to_busy_wording(self):
+        raw = (
+            "E: Could not get lock /var/lib/dpkg/lock-frontend (apt)\n"
+            "noise line must never reach the dialog\n"
+        )
+        with self._which("/usr/bin/apt-get"), patch.object(
+            maintenance, "get_apt_autoremove_preview",
+            return_value=(False, [], "", raw, None),
+        ), patch.object(self.window, "show_message") as message:
+            self.controller.on_autoremove_clicked()
+            self.assertTrue(
+                _wait_until(lambda: message.called), "no failure shown"
+            )
+
+        title, text = message.call_args.args[0], message.call_args.args[1]
+        self.assertEqual(title, "Autoremove check failed")
+        self.assertEqual(
+            text, apt_lock_busy_message("the Autoremove check run")
+        )
+        self.assertNotIn("noise line", text)
+        self.assertFalse(self.window.coordinator.busy)
+
+    def test_autoremove_decline_after_preview_releases_the_gate(self):
+        with self._which("/usr/bin/apt-get"), patch.object(
+            maintenance, "get_apt_autoremove_preview",
+            return_value=(True, ["leaf-a", "leaf-b"], "10 MB freed", "", None),
+        ), patch.object(self.window, "_show_confirm_dialog") as confirm:
+            self.controller.on_autoremove_clicked()
+            self.assertTrue(
+                _wait_until(lambda: confirm.called), "no consent dialog"
+            )
+
+        title, message, label = confirm.call_args.args[:3]
+        self.assertEqual(title, "Remove 2 orphaned packages?")
+        self.assertEqual(label, "Remove")
+        self.assertIn("leaf-a", message)
+        self.assertIn("10 MB freed", message)
+        # The preview dialog closed with release=False: consent decides.
+        self.assertTrue(self.window.coordinator.busy)
+
+        confirm.call_args.kwargs["on_decline"]()
+        self.assertFalse(self.window.coordinator.busy)
+
+    def test_autoremove_accept_runs_the_removal_and_reports_success(self):
+        with self._which("/usr/bin/apt-get"), patch.object(
+            maintenance, "get_apt_autoremove_preview",
+            return_value=(True, ["leaf-a"], "", "", None),
+        ), patch.object(self.window, "_show_confirm_dialog") as confirm, \
+                patch.object(
+                    maintenance, "execute_apt_autoremove",
+                    return_value=(True, "Removed 1 package"),
+                ) as execute, patch.object(
+                    self.window, "reload"
+                ) as reload_, patch.object(
+                    self.window, "show_message"
+                ) as message:
+            self.controller.on_autoremove_clicked()
+            self.assertTrue(
+                _wait_until(lambda: confirm.called), "no consent dialog"
+            )
+            confirm.call_args.args[3]()
+            self.assertTrue(
+                _wait_until(lambda: message.called), "no result shown"
+            )
+
+        execute.assert_called_once()
+        self.assertEqual(
+            self.async_mock.call_args.kwargs.get("name"), "autoremove"
+        )
+        reload_.assert_called_once()
+        self.assertEqual(message.call_args.args[0], "Cleanup finished")
+
+    def test_flatpak_preview_without_runtimes_reports_clean(self):
+        with self._which("/usr/bin/flatpak"), patch.object(
+            maintenance, "get_flatpak_unused_preview",
+            return_value=(True, "", ""),
+        ), patch.object(self.window, "show_message") as message:
+            self.controller.on_flatpak_cleanup_clicked()
+            self.assertTrue(
+                _wait_until(lambda: message.called), "no result shown"
+            )
+
+        self.assertEqual(message.call_args.args[0], "No unused runtimes")
+        self.assertFalse(self.window.coordinator.busy)
+
+    def test_flatpak_check_failure_maps_raw_output(self):
+        raw = "error: command failed\nsecond line must not appear"
+        with self._which("/usr/bin/flatpak"), patch.object(
+            maintenance, "get_flatpak_unused_preview",
+            return_value=(False, "", raw),
+        ), patch.object(self.window, "show_message") as message:
+            self.controller.on_flatpak_cleanup_clicked()
+            self.assertTrue(
+                _wait_until(lambda: message.called), "no failure shown"
+            )
+
+        title, text = message.call_args.args[0], message.call_args.args[1]
+        self.assertEqual(title, "Flatpak check failed")
+        self.assertIn("command failed", text)
+        self.assertNotIn("second line", text)
+        self.assertFalse(self.window.coordinator.busy)
+
+    def test_flatpak_cleanup_accept_runs_the_cleanup(self):
+        with self._which("/usr/bin/flatpak"), patch.object(
+            maintenance, "get_flatpak_unused_preview",
+            return_value=(True, "org.foo.Bar", ""),
+        ), patch.object(self.window, "_show_confirm_dialog") as confirm, \
+                patch.object(
+                    maintenance, "execute_flatpak_unused_cleanup",
+                    return_value=(True, "Removed 1 runtime"),
+                ) as execute, patch.object(
+                    self.window, "reload"
+                ) as reload_, patch.object(
+                    self.window, "show_message"
+                ) as message:
+            self.controller.on_flatpak_cleanup_clicked()
+            self.assertTrue(
+                _wait_until(lambda: confirm.called), "no consent dialog"
+            )
+            title, _body, label = confirm.call_args.args[:3]
+            self.assertEqual(title, "Remove unused Flatpak runtimes?")
+            self.assertEqual(label, "Clean Up")
+            confirm.call_args.args[3]()
+            self.assertTrue(
+                _wait_until(lambda: message.called), "no result shown"
+            )
+
+        execute.assert_called_once()
+        self.assertEqual(
+            self.async_mock.call_args.kwargs.get("name"), "flatpak-cleanup"
+        )
+        reload_.assert_called_once()
+        self.assertEqual(message.call_args.args[0], "Cleanup finished")
 
 
 if __name__ == "__main__":

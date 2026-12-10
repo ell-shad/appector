@@ -378,19 +378,24 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       - dialog builders into `appector/ui/`;
       - MainWindow as **composition root** (layout + signal wiring only), target ≲1,200 lines.
       - Extract selection/filter/persisted-mark state into an owned state module (R2).
-      *Progress (2026-12-10): **seam 1 landed** — the leftover-purge workflow (preview scan →
-      selection → simulation plan/consent → purge execution; nine methods in two distant
-      regions) moved to `appector/ui/controllers/maintenance.py`
+      *Progress (2026-12-10): **seams 1+2 landed — the whole maintenance family is
+      extracted.** Seam 1: the leftover-purge workflow (preview scan → selection →
+      simulation plan/consent → purge execution; nine methods in two distant regions)
+      moved to `appector/ui/controllers/maintenance.py`
       (`MaintenanceController`; reaches the window only via `self.window`, owns its
-      pending-mark keys). `window.py` 6,344 → **5,822 lines** (−529), six dead imports
-      dropped, one line of menu wiring remains. Tests first:
-      `tests/test_maintenance_controller.py` — 7 executed GUI cases (preview success,
-      ASYNC-1 mapped failure, selector routing, single-entry shortcut, purge success
-      clearing marks with the gate held for the summary, purge failure keeping marks,
-      controller ownership). **Not visually verified** (headless env; executed under
-      Xvfb). Next seams in R2 order: autoremove + Flatpak cleanup (rest of
-      maintenance), then removal, updates, .deb/flatpakref flows, dialog builders →
-      `appector/ui/`, selection/filter/mark state.*
+      pending-mark keys). Seam 2: APT autoremove (preview → consent → execution with
+      cancel token) and Flatpak unused-runtimes cleanup (preview → consent →
+      execution) joined the same controller; both menu entries wire to
+      `self.maintenance`. `window.py` 6,344 → **5,495 lines** (−849); eleven dead
+      imports dropped along the way; the Flatpak functions import from
+      `managers.flatpak` directly (A-03 direction). Tests first —
+      `tests/test_maintenance_controller.py`: 14 executed GUI cases (preview
+      success/failure per workflow, selector routing, consent decline releasing the
+      gate, accept running the real worker chain, purge mark bookkeeping, ownership)
+      on a shared `MainWindowHarness`. **Not visually verified** (headless env;
+      executed under Xvfb). Next seams in R2 order: removal, updates,
+      .deb/flatpakref flows, dialog builders → `appector/ui/`,
+      selection/filter/mark state.*
 - [ ] **ASYNC-1** — one background primitive (single `run_in_thread(cb)` posting via
       `GLib.idle_add`; ban bare `threading.Thread` in UI code) + one result type
       `OpResult { status: ok|failed|cancelled|drift, message, details, exit_code }` +
@@ -405,12 +410,14 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       `actions.py` (public names re-exported). `ui/tasks.run_async` is adopted as the
       one `run_in_thread(cb)` primitive — it already threads + marshals via
       `GLib.idle_add`; no bare `threading.Thread` exists in UI code (the threads in
-      `helper.py`/`helper_client.py` are the helper protocol, not UI). First
-      raw-stderr dialog site migrated (leftover preview, paired with the A-01 seam).
-      19 mapping tests in `tests/test_op_result.py`. **Remaining:** migrate the ~15
-      `returncode != 0` message sites and the Flatpak update-check error lists in
-      `actions.py` onto `describe_exit` as the removal/updates workflows are
-      extracted; then tick.*
+      `helper.py`/`helper_client.py` are the helper protocol, not UI). Raw-stderr
+      dialog sites migrated so far: leftover preview, autoremove preview, Flatpak
+      check — an apt lock complaint now becomes the shared busy wording and
+      command noise is reduced to its first error line, paired with the A-01
+      maintenance seams. 19 mapping tests in `tests/test_op_result.py`.
+      **Remaining:** migrate the remaining `returncode != 0` message sites and the
+      Flatpak update-check error lists in `actions.py` onto `describe_exit` as the
+      removal/updates workflows are extracted; then tick.*
 - [x] **A-03** — finish ADR-0002: callers import `appector.managers.flatpak` directly; move
       .deb review/install → `managers/deb.py`, AppImage → `managers/appimage.py`.
       `actions.py` dropped from ~3260 to ~2290 lines; the shared Trash helper lives in
