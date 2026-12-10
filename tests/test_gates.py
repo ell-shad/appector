@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 from appector import actions, plans, policy
 from appector.plans import Plan
+from appector.result import apt_lock_busy_message
 
 
 def _app(manager="APT", package_id="demo-pkg", **extra):
@@ -149,6 +150,29 @@ class AutoremovePlanTests(unittest.TestCase):
             success, message = actions.execute_apt_autoremove(plan=plan)
         self.assertFalse(success)
         self.assertIn("surprise", message)
+
+    def test_autoremove_simulation_failure_is_mapped_not_appended(self):
+        """ASYNC-1: the blocked-autoremove message never carries raw apt output."""
+        plan = Plan(action="autoremove", removed_preview=["leaf-a"])
+        raw_output = (
+            "E: Could not get lock /var/lib/dpkg/lock-frontend (apt)\n"
+            "noise line must never reach the dialog\n"
+        )
+        with (
+            patch("appector.actions._run_command_raw") as raw,
+            patch("appector.actions._log_action"),
+            patch(
+                "appector.actions.shutil.which",
+                return_value="/usr/bin/apt-get",
+            ),
+        ):
+            raw.return_value = (100, raw_output)
+            success, message = actions.execute_apt_autoremove(plan=plan)
+        self.assertFalse(success)
+        self.assertEqual(
+            message, apt_lock_busy_message("the Autoremove simulation run")
+        )
+        self.assertNotIn("noise line", message)
 
 
 class UpgradeRemovesNothingTests(unittest.TestCase):
