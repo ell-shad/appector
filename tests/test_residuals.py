@@ -367,7 +367,6 @@ class SignalSignatureTests(unittest.TestCase):
             # name: (arguments GTK appends after `self`)
             "_on_map_once": ("widget",),
             "on_close_request": ("widget",),
-            "on_selection_changed": ("widget",),
             "on_filter_items_changed": ("widget",),
             "on_activate": ("widget", "position"),
             "on_reload_clicked": ("button",),
@@ -400,6 +399,7 @@ class SignalSignatureTests(unittest.TestCase):
         # so the signature guarantee must hold there too.
         from appector.ui.controllers.filtering import FilteringController
         from appector.ui.controllers.install_dialog import InstallDialogController
+        from appector.ui.controllers.selection import SelectionController
 
         controller_handlers = {
             InstallDialogController: {
@@ -410,6 +410,9 @@ class SignalSignatureTests(unittest.TestCase):
                 "on_marked_only_toggled": ("button",),
                 "on_duplicates_only_toggled": ("button",),
                 "on_sorter_changed": ("widget", "pspec"),
+            },
+            SelectionController: {
+                "on_selection_changed": ("widget",),
             },
         }
         for cls, class_handlers in controller_handlers.items():
