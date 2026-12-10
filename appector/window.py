@@ -21,6 +21,7 @@ from .ui.controllers.updates import UpdatesController
 from .ui.controllers.install_files import InstallFilesController
 from .ui.controllers.flatpak_install import FlatpakInstallController
 from .ui.controllers.install_dialog import InstallDialogController
+from .ui.controllers.filtering import FilteringController
 from .ui.tasks import run_async
 from .ui.sensitivity import sensitivity_state
 from .ui.icons import IconPixbufCache
@@ -201,6 +202,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.flatpak_install = FlatpakInstallController(self)
         # A-01 seam 8: the install dialog's wiring + handlers.
         self.install_dialog = InstallDialogController(self)
+        # A-01 seam 9: the list's filtering + sorting handlers.
+        self.filtering = FilteringController(self)
         # A refresh asked for while the gate was closed runs on release.
         self._pending_reload = False
         # Scan state for the coordinator observer: the refresh button is
@@ -344,7 +347,7 @@ class MainWindow(Adw.ApplicationWindow):
         # Data model & Column View (Unchanged)
         # ------------------------------------------------------------
         self.list_store = Gio.ListStore(item_type=AppItem)
-        self.custom_filter = Gtk.CustomFilter.new(self.filter_func)
+        self.custom_filter = Gtk.CustomFilter.new(self.filtering.filter_func)
         self.filter_model = Gtk.FilterListModel.new(self.list_store, self.custom_filter)
         self.sort_model = Gtk.SortListModel.new(self.filter_model)
         self.selection = Gtk.MultiSelection.new(self.sort_model)
@@ -361,7 +364,7 @@ class MainWindow(Adw.ApplicationWindow):
         except AttributeError:
             pass
         self.column_view.connect("activate", self.on_activate)
-        self.column_view.connect("notify::sorter", self.on_sorter_changed)
+        self.column_view.connect("notify::sorter", self.filtering.on_sorter_changed)
         self.column_view.set_hexpand(True)
         self.column_view.set_vexpand(True)
 
@@ -1652,7 +1655,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.search_entry.set_hexpand(True)
         self.search_entry.set_placeholder_text("Search apps")
         _set_accessible_label(self.search_entry, "Search installed apps")
-        self.search_entry.connect("search-changed", self.on_search_changed)
+        self.search_entry.connect("search-changed", self.filtering.on_search_changed)
         content_box.append(self.search_entry)
 
         # 2. FILTER
@@ -1666,14 +1669,14 @@ class MainWindow(Adw.ApplicationWindow):
         self.marked_only_toggle.set_tooltip_text(
             "Show only apps marked for removal"
         )
-        self.marked_only_toggle.connect("toggled", self.on_marked_only_toggled)
+        self.marked_only_toggle.connect("toggled", self.filtering.on_marked_only_toggled)
         filter_box.append(self.marked_only_toggle)
 
         self.duplicates_only_toggle = Gtk.ToggleButton(label="Duplicates only")
         self.duplicates_only_toggle.set_tooltip_text(
             "Show only apps installed more than once"
         )
-        self.duplicates_only_toggle.connect("toggled", self.on_duplicates_only_toggled)
+        self.duplicates_only_toggle.connect("toggled", self.filtering.on_duplicates_only_toggled)
         filter_box.append(self.duplicates_only_toggle)
 
         # One scope selector replaces the previous pair of independent
@@ -1727,7 +1730,7 @@ class MainWindow(Adw.ApplicationWindow):
         for manager in ("APT", "Snap", "Flatpak", "AppImage", "Manual", "Leftover"):
             chip = Gtk.ToggleButton(label=f"{manager} (0)")
             chip.set_tooltip_text(f"Show only {manager} items")
-            chip.connect("toggled", self.on_manager_filter_toggled, manager)
+            chip.connect("toggled", self.filtering.on_manager_filter_toggled, manager)
             self.manager_filter_buttons[manager] = chip
             manager_box.append(chip)
 
@@ -2706,113 +2709,6 @@ class MainWindow(Adw.ApplicationWindow):
         image.set_from_icon_name(icon)
 
     # ------------------------------------------------------------
-    # Filtering
-    # ------------------------------------------------------------
-    def _is_advanced_item(self, item):
-        """Leftovers and non-GUI entries are 'system' items for filtering."""
-        return (
-            getattr(item, "manager", "") == "Leftover"
-            or not getattr(item, "is_gui_app", True)
-        )
-
-    def filter_func(self, item, user_data=None):
-        if not isinstance(item, AppItem):
-            return False
-
-        scope = getattr(self, "scope", "all")
-        is_advanced = self._is_advanced_item(item)
-
-        if scope == "apps" and is_advanced:
-            return False
-        if scope == "system" and not is_advanced:
-            return False
-
-        if self.marked_only and not getattr(item, "marked", False):
-            return False
-
-        if self.duplicates_only and not getattr(item, "is_duplicate", False):
-            return False
-
-        # U9: manager filter chips (APT / Snap / Flatpak / AppImage /
-        # Manual / Leftover). An empty selection shows every manager.
-        active_managers = getattr(self, "active_manager_filters", None)
-        if active_managers:
-            if str(getattr(item, "manager", "")) not in active_managers:
-                return False
-
-        if self.search_text:
-            haystack = f"{item.name} {item.source} {item.manager} {item.package_id}".lower()
-            if self.search_text.lower() not in haystack:
-                return False
-
-        return True
-
-    def _focus_is_editable(self):
-        """True when keyboard focus sits in a text entry (U5)."""
-        try:
-            focus = self.get_focus()
-        except Exception:
-            return False
-        try:
-            return isinstance(focus, Gtk.Editable)
-        except Exception:
-            return False
-
-    def on_search_changed(self, entry):
-        """U8: debounce the refilter so typing stays smooth on long lists."""
-        self.search_text = entry.get_text().strip()
-
-        pending = getattr(self, "_search_debounce_id", None)
-        if pending is not None:
-            GLib.source_remove(pending)
-
-        def apply_filter():
-            self._search_debounce_id = None
-            self.custom_filter.changed(Gtk.FilterChange.DIFFERENT)
-            return False
-
-        self._search_debounce_id = GLib.timeout_add(250, apply_filter)
-
-    def on_marked_only_toggled(self, button):
-        self.marked_only = button.get_active()
-        self.custom_filter.changed(Gtk.FilterChange.DIFFERENT)
-
-    def on_duplicates_only_toggled(self, button):
-        self.duplicates_only = button.get_active()
-        self.custom_filter.changed(Gtk.FilterChange.DIFFERENT)
-
-    def on_manager_filter_toggled(self, button, manager):
-        """U9: a manager chip filters the list to that package source."""
-        if button.get_active():
-            self.active_manager_filters.add(manager)
-        else:
-            self.active_manager_filters.discard(manager)
-        self.custom_filter.changed(Gtk.FilterChange.DIFFERENT)
-        self.update_empty_state()
-
-    def refresh_manager_chip_counts(self):
-        """U9: keep the chip labels in sync with the scanned list."""
-        counts = {}
-        for app in getattr(self, "current_apps", []):
-            manager = str(getattr(app, "manager", "") or "?")
-            counts[manager] = counts.get(manager, 0) + 1
-        for manager, chip in getattr(
-            self, "manager_filter_buttons", {}
-        ).items():
-            try:
-                chip.set_label(f"{manager} ({counts.get(manager, 0)})")
-                chip.set_sensitive(counts.get(manager, 0) > 0)
-            except Exception:
-                continue
-
-    # ------------------------------------------------------------
-    # Sorting
-    # ------------------------------------------------------------
-
-    def on_sorter_changed(self, column_view, param):
-        self.sort_model.set_sorter(column_view.get_sorter())
-
-    # ------------------------------------------------------------
     # Details
     # ------------------------------------------------------------
 
@@ -3149,7 +3045,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.window_title.set_subtitle(f"{len(apps)} apps detected")
         self.reload_button.set_sensitive(True)
         self._update_scan_banner()
-        self.refresh_manager_chip_counts()
+        self.filtering.refresh_manager_chip_counts()
         if flow is not None:
             self._release_flow(flow)
         return False
@@ -3466,7 +3362,7 @@ class MainWindow(Adw.ApplicationWindow):
             except Exception:
                 continue
 
-            if item and self.filter_func(item):
+            if item and self.filtering.filter_func(item):
                 items.append(item)
 
         return items
@@ -3483,7 +3379,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.clear_all_marks()
 
     def mark_all_visible(self):
-        if self._focus_is_editable():
+        if self.filtering._focus_is_editable():
             return
         visible_items = [
             item for item in self.get_visible_items()
@@ -3513,7 +3409,7 @@ class MainWindow(Adw.ApplicationWindow):
 
     def unmark_all_visible(self):
         """Clear the mark on every visible entry (G-05)."""
-        if self._focus_is_editable():
+        if self.filtering._focus_is_editable():
             return
 
         visible_items = self.get_visible_items()
@@ -3569,7 +3465,7 @@ class MainWindow(Adw.ApplicationWindow):
         Mirrors the scope branch of `filter_func` exactly, so marks are only
         cleared for entries that actually disappear from the list.
         """
-        is_advanced = self._is_advanced_item(app)
+        is_advanced = self.filtering._is_advanced_item(app)
         scope = getattr(self, "scope", "all")
 
         if scope == "apps":

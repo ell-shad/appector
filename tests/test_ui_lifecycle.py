@@ -1369,6 +1369,50 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
         build.assert_called_once()
         build.return_value.present.assert_called_once()
 
+    def test_filtering_lives_in_its_own_controller(self):
+        # A-01 seam 9: the filtering + sorting state and handlers are
+        # owned by FilteringController; the window wires its widgets
+        # to it.
+        self.assertIs(self.window.filtering.window, self.window)
+        self.assertFalse(
+            hasattr(type(self.window), "filter_func"),
+            "the list predicate still sits on the window",
+        )
+        self.assertFalse(
+            hasattr(type(self.window), "on_sorter_changed"),
+            "the sorter handler still sits on the window",
+        )
+
+        # The toggle drives the window-owned state through the controller…
+        button = Mock()
+        button.get_active.return_value = True
+        self.window.filtering.on_marked_only_toggled(button)
+        self.assertTrue(self.window.marked_only)
+
+        # …and the predicate decides visibility from that state.
+        from appector.app_item import AppItem
+        from appector.models import AppEntry
+
+        item = AppItem(
+            AppEntry(
+                name="x",
+                manager="APT",
+                source="s",
+                package_id="p",
+                is_gui_app=True,
+            )
+        )
+        self.assertFalse(
+            self.window.filtering.filter_func(item),
+            "marked-only must hide an unmarked item",
+        )
+        button.get_active.return_value = False
+        self.window.filtering.on_marked_only_toggled(button)
+        self.assertTrue(
+            self.window.filtering.filter_func(item),
+            "clearing marked-only must show the item again",
+        )
+
     @staticmethod
     def _report(dialog):
         buffer_ = dialog._buffer
