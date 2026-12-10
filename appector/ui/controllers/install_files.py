@@ -1,0 +1,459 @@
+"""The file-install batch workflow: .deb review → install (A-01 extraction).
+
+The window used to spread this workflow over nine methods in the
+".deb installation" region: path classification hand-off, the deb
+review worker and its per-package review dialog (consent), the batch
+install with its progress dialog, and the outcome reporting. It lives
+here now (R2 of the Phase 5 plan) and reaches the window only through
+``self.window`` for the shared services: the flow gate, dialogs,
+confirm helper, path classification, reload.
+
+The window keeps ``on_install_clicked`` (window action),``open_install_files`` (app activation / file association) and
+``start_install_files_batch`` (drop handler, lifecycle tests) as
+one-line delegates; the flatpak dialog's AppImage confirmation calls
+the controller directly.
+"""
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+
+import shutil
+from pathlib import Path
+
+from gi.repository import GLib, Gtk
+
+from ...actions import install_flatpak_ref_batch
+from ...flow import FlowState
+from ...managers.appimage import install_appimage_batch
+from ...managers.deb import install_deb_batch, review_deb_batch
+from ..progress_dialog import TaskProgressDialog
+from ..review_dialogs import FlatpakRefReviewDialog
+from ..tasks import run_async
+
+
+class InstallFilesController:
+    """The deb/flatpakref/AppImage file-install batch, owned end to end."""
+
+    def __init__(self, window):
+        self.window = window
+        # Staged flatpakref review state, carried from the review step
+        # to the batch worker (cleared once consumed).
+        self._flatpakref_review = None
+        self._flatpakref_staged = None
+        self._flatpakref_reviewed_fields = None
+
+
+    # ------------------------------------------------------------
+    # .deb installation
+    # ------------------------------------------------------------
+
+    # ------------------------------------------------------------
+    # .deb batch installation
+    # ------------------------------------------------------------
+
+    def on_install_clicked(self, button=None, initial_paths=None):
+        self.window.show_install_dialog(button, initial_paths)
+
+    def open_install_files(self, paths):
+        """Open the install dialog for files passed via CLI / file association."""
+        paths = [str(path) for path in (paths or []) if str(path or "").strip()]
+        if not paths:
+            return
+
+        deb_paths, flatpakref_paths, appimage_paths, unsupported = (
+            self.window._classify_install_paths(paths)
+        )
+        supported = deb_paths + flatpakref_paths + appimage_paths
+
+        if unsupported:
+            self.window.show_message(
+                "Unsupported files",
+                (
+                    "Only .deb packages, .flatpakref files, and .AppImage "
+                    "files can be opened with Appector:\n\n"
+                    + "\n".join(unsupported)
+                ),
+                Gtk.MessageType.WARNING,
+            )
+
+        if supported:
+            self.window.show_install_dialog(initial_paths=supported)
+
+
+    def start_install_files_batch(
+        self,
+        deb_paths,
+        flatpakref_paths,
+        appimage_paths=None,
+        user_install=True,
+        delete_source=False,
+        deb_review=None,
+        flow=None,
+    ):
+        appimage_paths = appimage_paths or []
+        file_count = len(deb_paths) + len(flatpakref_paths) + len(appimage_paths)
+        if flow is None:
+            # A fresh flow: choosing these files was the consent step.
+            flow = self.window.begin_flow("installation")
+            if flow is None:
+                return
+            flow.ask_confirmation()
+            flow.start_running()
+        elif not flow.terminal and flow.state is FlowState.AWAITING_CONFIRMATION:
+            # Continuation of the deb-review flow: consent was recorded
+            # when the user pressed Install on the review dialog.
+            flow.start_running()
+        dialog = TaskProgressDialog(
+            self.window,
+            "Installing apps",
+        )
+        self.window.coordinator.attach_dialog(dialog)
+        dialog.connect("closed", lambda *_args: self.window._release_flow(flow))
+        dialog.present(self.window)
+        dialog.set_status(
+            f"Installing {file_count} package file(s)…"
+        )
+
+        run_async(
+            lambda: self.install_files_batch_worker(
+                flow,
+                dialog,
+                deb_paths,
+                flatpakref_paths,
+                appimage_paths,
+                user_install,
+                delete_source,
+                deb_review,
+            ),
+            on_error=lambda error: self.window._worker_failed(
+                "installation", error
+            ),
+            name="install-batch",
+        )
+
+    def _confirm_appimage_install(
+        self,
+        deb_paths,
+        flatpakref_paths,
+        appimage_paths,
+        user_install,
+        delete_source,
+    ):
+        def start_install():
+            if deb_paths:
+                self.start_deb_install_review(
+                    deb_paths,
+                    flatpakref_paths,
+                    appimage_paths,
+                    user_install,
+                    delete_source,
+                )
+            else:
+                self.start_install_files_batch(
+                    deb_paths,
+                    flatpakref_paths,
+                    appimage_paths,
+                    user_install,
+                    delete_source,
+                )
+
+        if flatpakref_paths:
+            from ...managers.flatpak import FlatpakRefReview
+
+            try:
+                review = FlatpakRefReview(flatpakref_paths)
+            except ValueError as error:
+                self.window.show_message(
+                    "Flatpak references cannot be installed",
+                    str(error),
+                    Gtk.MessageType.ERROR,
+                )
+                return
+
+            review_texts = review.texts
+            reviewed_fields = review.fields_by_path
+            self._flatpakref_review = review
+            self._flatpakref_staged = review.entries
+            self._flatpakref_reviewed_fields = reviewed_fields
+            dialog = FlatpakRefReviewDialog(
+                self.window,
+                review_texts,
+                on_install=start_install,
+            )
+            dialog.present(self.window)
+            return
+
+        if not appimage_paths:
+            start_install()
+            return
+
+        warning = (
+            "AppImages are executable programs and are not sandboxed by Appector. "
+            "Only install files from publishers you trust. The app will copy each "
+            "AppImage into your user applications folder and create a launcher; it "
+            "will not run the AppImage during installation. Its name is inferred from "
+            "the file name and it will use a generic icon. Some AppImages require "
+            "FUSE support to launch."
+        )
+        if delete_source:
+            warning += (
+                "\n\nAfter successful installation, selected source files will be "
+                "moved to Trash (not permanently deleted); the managed AppImage "
+                "copies will remain."
+            )
+        self.window._show_confirm_dialog(
+            "Review AppImage installation",
+            warning,
+            "Continue",
+            start_install,
+        )
+
+    def start_deb_install_review(
+        self,
+        deb_paths,
+        flatpakref_paths,
+        appimage_paths,
+        user_install,
+        delete_source,
+    ):
+        flow = self.window.begin_flow("deb install")
+        if flow is None:
+            return
+        dialog = TaskProgressDialog(
+            self.window,
+            "Reviewing Debian packages",
+        )
+        self.window.coordinator.attach_dialog(dialog)
+        dialog.present(self.window)
+        dialog.set_status(
+            "Inspecting package metadata and simulating the APT transaction…"
+        )
+
+        run_async(
+            lambda: self.deb_install_review_worker(
+                flow,
+                dialog,
+                deb_paths,
+                flatpakref_paths,
+                appimage_paths,
+                user_install,
+                delete_source,
+            ),
+            on_error=lambda error: self.window._worker_failed(
+                "package review", error
+            ),
+            name="deb-review",
+        )
+
+    def deb_install_review_worker(
+        self,
+        flow,
+        dialog,
+        deb_paths,
+        flatpakref_paths,
+        appimage_paths,
+        user_install,
+        delete_source,
+    ):
+        review, error = review_deb_batch(deb_paths)
+        GLib.idle_add(
+            self.on_deb_install_review_ready,
+            flow,
+            dialog,
+            review,
+            error,
+            flatpakref_paths,
+            appimage_paths,
+            user_install,
+            delete_source,
+        )
+
+    def on_deb_install_review_ready(
+        self,
+        flow,
+        dialog,
+        review,
+        error,
+        flatpakref_paths,
+        appimage_paths,
+        user_install,
+        delete_source,
+    ):
+        # The prepare dialog's job is done; the review dialog takes over
+        # the flow, so the gate stays closed (release=False).
+        self.window._close_flow_dialog(dialog, "ok", release=False)
+
+        if review is None:
+            self.window._finish_flow(flow, "failed")
+            self.window._release_flow(flow)
+            self.window.show_message(
+                "Could not review Debian package",
+                error,
+                Gtk.MessageType.ERROR,
+            )
+            return False
+
+        # U10/F13: the structured review dialog shows per-package facts
+        # (metadata, maintainer scripts, setuid files, /etc/apt paths,
+        # systemd units) instead of a text dump.
+        from ..review_dialogs import DebReviewDialog
+
+        confirmed = {"accepted": False}
+
+        def on_install():
+            confirmed["accepted"] = True
+            self.start_install_files_batch(
+                review.staged_paths,
+                flatpakref_paths,
+                appimage_paths,
+                user_install,
+                delete_source,
+                review,
+                flow=flow,
+            )
+
+        def check_consent(*_args):
+            # The dialog closes itself *before* running the install
+            # handler, so the verdict is read one idle turn later.
+            if confirmed["accepted"]:
+                return False
+            # Declined: nothing ran, the flow ends and the gate reopens.
+            self.window._finish_flow(flow, "cancelled")
+            self.window._release_flow(flow)
+            return False
+
+        review_dialog = DebReviewDialog(
+            self.window,
+            review,
+            on_install=on_install,
+            delete_source=delete_source,
+        )
+        review_dialog.connect(
+            "closed", lambda *_args: GLib.idle_add(check_consent)
+        )
+        flow.ask_confirmation()
+        review_dialog.present(self.window)
+        return False
+
+    def install_files_batch_worker(
+        self,
+        flow,
+        dialog,
+        deb_paths,
+        flatpakref_paths,
+        appimage_paths,
+        user_install,
+        delete_source,
+        deb_review=None,
+    ):
+        def output_callback(line):
+            if dialog is not None:
+                GLib.idle_add(
+                    dialog.append_output,
+                    line,
+                )
+
+        results = []
+        success_count = 0
+        total_count = len(deb_paths) + len(flatpakref_paths) + len(appimage_paths)
+
+        if deb_paths:
+            if not shutil.which("apt-get"):
+                results.append("DEB packages:\nAPT is not available.")
+            else:
+                success, message = install_deb_batch(
+                    deb_paths,
+                    output_callback=output_callback,
+                    delete_source=delete_source,
+                    review=deb_review,
+                )
+                if success:
+                    success_count += len(deb_paths)
+                    installed_paths = (
+                        deb_review.original_paths
+                        if deb_review is not None
+                        else deb_paths
+                    )
+                    installed_names = "\n".join(
+                        f"  {Path(path).name}" for path in installed_paths
+                    )
+                    results.append(f"DEB packages installed:\n{installed_names}")
+                    cleanup_lines = [
+                        line for line in message.splitlines()
+                        if line.startswith("Moved to Trash:")
+                        or "Source file kept" in line
+                        or "Could not move installation file to Trash" in line
+                    ]
+                    if cleanup_lines:
+                        results.append("\n".join(cleanup_lines))
+                else:
+                    results.append(f"DEB package installation failed:\n{message}")
+
+        if flatpakref_paths:
+            if not shutil.which("flatpak"):
+                results.append("Flatpak references:\nFlatpak is not available.")
+            else:
+                success, message, resolved_count = install_flatpak_ref_batch(
+                    flatpakref_paths,
+                    user_install,
+                    output_callback=output_callback,
+                    delete_source=delete_source,
+                    reviewed_fields_by_path=getattr(
+                        self.window, "_flatpakref_reviewed_fields", None
+                    ),
+                    staged_by_path=getattr(self.window, "_flatpakref_staged", None),
+                )
+                flatpak_review = getattr(self.window, "_flatpakref_review", None)
+                if flatpak_review is not None:
+                    flatpak_review.close()
+                    self._flatpakref_review = None
+                    self._flatpakref_staged = None
+                results.append(f"Flatpak references:\n{message}")
+                success_count += resolved_count
+
+        if appimage_paths:
+            success, message, resolved_count = install_appimage_batch(
+                appimage_paths,
+                output_callback=output_callback,
+                delete_source=delete_source,
+            )
+            results.append(f"AppImages:\n{message}")
+            success_count += resolved_count
+
+        success = success_count == total_count
+        if deb_review is not None:
+            deb_review.close()
+        GLib.idle_add(
+            self.on_install_files_batch_finished,
+            flow,
+            dialog,
+            success,
+            "\n\n".join(results),
+        )
+
+    def on_install_files_batch_finished(self, flow, dialog, success, message):
+        self.window._finish_flow(flow, "ok" if success else "failed")
+        if dialog is not None:
+            self.window.reload()
+
+            if success:
+                # Finish first: close() is refused while the dialog still
+                # blocks closing, so a bare close() would leave the dialog
+                # on screen for good (and hold the gate with it).
+                self.window._close_flow_dialog(dialog, "ok", "Installation finished.", flow=flow)
+                self.window.show_message(
+                    "Installation finished",
+                    message,
+                    Gtk.MessageType.INFO,
+                )
+            else:
+                dialog.finish_failure(message)
+                # Kept open for review; the "closed" handler releases the
+                # gate.
+        else:
+            self.window._release_flow(flow)
+
+        return False
+

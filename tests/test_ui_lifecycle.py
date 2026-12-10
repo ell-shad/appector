@@ -198,6 +198,23 @@ class MainWindowLifecycleTests(unittest.TestCase):
 
         handler.assert_called_once()
 
+    def test_install_files_workflow_lives_in_the_controller(self):
+        # A-01 seam 5: the file-install batch (deb review → install)
+        # is controller-owned; the window keeps the entry points the
+        # window action, the drop handler and these tests call.
+        self.assertIs(self.window.install_files.window, self.window)
+        with patch.object(
+            self.window.install_files, "start_install_files_batch"
+        ) as handler:
+            self.window.start_install_files_batch([], [], [])
+        handler.assert_called_once()
+
+        with patch.object(
+            self.window.install_files, "on_install_clicked"
+        ) as handler:
+            self.window.on_install_clicked()
+        handler.assert_called_once()
+
     def test_search_debounce_applies_the_text_once(self):
         self.window.search_entry.set_text("vim")
 
@@ -1183,8 +1200,19 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
 
         with (
             patch("appector.window.run_async", side_effect=_inline),
+            patch(
+                "appector.ui.controllers.install_files.run_async",
+                side_effect=_inline,
+            ),
             patch("appector.window.TaskProgressDialog", side_effect=_build_progress),
-            patch("appector.window.install_appimage_batch", installer),
+            patch(
+                "appector.ui.controllers.install_files.TaskProgressDialog",
+                side_effect=_build_progress,
+            ),
+            patch(
+                "appector.ui.controllers.install_files.install_appimage_batch",
+                installer,
+            ),
             patch.object(self.window, "show_message") as message,
         ):
             state.message = message
