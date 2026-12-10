@@ -81,7 +81,7 @@ class FlatpakInstallController:
 
         dialog._busy = False
 
-        self.window.update_flatpak_install_dialog_state(dialog)
+        self.window.install_dialog.update_flatpak_install_dialog_state(dialog)
 
         if not success:
             dialog.status_label.set_label(

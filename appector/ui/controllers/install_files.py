@@ -55,7 +55,7 @@ class InstallFilesController:
     # ------------------------------------------------------------
 
     def on_install_clicked(self, button=None, initial_paths=None):
-        self.window.show_install_dialog(button, initial_paths)
+        self.window.install_dialog.show_install_dialog(button, initial_paths)
 
     def open_install_files(self, paths):
         """Open the install dialog for files passed via CLI / file association."""
@@ -64,7 +64,7 @@ class InstallFilesController:
             return
 
         deb_paths, flatpakref_paths, appimage_paths, unsupported = (
-            self.window._classify_install_paths(paths)
+            self.window.install_dialog._classify_install_paths(paths)
         )
         supported = deb_paths + flatpakref_paths + appimage_paths
 
@@ -80,7 +80,7 @@ class InstallFilesController:
             )
 
         if supported:
-            self.window.show_install_dialog(initial_paths=supported)
+            self.window.install_dialog.show_install_dialog(initial_paths=supported)
 
 
     def start_install_files_batch(
@@ -514,7 +514,7 @@ class InstallFilesController:
                                     paths.append(path)
 
                     if paths:
-                        self.window._set_installer_dialog_paths(dialog, paths)
+                        self.window.install_dialog._set_installer_dialog_paths(dialog, paths)
                         dialog.mode_ref_button.set_active(True)
 
                 dialog._file_dialog_callback = callback
@@ -569,7 +569,7 @@ class InstallFilesController:
                             paths.append(path)
 
             if paths:
-                self.window._set_installer_dialog_paths(dialog, paths)
+                self.window.install_dialog._set_installer_dialog_paths(dialog, paths)
                 dialog.mode_ref_button.set_active(True)
 
         chooser.destroy()

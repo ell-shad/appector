@@ -378,9 +378,10 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       - dialog builders into `appector/ui/`;
       - MainWindow as **composition root** (layout + signal wiring only), target ≲1,200 lines.
       - Extract selection/filter/persisted-mark state into an owned state module (R2).
-      *Progress (2026-12-10): **seams 1-7 landed — maintenance, removal, updates, the
-      whole install-files family (deb + flatpakref) and flatpak installation are
-      extracted (seven controllers' worth of workflow).** Seam 1: the leftover-purge
+      *Progress (2026-12-10): **seams 1-8 landed — maintenance, removal, updates, the
+      whole install-files family (deb + flatpakref), flatpak installation and the
+      install dialog itself are extracted (eight controllers' worth of workflow).**
+      Seam 1: the leftover-purge
       workflow (preview scan → selection → simulation plan/consent → purge execution;
       nine methods) → `appector/ui/controllers/maintenance.py`
       (`MaintenanceController`; reaches the window only via `self.window`, owns its
@@ -403,19 +404,28 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       installation + Add-Flathub remote (six methods, two regions) →
       `appector/ui/controllers/flatpak_install.py` (`FlatpakInstallController`);
       the install dialog's response handler routes its three call sites directly to
-      the controller. `window.py` 6,344 → **4,130 lines** (−2,214); thirty-one dead
-      imports dropped along the way (the window no longer builds any
+      the controller. Seam 8: the install dialog's own fourteen methods — builder
+      wiring + Flathub cache warmup, the two drop targets and the path helpers,
+      the installer-dialog path setter, the mode/batch/state handlers, the
+      dialog-state refresh shared with the flatpak flows, and the response routing
+      (Flathub remote vs flatpak install vs deb/flatpakref/AppImage batch) →
+      `appector/ui/controllers/install_dialog.py` (`InstallDialogController`);
+      `window.py` keeps no delegate (its seven external call sites reroute straight
+      to `self.install_dialog`), and the `on_flatpak_batch_text_changed`
+      signature pin in `tests/test_residuals.py` moved with the handler to the
+      controller class. `window.py` 6,344 → **3,664 lines** (−2,680); thirty-four
+      dead imports dropped along the way (the window no longer builds any
       `TaskProgressDialog`); the Flatpak functions import from `managers.flatpak`
-      directly (A-03 direction); the shared `_shorten_text` and
-      `_classify_install_paths` helpers stay (the install dialog still uses them).
+      directly (A-03 direction); the shared `_shorten_text` helper stays.
       Tests first — `tests/test_maintenance_controller.py` (14 executed GUI cases
       on a shared `MainWindowHarness`), the `_removal_workflow` and
       `_install_workflow` families in `tests/test_ui_lifecycle.py` re-pointed at
-      their controller modules, new GUI cases for the flatpakref app-id batch and
-      the flatpak source install, plus delegate/ownership cases for removal,
-      updates and file-install. **Not visually verified** (headless env; executed
-      under Xvfb). Next seams: the install-dialog handlers + dialog builders →
-      `appector/ui/`, then selection/filter/mark state.*
+      their controller modules, new GUI cases for the flatpakref app-id batch, the
+      flatpak source install and the install-dialog controller, plus
+      delegate/ownership cases for removal, updates and file-install. **Not
+      visually verified** (headless env; executed under Xvfb). Next seams:
+      selection/filter/mark state, then the remaining dialog builders →
+      `appector/ui/`.*
 - [ ] **ASYNC-1** — one background primitive (single `run_in_thread(cb)` posting via
       `GLib.idle_add`; ban bare `threading.Thread` in UI code) + one result type
       `OpResult { status: ok|failed|cancelled|drift, message, details, exit_code }` +

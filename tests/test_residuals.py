@@ -378,7 +378,6 @@ class SignalSignatureTests(unittest.TestCase):
             "on_duplicates_only_toggled": ("button",),
             "on_scope_toggled": ("button", "scope"),
             "on_search_changed": ("entry",),
-            "on_flatpak_batch_text_changed": ("buffer", "dialog"),
         }
         values = {
             "widget": object(),
@@ -396,6 +395,21 @@ class SignalSignatureTests(unittest.TestCase):
                 handler = getattr(MainWindow, name)
                 # Bind only - proves the signature accepts what GTK delivers
                 # without running the body against fake widgets.
+                inspect.signature(handler).bind(
+                    object(), *(values[kind] for kind in extras)
+                )
+
+        # A-01: the install dialog's handlers moved to their controller,
+        # but the dialog still connects them the same way, so the
+        # signature guarantee must hold there too.
+        from appector.ui.controllers.install_dialog import InstallDialogController
+
+        controller_handlers = {
+            "on_flatpak_batch_text_changed": ("buffer", "dialog"),
+        }
+        for name, extras in controller_handlers.items():
+            with self.subTest(handler=name):
+                handler = getattr(InstallDialogController, name)
                 inspect.signature(handler).bind(
                     object(), *(values[kind] for kind in extras)
                 )

@@ -1349,6 +1349,26 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
                 flow.message.call_args.args[1],
             )
 
+    def test_install_dialog_wiring_lives_in_its_own_controller(self):
+        # A-01 seam 8: the install dialog's builder wiring, state
+        # handlers and response routing are owned by
+        # InstallDialogController; the window only registers the main
+        # window's drop target through it.
+        self.assertIs(self.window.install_dialog.window, self.window)
+        self.assertFalse(
+            hasattr(type(self.window), "on_flatpak_install_response"),
+            "the install dialog's response handler still sits on the window",
+        )
+
+        with (
+            patch("appector.ui.install_dialog.build_install_dialog") as build,
+            patch("appector.ui.controllers.install_dialog.run_async"),
+        ):
+            self.window.install_dialog.show_install_dialog()
+
+        build.assert_called_once()
+        build.return_value.present.assert_called_once()
+
     @staticmethod
     def _report(dialog):
         buffer_ = dialog._buffer
