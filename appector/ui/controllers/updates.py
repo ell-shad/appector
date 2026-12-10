@@ -1,0 +1,293 @@
+"""The update-check and update-installation workflows (A-01 extraction).
+
+The window used to spread these workflows over five methods: the update
+check (progress dialog → structured APT/Flatpak/Snap report → the
+results dialog with its per-item selection), the execution of the
+selected updates with its cancel token, and the outcome reporting. It
+lives here now (R2 of the Phase 5 plan) and reaches the window only
+through ``self.window`` for the shared services: the flow gate,
+dialogs, reload.
+
+The window keeps ``on_check_updates_clicked`` as a one-line delegate so
+the ``check-updates`` window action and its signature test keep one
+stable entry point.
+"""
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+
+from gi.repository import GLib, Gtk
+
+from ...actions import check_available_updates, execute_available_updates
+from ..progress_dialog import TaskProgressDialog
+from ..tasks import CancelToken, run_async
+
+
+class UpdatesController:
+    """The update workflows, owned end to end."""
+
+    def __init__(self, window):
+        self.window = window
+        # The running update installation's cancel token: a fresh one is
+        # created each time the user confirms the results dialog.
+        self._updates_cancel = None
+
+
+    def on_check_updates_clicked(self, button=None):
+        flow = self.window.begin_flow("update check")
+        if flow is None:
+            return
+        dialog = TaskProgressDialog(
+            self.window,
+            "Checking for installed app updates",
+        )
+        self.window.coordinator.attach_dialog(dialog)
+        dialog.present(self.window)
+        dialog.set_status(
+            "Checking available APT, Flatpak, and Snap package updates…"
+        )
+        run_async(
+            lambda: self.check_updates_worker(flow, dialog),
+            on_error=lambda error: self.window._worker_failed("update check", error),
+            name="check-updates",
+        )
+
+    def check_updates_worker(self, flow, dialog):
+        success, message = check_available_updates()
+        GLib.idle_add(
+            self.on_check_updates_finished, flow, dialog, success, message
+        )
+
+    def on_check_updates_finished(self, flow, dialog, success, message):
+        # ``message`` is the result dict (the details view gets it from
+        # the caller); the progress dialog only needs the outcome.
+        self.window._finish_flow(flow, "ok" if success else "failed")
+        self.window._close_flow_dialog(dialog, "ok" if success else "failed", flow=flow)
+        self.window._release_flow(flow)
+        update_items = message.get("updates", [])
+        dialog = Gtk.Dialog(
+            transient_for=self.window,
+            modal=True,
+            title="Available updates" if update_items else (
+                "Update check results" if success else "Update check failed"
+            ),
+            default_width=700,
+            default_height=620,
+        )
+        dialog.set_resizable(True)
+
+        content = dialog.get_content_area()
+        content.set_spacing(12)
+        content.set_margin_top(12)
+        content.set_margin_bottom(12)
+        content.set_margin_start(12)
+        content.set_margin_end(12)
+
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_min_content_width(540)
+        scrolled.set_min_content_height(440)
+        scrolled.set_vexpand(True)
+        scrolled.set_hexpand(True)
+
+        results_box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=14,
+        )
+        results_box.set_margin_top(8)
+        results_box.set_margin_bottom(8)
+        results_box.set_margin_start(8)
+        results_box.set_margin_end(8)
+        scrolled.set_child(results_box)
+
+        manager_names = {
+            "APT": "APT",
+            "Flatpak": "Flatpak",
+            "Snap": "Snap",
+        }
+        selections = []
+        groups = {}
+        for item in update_items:
+            key = (item["manager"], item.get("scope"))
+            groups.setdefault(key, []).append(item)
+
+        for manager, count in message.get("checks", []):
+            header = Gtk.Label(
+                label=f"{manager}  ·  {count} update{'s' if count != 1 else ''}",
+            )
+            header.set_xalign(0)
+            header.add_css_class("heading")
+            results_box.append(header)
+
+            key = (
+                "Flatpak",
+                manager.removeprefix("Flatpak (").removesuffix(")")
+                if manager.startswith("Flatpak (")
+                else None,
+            )
+            for item in groups.pop(key, []):
+                row = Gtk.CheckButton()
+                row.set_active(True)
+                label = Gtk.Label(
+                    label=item["id"] + (
+                        f"   {item['detail']}" if item.get("detail") else ""
+                    ),
+                )
+                label.set_xalign(0)
+                label.set_wrap(True)
+                label.set_selectable(True)
+                row.set_child(label)
+                row.set_hexpand(True)
+                results_box.append(row)
+                selections.append((row, item))
+
+            if count == 0:
+                empty = Gtk.Label(label="No updates available.")
+                empty.set_xalign(0)
+                empty.add_css_class("dim-label")
+                results_box.append(empty)
+
+        for (manager, scope), items in groups.items():
+            label = manager_names.get(manager, manager)
+            if scope:
+                label += f" ({scope})"
+            heading = Gtk.Label(
+                label=f"{label}  ·  {len(items)} update{'s' if len(items) != 1 else ''}",
+            )
+            heading.set_xalign(0)
+            heading.add_css_class("heading")
+            results_box.append(heading)
+            for item in items:
+                row = Gtk.CheckButton()
+                row.set_active(True)
+                text = item["id"] + (
+                    f"   {item['detail']}" if item.get("detail") else ""
+                )
+                row_label = Gtk.Label(label=text)
+                row_label.set_xalign(0)
+                row_label.set_wrap(True)
+                row_label.set_selectable(True)
+                row.set_child(row_label)
+                row.set_hexpand(True)
+                results_box.append(row)
+                selections.append((row, item))
+
+        for error in message.get("errors", []):
+            error_label = Gtk.Label(label=error)
+            error_label.set_xalign(0)
+            error_label.set_wrap(True)
+            error_label.add_css_class("error")
+            results_box.append(error_label)
+
+        for note in message.get("notes", []):
+            note_label = Gtk.Label(label=note)
+            note_label.set_xalign(0)
+            note_label.set_wrap(True)
+            note_label.add_css_class("dim-label")
+            results_box.append(note_label)
+
+        content.append(scrolled)
+
+        update_button = dialog.add_button(
+            "Update selected",
+            Gtk.ResponseType.APPLY,
+        )
+        update_button.set_sensitive(bool(selections))
+        close_button = dialog.add_button("Close", Gtk.ResponseType.CLOSE)
+        dialog.set_default_widget(update_button if selections else close_button)
+
+        def update_selection_state(*_args):
+            selected_count = sum(button.get_active() for button, _item in selections)
+            update_button.set_label(
+                f"Update selected ({selected_count})"
+            )
+            update_button.set_sensitive(selected_count > 0)
+
+        for check_button, _item in selections:
+            check_button.connect("toggled", update_selection_state)
+        update_selection_state()
+
+        def on_update_results_response(current_dialog, response):
+            if response == Gtk.ResponseType.APPLY:
+                selected = [
+                    item for check_button, item in selections
+                    if check_button.get_active()
+                ]
+                current_dialog.destroy()
+                self.start_available_updates(selected)
+            else:
+                current_dialog.destroy()
+
+        dialog.connect("response", on_update_results_response)
+        dialog.present()
+        return False
+
+    def start_available_updates(self, updates):
+        flow = self.window.begin_flow("update installation")
+        if flow is None:
+            return
+        # The results dialog was the consent step: the user pressed
+        # "Update selected", so the machine walks through it at once.
+        flow.ask_confirmation()
+        flow.start_running()
+        self._updates_cancel = CancelToken()
+        dialog = TaskProgressDialog(
+            self.window,
+            "Updating apps",
+            cancel_token=self._updates_cancel,
+            flow=flow,
+        )
+        self.window.coordinator.attach_dialog(dialog)
+        # The results stay on screen for review: the gate releases when
+        # the user closes the dialog.
+        dialog.connect("closed", lambda *_args: self.window._release_flow(flow))
+        dialog.present(self.window)
+        dialog.set_status(
+            f"Installing {len(updates)} selected update(s)…"
+        )
+        run_async(
+            lambda: self.available_updates_worker(flow, dialog, updates),
+            on_error=lambda error: self.window._worker_failed("update installation", error),
+            name="install-updates",
+        )
+
+    def available_updates_worker(self, flow, dialog, updates):
+        def output_callback(line):
+            if dialog:
+                GLib.idle_add(dialog.append_output, line)
+
+        success, message = execute_available_updates(
+            updates,
+            output_callback=output_callback,
+            cancel=self._updates_cancel.event,
+        )
+        GLib.idle_add(
+            self.on_available_updates_finished,
+            flow,
+            dialog,
+            success,
+            message,
+            self._updates_cancel.cancelled and not success,
+        )
+
+    def on_available_updates_finished(
+        self, flow, dialog, success, message, cancelled=False
+    ):
+        if cancelled:
+            self.window._finish_flow(flow, "cancelled")
+        else:
+            self.window._finish_flow(flow, "ok" if success else "failed")
+        if dialog:
+            if cancelled:
+                dialog.finish_cancelled(message)
+            elif success:
+                dialog.finish_results(message)
+            else:
+                dialog.finish_failure(message)
+            # Kept open for review; the "closed" handler releases the gate.
+        else:
+            self.window._release_flow(flow)
+        self.window.reload()
+        return False
+

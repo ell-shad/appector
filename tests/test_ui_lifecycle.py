@@ -186,6 +186,18 @@ class MainWindowLifecycleTests(unittest.TestCase):
 
         handler.assert_called_once()
 
+    def test_update_workflow_lives_in_the_controller(self):
+        # A-01 seam 4: same contract for updates — the check-updates
+        # window action and the residuals signature test call the
+        # window, the workflow itself runs in the controller.
+        self.assertIs(self.window.updates.window, self.window)
+        with patch.object(
+            self.window.updates, "on_check_updates_clicked"
+        ) as handler:
+            self.window.on_check_updates_clicked()
+
+        handler.assert_called_once()
+
     def test_search_debounce_applies_the_text_once(self):
         self.window.search_entry.set_text("vim")
 
