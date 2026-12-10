@@ -17,6 +17,7 @@ from ._proc import (
 # the GTK-free result module; imported here for the message sites below.
 from .result import (
     apt_lock_busy_message,
+    describe_exit,
     is_apt_lock_busy,
 )
 from . import helper_client
@@ -1746,7 +1747,9 @@ def prepare_apt_batch_preview(apps, purge=False):
 
     if not success:
         preview["apt_ok"] = False
-        preview["preview"] = output if output else "APT simulation failed."
+        # ASYNC-1: the blocked-removal dialog shows the mapped sentence —
+        # lock wording, apt's own E: line — never raw simulation output.
+        preview["preview"] = describe_exit(None, output, "APT simulation")
 
         for app in valid_apps:
             preview["blocked"].append(
