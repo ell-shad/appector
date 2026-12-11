@@ -538,6 +538,13 @@ class MultiarchGuardTests(unittest.TestCase):
                     # Read the states through the guard's own reader, not
                     # dpkg-query's arch-qualified lookup.
                     status = residual._dpkg_status_map()
+                    fixture_state = {
+                        key: value
+                        for key, value in status.items()
+                        if MULTIARCH_FIXTURE in key
+                    }
+                    print("dpkg state after the removal:", fixture_state)
+                    print("removal output:", removed.output.strip()[-400:])
                     # dpkg leaves a native, non-multiarch package's name
                     # unqualified, so accept both spellings of the native
                     # instance; the foreign arch is always qualified.
@@ -545,9 +552,11 @@ class MultiarchGuardTests(unittest.TestCase):
                         f"{MULTIARCH_FIXTURE}:amd64",
                         status.get(MULTIARCH_FIXTURE),
                     )
-                    self.assertEqual(native, "rc")
+                    self.assertEqual(native, "rc", fixture_state)
                     self.assertEqual(
-                        status.get(f"{MULTIARCH_FIXTURE}:i386"), "ii"
+                        status.get(f"{MULTIARCH_FIXTURE}:i386"),
+                        "ii",
+                        fixture_state,
                     )
 
                     success, message = residual.purge_leftover_configs(
