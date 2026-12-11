@@ -761,7 +761,7 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       events are dispatched (the tests call the model and the window's handlers), so a broken
       signal wiring in `create_name_column` would still pass, and the details dialog is only
       checked for the right app and title, not its contents.
-- [ ] Workflow-level tests: refresh → mark → preview → confirm → execute → refresh; install;
+- [x] Workflow-level tests: refresh → mark → preview → confirm → execute → refresh; install;
       cancellation; batch partial failure; post-operation refresh.
       `InstallWorkflowTests` covers the AppImage install path: the real "Installing apps"
       progress dialog, the worker loop and the finish handler run with only
@@ -774,9 +774,22 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       a real defect: both install finish handlers called `ProgressDialog.close()` while the
       dialog still blocked closing, so a successful install left its dialog and a disabled
       Close button on screen for good. They now finish the dialog first, then close it; the
-      file-batch path is covered by the test, the Flatpak app-ID path only by the fix. Not
-      covered: the `.deb` review chain (`DebReviewDialog` + `install_deb_batch`), the
-      `.flatpakref` review dialog, the mixed-file batch, and the delete-source checkbox.
+      file-batch path is covered by the test, the Flatpak app-ID path only by the fix.
+      The last four gaps closed 2026-12-11. The `.deb` review chain: the prepare dialog
+      hands over to a real `DebReviewDialog`, Install runs the batch with the *staged*
+      paths and the authorizing review (then finish, report, refresh), and declining runs
+      nothing and reopens the gate. The `.flatpakref` review dialog: the batch receives
+      the staged entries and the reviewed fields. The mixed-file batch: one .deb, one
+      .flatpakref and one AppImage, each routed to its own installer with the same
+      `delete_source`, and a summary carrying all three sections. The delete-source
+      checkbox: the install dialog's response handler maps it to `delete_source` in
+      `_confirm_appimage_install`. They exposed **two real defects**, both fixed: the
+      flatpakref staging/reviewed-fields binding was read off `self.window` although A-01
+      seam 5 had moved that state onto the controller, so the batch always passed `None`
+      and Flatpak re-read the *original* file instead of the staged, digest-verified copy
+      (S3); and a declined deb review never called `review.close()`, so the staged copies
+      were discarded only by GC. The binding is read from the controller now, and the
+      review closes on both the accept and the decline path.
       `tests/test_ui_lifecycle.py` covers the cancellation dialog's lifecycle (running task
       cannot be closed, Cancel says "Cancelling…" and waits, a terminal state frees Close,
       a partial stop reads "Stopped (partial)." and closing a running dialog cancels it).
