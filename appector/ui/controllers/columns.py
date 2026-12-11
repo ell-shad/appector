@@ -1,0 +1,502 @@
+"""Column-view builders (A-01 extraction).
+
+Owns the four regions the window kept around its ``Gtk.ColumnView``:
+the generic column helpers, the checkbox (marks) column, the icon +
+name column and the row activator that opens the details window. The
+window keeps the externally connected / controller-called names
+(``on_activate``, ``on_check_toggled``, ``_apply_mark_state``) as
+one-line delegates and reaches the controller only through
+``self.window``.
+"""
+
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("GdkPixbuf", "2.0")
+
+from gi.repository import GLib, Gtk, GdkPixbuf, Pango
+
+from ...actions import app_key
+from ...app_item import AppItem
+from ...models import compare_debian_versions
+from ...policy import is_blocked
+from ..a11y import _set_accessible_label
+from ..details_window import DetailsWindow
+from ..icons import IconPixbufCache
+
+
+def compare_version_items(first, second, _user_data=None):
+    """Sort two app rows by their package versions."""
+    return compare_debian_versions(
+        getattr(first, "version", ""),
+        getattr(second, "version", ""),
+    )
+
+
+class ColumnsController:
+    """Builds and binds the list's columns."""
+
+    def __init__(self, window):
+        self.window = window
+
+    def create_column(
+        self,
+        title: str,
+        prop: str,
+        expand: bool = False,
+        min_width: int = 100,
+        fixed_width: int = 160,
+    ):
+        factory = Gtk.SignalListItemFactory()
+        factory.connect("setup", self.on_setup_cell)
+        factory.connect("bind", self.on_bind_cell, prop)
+
+        column = Gtk.ColumnViewColumn.new(title, factory)
+
+        if prop == "version":
+            sorter = Gtk.CustomSorter.new(compare_version_items)
+        else:
+            expression = Gtk.PropertyExpression.new(AppItem, None, prop)
+            sorter = Gtk.StringSorter.new(expression)
+
+        column.set_sorter(sorter)
+        column.set_resizable(True)
+        column.set_expand(expand)
+
+        try:
+            column.set_minimum_width(min_width)
+            column.set_fixed_width(fixed_width)
+        except AttributeError:
+            pass
+
+        return column
+
+    def _set_installed_column_visible(self, visible):
+        self.window.show_installed_column = bool(visible)
+        column = getattr(self.window, "installed_column", None)
+
+        if column is not None:
+            column.set_visible(self.window.show_installed_column)
+
+    def on_toggle_installed_column(self, action, value):
+        visible = bool(value.get_boolean())
+        action.set_state(GLib.Variant.new_boolean(visible))
+        self._set_installed_column_visible(visible)
+
+    def create_manager_column(self):
+        factory = Gtk.SignalListItemFactory()
+        factory.connect("setup", self.on_setup_manager_cell)
+        factory.connect("bind", self.on_bind_manager_cell)
+
+        column = Gtk.ColumnViewColumn.new("Type", factory)
+        expression = Gtk.PropertyExpression.new(AppItem, None, "manager")
+        sorter = Gtk.StringSorter.new(expression)
+
+        column.set_sorter(sorter)
+        column.set_resizable(True)
+        column.set_expand(False)
+
+        try:
+            column.set_minimum_width(110)
+            column.set_fixed_width(120)
+        except AttributeError:
+            pass
+
+        return column
+
+    def on_setup_manager_cell(self, factory, list_item):
+        label = Gtk.Label()
+        label.set_xalign(0.5)
+        label.set_halign(Gtk.Align.CENTER)
+        label.set_valign(Gtk.Align.CENTER)
+        label.set_margin_top(2)
+        label.set_margin_bottom(2)
+        label.set_margin_start(6)
+        label.set_margin_end(6)
+        label.add_css_class("manager-badge")
+        list_item.set_child(label)
+
+    def on_bind_manager_cell(self, factory, list_item):
+        item = list_item.get_item()
+        label = list_item.get_child()
+        if item is None or label is None:
+            return
+
+        manager = getattr(item, "manager", "")
+        label.set_label(manager)
+
+        # Reset classes
+        for cls in [
+            "manager-apt",
+            "manager-snap",
+            "manager-flatpak",
+            "manager-appimage",
+            "manager-manual",
+            "manager-leftover",
+        ]:
+            label.remove_css_class(cls)
+
+        # Apply specific tint
+        if manager == "APT":
+            label.add_css_class("manager-apt")
+        elif manager == "Snap":
+            label.add_css_class("manager-snap")
+        elif manager == "Flatpak":
+            label.add_css_class("manager-flatpak")
+        elif manager == "AppImage":
+            label.add_css_class("manager-appimage")
+        elif manager == "Manual":
+            label.add_css_class("manager-manual")
+        elif manager == "Leftover":
+            label.add_css_class("manager-leftover")
+    def on_setup_cell(self, factory, list_item):
+        label = Gtk.Label()
+        label.set_xalign(0.0)
+        label.set_halign(Gtk.Align.START)
+        label.set_ellipsize(Pango.EllipsizeMode.END)
+
+        list_item.set_child(label)
+
+    def on_bind_cell(self, factory, list_item, prop):
+        item = list_item.get_item()
+        label = list_item.get_child()
+        if item is None or label is None:
+            return
+
+        value = getattr(item, prop, "")
+
+        if prop == "installed_at":
+            if not value:
+                value = "—"
+                label.add_css_class("dim-label")
+            else:
+                label.remove_css_class("dim-label")
+        elif prop == "version" and not value:
+            value = "-"
+        elif prop == "marked_label" and not value:
+            value = ""
+
+        label.set_label(str(value))
+
+        # Add tooltips for truncated cells
+        if prop in ("source", "version"):
+            label.set_tooltip_text(str(value) if value and value != "-" and value != "—" else "")
+
+    # ------------------------------------------------------------
+    # Checkbox column
+    # ------------------------------------------------------------
+
+    def create_check_column(self):
+        factory = Gtk.SignalListItemFactory()
+        factory.connect("setup", self.on_setup_check_cell)
+        factory.connect("bind", self.on_bind_check_cell)
+        # G-06: the item→check sync must die with the recycled row, or a
+        # dead check would be touched by the next mark on its old item.
+        factory.connect("unbind", self.on_unbind_check_cell)
+
+        column = Gtk.ColumnViewColumn.new("Marked", factory)
+
+        expression = Gtk.PropertyExpression.new(AppItem, None, "marked_label")
+        sorter = Gtk.StringSorter.new(expression)
+        # G-06: kept so a mark change can say sorter.changed(DIFFERENT)
+        # instead of resetting the view's sorter to force a re-sort.
+        self.window.marked_sorter = sorter
+
+        column.set_sorter(sorter)
+        column.set_resizable(False)
+
+        try:
+            column.set_minimum_width(46)
+            column.set_fixed_width(52)
+        except AttributeError:
+            pass
+
+        return column
+
+    def on_setup_check_cell(self, factory, list_item):
+        check = Gtk.CheckButton()
+
+        check.set_halign(Gtk.Align.CENTER)
+        check.set_valign(Gtk.Align.CENTER)
+        # G-08: the check is the keyboard path for marking a row, so it
+        # stays focusable (it used to be explicitly removed from the tab
+        # chain).
+        _set_accessible_label(check, "Mark for removal")
+
+        list_item.set_child(check)
+
+    def on_bind_check_cell(self, factory, list_item):
+        item = list_item.get_item()
+        check = list_item.get_child()
+
+        if item is None or check is None:
+            return
+
+        old_handler_id = getattr(check, "_app_manager_handler_id", None)
+
+        if old_handler_id is not None:
+            try:
+                check.handler_disconnect(old_handler_id)
+            except Exception:
+                pass
+
+        # G-06: drop the sync from a previously bound item before wiring
+        # this one (the factory recycles check widgets across rows).
+        self._drop_marked_sync(check)
+
+        check.set_active(bool(getattr(item, "marked", False)))
+        blocked = is_blocked(item)
+        check.set_sensitive(not blocked)
+        check.set_tooltip_text(
+            "This package is protected from removal."
+            if blocked
+            else f"Mark {getattr(item, 'name', 'app')} for removal"
+        )
+
+        # A mark set from the toolbar or context menu lands on the item's
+        # properties; the visible check follows through notify instead of
+        # the whole list being rebuilt.
+        sync_id = item.connect(
+            "notify::marked", self._on_item_marked_changed, check
+        )
+        check._marked_sync = (item, sync_id)
+
+        handler_id = check.connect("toggled", self.on_check_toggled, item)
+        check._app_manager_handler_id = handler_id
+
+    def on_unbind_check_cell(self, factory, list_item):
+        """Release the item→check sync when the row is recycled (G-06)."""
+        check = list_item.get_child()
+        if check is not None:
+            self._drop_marked_sync(check)
+
+    @staticmethod
+    def _drop_marked_sync(check):
+        sync = getattr(check, "_marked_sync", None)
+        if sync is None:
+            return
+        item, sync_id = sync
+        try:
+            item.disconnect(sync_id)
+        except Exception:
+            pass
+        check._marked_sync = None
+
+    def _on_item_marked_changed(self, item, _pspec, check):
+        try:
+            check.set_active(bool(getattr(item, "marked", False)))
+        except Exception:
+            pass
+
+    def on_check_toggled(self, check, item):
+        key = app_key(item)
+        active = check.get_active()
+
+        # G-06: the programmatic sync above (a mark set elsewhere) lands
+        # here through "toggled" — the state already matches, so there is
+        # nothing to save or re-apply.
+        if (
+            bool(getattr(item, "marked", False)) == active
+            and (key in self.window.marked_keys) == active
+        ):
+            return
+
+        if active:
+            self.window.marked_keys.add(key)
+        else:
+            self.window.marked_keys.discard(key)
+
+        self.window.save_marked_keys()
+        self._apply_mark_state([item])
+
+    def _apply_mark_state(self, items=None):
+        """Apply the mark set to the live rows (G-06: incremental).
+
+        The rows keep their objects — no list splice, so selection,
+        scroll and open details windows stay valid. The mark lands on
+        the item's properties (bound cells follow through notify), the
+        marked-only filter re-evaluates, and the marked sorter announces
+        ``changed(DIFFERENT)`` so a view sorted by Marked re-sorts
+        without the old set-sorter(None) reset.
+        """
+        if items is None:
+            items = [
+                self.window.list_store.get_item(position)
+                for position in range(self.window.list_store.get_n_items())
+            ]
+
+        for item in items:
+            if item is None:
+                continue
+            marked = app_key(item) in self.window.marked_keys
+            item.marked = marked
+            item.marked_label = "✓" if marked else ""
+
+        if self.window.marked_only:
+            self.window.custom_filter.changed(Gtk.FilterChange.DIFFERENT)
+
+        sorter = getattr(self.window, "marked_sorter", None)
+        if sorter is not None:
+            try:
+                sorter.changed(Gtk.SorterChange.DIFFERENT)
+            except Exception:
+                pass
+
+        self.window.marks.update_marked_ui()
+        self.window.selection_ui.update_selection_ui()
+
+    # ------------------------------------------------------------
+    # Icon + name column
+    # ------------------------------------------------------------
+
+    def create_name_column(self):
+        factory = Gtk.SignalListItemFactory()
+        factory.connect("setup", self.on_setup_name_cell)
+        factory.connect("bind", self.on_bind_name_cell)
+
+        column = Gtk.ColumnViewColumn.new("Name", factory)
+
+        expression = Gtk.PropertyExpression.new(AppItem, None, "name")
+        sorter = Gtk.StringSorter.new(expression)
+
+        column.set_sorter(sorter)
+        column.set_resizable(True)
+        column.set_expand(True)
+
+        try:
+            column.set_minimum_width(240)
+            column.set_fixed_width(340)
+        except AttributeError:
+            pass
+
+        return column
+
+    def on_setup_name_cell(self, factory, list_item):
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+
+        image = Gtk.Image()
+        image.set_pixel_size(16)
+
+        labels = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        name_label = Gtk.Label()
+        name_label.set_xalign(0.0)
+        name_label.set_halign(Gtk.Align.START)
+        name_label.set_hexpand(True)
+        name_label.set_ellipsize(Pango.EllipsizeMode.END)
+        package_label = Gtk.Label()
+        package_label.set_xalign(0.0)
+        package_label.set_halign(Gtk.Align.START)
+        package_label.set_hexpand(True)
+        package_label.set_ellipsize(Pango.EllipsizeMode.END)
+        package_label.set_selectable(True)
+        package_label.add_css_class("caption")
+        package_label.add_css_class("dim-label")
+        labels.set_hexpand(True)
+
+        box.append(image)
+        labels.append(name_label)
+        labels.append(package_label)
+        box.append(labels)
+        duplicate_label = Gtk.Label(label="Duplicate")
+        duplicate_label.add_css_class("caption")
+        duplicate_label.add_css_class("dim-label")
+        box.append(duplicate_label)
+
+        list_item.set_child(box)
+
+    def on_bind_name_cell(self, factory, list_item):
+        item = list_item.get_item()
+        box = list_item.get_child()
+
+        if item is None or box is None:
+            return
+
+        image = box.get_first_child()
+
+        if image is None:
+            return
+
+        labels = image.get_next_sibling()
+
+        if labels is None:
+            return
+
+        name_label = labels.get_first_child()
+        package_label = name_label.get_next_sibling() if name_label else None
+        if name_label is None or package_label is None:
+            return
+
+        name = getattr(item, "name", "") or "-"
+        package_id = getattr(item, "package_id", "") or ""
+        name_label.set_label(name)
+        name_label.set_tooltip_text(name)
+        package_label.set_label(package_id)
+        package_label.set_tooltip_text(package_id)
+        package_label.set_visible(bool(package_id))
+        duplicate_label = labels.get_next_sibling()
+        if duplicate_label:
+            duplicate_label.set_visible(bool(getattr(item, "is_duplicate", False)))
+
+        self.set_image_from_icon(image, getattr(item, "icon", ""))
+
+    def _icon_pixbuf_cache(self):
+        """Decoded file icons, kept across list rebuilds (G-06)."""
+        cache = getattr(self.window, "_icon_cache", None)
+
+        if cache is None:
+            cache = IconPixbufCache(
+                lambda path, size: GdkPixbuf.Pixbuf.new_from_file_at_scale(
+                    path,
+                    size,
+                    size,
+                    True,
+                )
+            )
+            self.window._icon_cache = cache
+
+        return cache
+
+    def set_image_from_icon(self, image, icon, pixel_size=16):
+        fallback = "application-x-executable-symbolic"
+
+        image.set_pixel_size(pixel_size)
+
+        if not icon:
+            image.set_from_icon_name(fallback)
+            return
+
+        icon_path = Path(icon).expanduser()
+
+        if icon.startswith("/") or icon.startswith("~"):
+            pixbuf = None
+
+            if icon_path.exists():
+                pixbuf = self._icon_pixbuf_cache().get(
+                    str(icon_path),
+                    pixel_size,
+                )
+
+            if pixbuf is not None:
+                image.set_from_pixbuf(pixbuf)
+                return
+
+            image.set_from_icon_name(fallback)
+            return
+
+        image.set_from_icon_name(icon)
+
+    # ------------------------------------------------------------
+    # Details
+    # ------------------------------------------------------------
+
+    def on_activate(self, column_view, position):
+        try:
+            item = self.window.selection.get_item(position)
+        except Exception:
+            item = None
+
+        if item:
+            details_window = DetailsWindow(self.window, item)
+            details_window.present(self.window)
