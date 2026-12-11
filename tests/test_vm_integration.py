@@ -664,5 +664,189 @@ class MultiarchGuardTests(unittest.TestCase):
             _proc.run([DPKG, "--remove-architecture", "i386"], timeout=120)
 
 
+_FLATPAK_MISSING = list(_INSTALLED_MISSING)
+if FLATPAK is None:
+    _FLATPAK_MISSING.append("flatpak")
+_FLATPAK_SKIP_REASON = (
+    "no real Flatpak to exercise: needs " + ", ".join(_FLATPAK_MISSING)
+)
+
+
+@unittest.skipIf(_FLATPAK_MISSING, _FLATPAK_SKIP_REASON)
+class FlatpakScopeTests(unittest.TestCase):
+    """F-02 for real: a user-scope removal never touches the system copy."""
+
+    def test_user_and_system_removals_stay_in_their_own_scope(self):
+        from types import SimpleNamespace
+
+        from appector import actions
+
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = _flatpak_repo(Path(temporary))
+            for scope in ("user", "system"):
+                _flatpak_install(scope, repo)
+            try:
+                user_app = SimpleNamespace(
+                    name="Hero",
+                    manager="Flatpak",
+                    package_id=FLATPAK_APP,
+                    installation="user",
+                    details="",
+                )
+                success, message = actions.execute_removal(user_app)
+                self.assertTrue(success, message)
+                self.assertNotIn(FLATPAK_APP, _flatpak_installed("user"))
+                self.assertIn(
+                    FLATPAK_APP,
+                    _flatpak_installed("system"),
+                    "the user-scope removal touched the system installation",
+                )
+
+                system_app = SimpleNamespace(
+                    name="Hero",
+                    manager="Flatpak",
+                    package_id=FLATPAK_APP,
+                    installation="system",
+                    details="",
+                )
+                # The system copy goes through the privileged helper, which
+                # re-validates the ref as root.
+                success, message = actions.execute_removal(system_app)
+                self.assertTrue(success, message)
+                self.assertNotIn(FLATPAK_APP, _flatpak_installed("system"))
+            finally:
+                for scope in ("user", "system"):
+                    _flatpak_cleanup(scope)
+
+
+@unittest.skipIf(_INSTALLED_MISSING, _SKIP_REASON)
+class PolkitPolicyTests(unittest.TestCase):
+    """Every helper action is registered with polkit and demands admin auth.
+
+    ``pkaction`` reads the installed policy directly, so this needs no
+    daemon: the file the .deb ships is what polkit would evaluate.
+    """
+
+    def test_actions_are_registered_and_require_admin_authentication(self):
+        if PKACTION is None:
+            self.skipTest("pkaction is not installed")
+        from appector import helper
+
+        for action in sorted(helper.ALLOWED_ACTIONS):
+            with self.subTest(action=action):
+                result = _proc.run(
+                    [
+                        PKACTION,
+                        "--action-id",
+                        f"com.appector.appector.{action}",
+                        "--verbose",
+                    ],
+                    timeout=60,
+                )
+                self.assertEqual(
+                    result.returncode,
+                    0,
+                    f"{action} is not registered with polkit:\n{result.output}",
+                )
+                # auth_admin_keep == an administrator must authenticate, and
+                # the consent is remembered briefly. That prompt is the
+                # consent boundary (ADR-0003, S-03).
+                self.assertRegex(
+                    result.output, r"allow_active:\s+auth_admin_keep"
+                )
+                self.assertIn(
+                    "/usr/lib/appector/appector-helper",
+                    result.output,
+                    "the action is not bound to the installed helper",
+                )
+
+
+_POLKIT_MISSING = list(_INSTALLED_MISSING)
+if not POLKIT_ENABLED:
+    _POLKIT_MISSING.append(
+        "APPECTOR_VM_POLKIT=1 (set by the step that starts dbus + polkitd)"
+    )
+if PKCHECK is None:
+    _POLKIT_MISSING.append("pkcheck")
+
+_POLKIT_SKIP_REASON = (
+    "polkit authorization is not being exercised: needs "
+    + ", ".join(_POLKIT_MISSING)
+)
+
+
+@unittest.skipIf(_POLKIT_MISSING, _POLKIT_SKIP_REASON)
+class PolkitAuthorizationTests(unittest.TestCase):
+    """polkit itself refuses an unprivileged subject and honours a rule.
+
+    An interactive prompt cannot be answered in a headless container, so
+    the boundary is checked from the deciding side: without a rule the
+    subject is not authorized (the prompt is what stands in the way), and
+    with a rule the same subject is authorized.
+    """
+
+    USER = "appector-integration"
+    ACTION = "com.appector.appector.apt-update"
+
+    def _pkcheck(self, pid):
+        return _proc.run(
+            [PKCHECK, "--action-id", self.ACTION, "--process", str(pid)],
+            timeout=60,
+        )
+
+    def test_refusal_without_a_rule_and_authorization_with_one(self):
+        import pwd
+        import signal
+        import subprocess
+
+        try:
+            pwd.getpwnam(self.USER)
+        except KeyError:
+            self.skipTest(f"the {self.USER} account was not created")
+
+        subject = subprocess.Popen(
+            ["runuser", "-u", self.USER, "--", "sleep", "120"]
+        )
+        try:
+            denied = self._pkcheck(subject.pid)
+            self.assertNotEqual(
+                denied.returncode,
+                0,
+                "polkit authorized an unprivileged subject with no rule:\n"
+                f"{denied.output}",
+            )
+
+            rule = Path("/etc/polkit-1/rules.d/50-appector-integration.rules")
+            rule.write_text(
+                "polkit.addRule(function(action, subject) {\n"
+                f'    if (action.id == "{self.ACTION}" &&\n'
+                f'        subject.user == "{self.USER}") {{\n'
+                "        return polkit.Result.YES;\n"
+                "    }\n"
+                "});\n",
+                encoding="utf-8",
+            )
+            try:
+                # polkitd reloads the rules directory on change; poll instead
+                # of restarting the daemon mid-test.
+                deadline = time.monotonic() + 30
+                granted = self._pkcheck(subject.pid)
+                while granted.returncode != 0 and time.monotonic() < deadline:
+                    time.sleep(0.5)
+                    granted = self._pkcheck(subject.pid)
+
+                self.assertEqual(
+                    granted.returncode,
+                    0,
+                    "the rule did not authorize the subject:\n"
+                    f"{granted.output}",
+                )
+            finally:
+                rule.unlink(missing_ok=True)
+        finally:
+            subject.send_signal(signal.SIGTERM)
+            subject.wait(timeout=30)
+
+
 if __name__ == "__main__":
     unittest.main()
