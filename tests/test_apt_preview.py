@@ -216,7 +216,10 @@ class SingleRemovalSimulationFailureTests(unittest.TestCase):
         self.assertFalse(preview["apt_ok"])
         self.assertIn("APT simulation did not confirm removal for:", preview["preview"])
         self.assertIn("vim", preview["preview"])
-        self.assertIn("simulated", preview["preview"])
+        # ASYNC-1: the successful `apt -s` plan is no longer appended as
+        # evidence — the curated header and the package list are the whole
+        # dialog message.
+        self.assertNotIn("simulated", preview["preview"])
         self.assertEqual(
             [reason for _name, reason in preview["blocked"]],
             ["Not confirmed by APT simulation."] * 2,

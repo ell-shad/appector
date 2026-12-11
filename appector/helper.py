@@ -32,6 +32,10 @@ from pathlib import Path
 
 from ._proc import APT_NONINTERACTIVE_OPTIONS, _run_command_raw
 from .plans import Plan, check_apt_removal_plan, check_apt_upgrade_plan
+# ASYNC-1: the helper's `message` is what a dialog renders, so every
+# handler maps failures through the shared exit-code/stderr mapper
+# instead of handing back the command's raw output.
+from .result import describe_exit
 from .policy import (
     APT_MAX_REMOVALS,
     _is_safe_package_id,
@@ -530,9 +534,12 @@ def handle_install_deb(request, stream):
         )
         result = _run_streaming(stream, command, uses_apt=True)
         if not result.success:
+            # ASYNC-1: a mapped sentence, never apt's raw output.
             return {
                 "ok": False,
-                "message": result.output or "apt-get install failed.",
+                "message": describe_exit(
+                    result.returncode, result.output, "Package install"
+                ),
                 "returncode": result.returncode,
             }
         return {"ok": True, "message": "Installed reviewed packages.", "staged": len(staged)}
@@ -606,9 +613,12 @@ def handle_install_flatpak_ref(request, stream):
         ]
         result = _run_streaming(stream, command, uses_apt=False)
         if not result.success:
+            # ASYNC-1: a mapped sentence, never flatpak's raw output.
             return {
                 "ok": False,
-                "message": result.output or "flatpak install failed.",
+                "message": describe_exit(
+                    result.returncode, result.output, "Flatpak install"
+                ),
                 "returncode": result.returncode,
             }
         return {
@@ -628,7 +638,12 @@ def handle_remove_apt(request, stream):
 
     returncode, output, actual_removed = _simulate_apt(apt_get, [action], packages)
     if returncode != 0:
-        return {"ok": False, "message": f"APT simulation failed:\n{output}"}
+        # ASYNC-1: mapped sentence (lock wording, quoted E: line), not the
+        # raw simulation output.
+        return {
+            "ok": False,
+            "message": describe_exit(returncode, output, "APT simulation"),
+        }
 
     ok, message = _critical_apt_gate(packages, plan, actual_removed)
     if not ok:
@@ -672,8 +687,13 @@ def handle_remove_apt(request, stream):
 
     command = _apt_command(apt_get, [action], packages)
     result = _run_streaming(stream, command, uses_apt=True)
-    message = result.output or (
-        "Removed." if result.success else "Removal failed."
+    # ASYNC-1: the dialog gets a sentence — the streamed run itself is
+    # already shown line by line in the output pane. The backup note is
+    # curated text this handler wrote, so it stays.
+    message = (
+        "Removed."
+        if result.success
+        else describe_exit(result.returncode, result.output, "APT removal")
     )
     if backup_note:
         message = f"{message}\n\n{backup_note}"
@@ -791,7 +811,8 @@ def handle_purge_residual(request, stream):
     # the removal cap still apply.
     returncode, output, actual_removed = _simulate_apt(apt_get, ["purge"], packages)
     if returncode != 0:
-        return _abort(f"APT simulation failed:\n{output}")
+        # ASYNC-1: mapped sentence, not the raw simulation output.
+        return _abort(describe_exit(returncode, output, "APT purge simulation"))
     ok, message = _critical_apt_gate(
         packages, plan, actual_removed, residual=True
     )
@@ -800,9 +821,18 @@ def handle_purge_residual(request, stream):
 
     command = _apt_command(apt_get, ["purge"], packages)
     result = _run_streaming(stream, command, uses_apt=True)
+    # ASYNC-1: a sentence instead of apt's stdout; the backup note is this
+    # handler's own curated text and stays.
+    message = (
+        "Residual configuration purged."
+        if result.success
+        else describe_exit(result.returncode, result.output, "APT purge")
+    )
+    if backup_note:
+        message = f"{message}\n\n{backup_note}"
     return {
         "ok": result.success,
-        "message": (result.output or "") + (f"\n\n{backup_note}" if backup_note else ""),
+        "message": message,
         "returncode": result.returncode,
     }
 
@@ -859,9 +889,14 @@ def handle_remove_flatpak_system(request, stream):
     scope = ["--system"] if installation == "system" else [f"--installation={installation}"]
     command = [flatpak, "uninstall", "-y", *scope, "--", *request["packages"]]
     result = _run_streaming(stream, command, uses_apt=False)
+    # ASYNC-1: a sentence, never flatpak's raw output.
     return {
         "ok": result.success,
-        "message": result.output or ("Removed." if result.success else "Flatpak removal failed."),
+        "message": (
+            "Removed."
+            if result.success
+            else describe_exit(result.returncode, result.output, "Flatpak removal")
+        ),
     }
 
 
@@ -872,7 +907,13 @@ def handle_apt_autoremove(request, stream):
 
     returncode, output, actual_removed = _simulate_apt(apt_get, ["autoremove"], [])
     if returncode != 0:
-        return {"ok": False, "message": f"APT simulation failed:\n{output}"}
+        # ASYNC-1: mapped sentence, not the raw simulation output.
+        return {
+            "ok": False,
+            "message": describe_exit(
+                returncode, output, "APT autoremove simulation"
+            ),
+        }
     ok, message = _critical_apt_gate([], request["plan"], actual_removed)
     if not ok:
         return {"ok": False, "message": message}
@@ -887,8 +928,16 @@ def handle_apt_autoremove(request, stream):
     result = _run_streaming(
         stream, _apt_command(apt_get, ["autoremove"], []), uses_apt=True
     )
-    return {"ok": result.success, "message": result.output or "Autoremove finished.",
-            "returncode": result.returncode}
+    # ASYNC-1: a sentence, never apt's raw output.
+    return {
+        "ok": result.success,
+        "message": (
+            "Autoremove finished."
+            if result.success
+            else describe_exit(result.returncode, result.output, "APT autoremove")
+        ),
+        "returncode": result.returncode,
+    }
 
 
 def handle_apt_update(request, stream):
@@ -905,6 +954,11 @@ def handle_apt_update(request, stream):
     result = _run_streaming(
         stream, _apt_command(apt_get, ["update"], []), uses_apt=True
     )
+    # ASYNC-1: unlike the other handlers this one returns the raw run output
+    # as a *payload*. Its single consumer (`actions._refresh_apt_lists`)
+    # composes the user-facing note and needs the raw text to recognise an
+    # old helper's "unknown action" reply and to map the failure through
+    # describe_exit(); mapping here as well would wrap the sentence twice.
     return {
         "ok": result.success,
         "message": result.output
@@ -923,7 +977,11 @@ def handle_apt_upgrade(request, stream):
         apt_get, ["install", "--only-upgrade"], packages
     )
     if returncode != 0:
-        return {"ok": False, "message": f"APT simulation failed:\n{output}"}
+        # ASYNC-1: mapped sentence, not the raw simulation output.
+        return {
+            "ok": False,
+            "message": describe_exit(returncode, output, "APT simulation"),
+        }
     upgrade_ok, upgrade_message = check_apt_upgrade_plan(actual_removed)
     if not upgrade_ok:
         return {"ok": False, "message": upgrade_message}
@@ -934,9 +992,14 @@ def handle_apt_upgrade(request, stream):
     # (bash, coreutils, libc) is routine security work, not a removal risk.
     command = _apt_command(apt_get, ["install", "--only-upgrade"], packages)
     result = _run_streaming(stream, command, uses_apt=True)
+    # ASYNC-1: a sentence, never apt's raw output.
     return {
         "ok": result.success,
-        "message": result.output or ("Updated." if result.success else "Update failed."),
+        "message": (
+            "Updated."
+            if result.success
+            else describe_exit(result.returncode, result.output, "APT upgrade")
+        ),
         "returncode": result.returncode,
     }
 
@@ -950,9 +1013,14 @@ def handle_flatpak_update_system(request, stream):
         "--", *request["packages"],
     ]
     result = _run_streaming(stream, command, uses_apt=False)
+    # ASYNC-1: a sentence, never flatpak's raw output.
     return {
         "ok": result.success,
-        "message": result.output or ("Updated." if result.success else "Update failed."),
+        "message": (
+            "Updated."
+            if result.success
+            else describe_exit(result.returncode, result.output, "Flatpak update")
+        ),
     }
 
 
