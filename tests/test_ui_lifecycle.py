@@ -1495,6 +1495,29 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
         self.assertFalse(self.window.show_advanced_apps)
         self.assertFalse(self.window.show_leftovers)
 
+    def test_message_dialogs_live_in_their_own_controller(self):
+        # A-01 seam 13: the Adw alert builders are owned by
+        # DialogsController; the window keeps both names as one-line
+        # delegates because tests patch them on the window instance.
+        self.assertIs(self.window.dialogs.window, self.window)
+
+        # The window delegates reach the controller…
+        with patch.object(
+            self.window.dialogs, "show_message", return_value="sent"
+        ) as real:
+            self.assertEqual(self.window.show_message("T", "M"), "sent")
+            real.assert_called_once_with("T", "M", None)
+
+        with patch.object(self.window.dialogs, "_show_confirm_dialog") as real:
+            self.window._show_confirm_dialog("T", "M", "OK", lambda: None)
+            real.assert_called_once()
+
+        # …and the controller builds the real Adw alert (G-09).
+        dialog = self.window.dialogs.show_message(
+            "Something happened", "Details."
+        )
+        self.assertIsNotNone(dialog)
+
     @staticmethod
     def _report(dialog):
         buffer_ = dialog._buffer
