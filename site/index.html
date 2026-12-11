@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Appector — manage every app on your Linux desktop</title>
+  <meta name="description" content="Appector lists, installs, updates and removes software across APT, Snap, Flatpak, AppImage and manual installs on Debian-based Linux.">
+  <meta name="theme-color" content="#101014">
+  <link rel="icon" href="img/appector-icon.png" type="image/png">
+  <meta property="og:title" content="Appector — manage every app on your Linux desktop">
+  <meta property="og:description" content="One window for APT, Snap, Flatpak, AppImage and manual installs.">
+  <meta property="og:image" content="img/social-preview.png">
+  <meta property="og:type" content="website">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="wrap topbar-inner">
+    <a class="brand" href="#top">
+      <img src="img/appector-icon.png" width="32" height="32" alt="">
+      <span>Appector</span>
+    </a>
+    <nav>
+      <a href="#features">Features</a>
+      <a href="#screenshots">Screenshots</a>
+      <a href="#install">Install</a>
+      <a class="ghost" href="https://github.com/ell-shad/appector">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="top">
+
+  <section class="hero wrap">
+    <img class="hero-icon" src="img/appector-icon.png" width="112" height="112" alt="Appector app icon: a package box and magnifying glass">
+    <h1>One window for every app on your Linux desktop</h1>
+    <p class="lead">
+      Appector lists, installs, updates and removes software across APT, Snap, Flatpak,
+      AppImage and manual installs. Destructive actions always show a preview first.
+    </p>
+    <div class="actions">
+      <a class="button primary" href="https://github.com/ell-shad/appector/releases/latest">Download the .deb</a>
+      <a class="button" href="#install">Add the APT repository</a>
+    </div>
+    <p class="note">Free and open source · GPL-3.0 · Debian-based systems · Beta</p>
+    <figure class="shot hero-shot">
+      <img src="img/appector-grid-view.png" width="2708" height="1878" alt="Appector grid view showing installed applications as cards">
+    </figure>
+  </section>
+
+  <section id="features" class="wrap section">
+    <h2>Features</h2>
+    <div class="grid">
+      <article class="card">
+        <h3>See everything in one list</h3>
+        <p>APT, Snap, Flatpak, AppImage and detected manual installs, side by side. Switch between an app grid and a detailed list.</p>
+      </article>
+      <article class="card">
+        <h3>Remove apps in batches</h3>
+        <p>Select many apps and remove them together. Each preview names the packages and the risk, before you confirm.</p>
+      </article>
+      <article class="card">
+        <h3>Install from files</h3>
+        <p>Install <code>.deb</code>, <code>.AppImage</code> and <code>.flatpakref</code> files, or an app from Flathub by name or URL. Drag and drop works too.</p>
+      </article>
+      <article class="card">
+        <h3>Check updates in one place</h3>
+        <p>Find available updates for APT, Snap and Flatpak apps without opening each tool.</p>
+      </article>
+      <article class="card">
+        <h3>Find duplicates</h3>
+        <p>Find the same app installed from more than one source, then keep the copy you want.</p>
+      </article>
+      <article class="card">
+        <h3>Clean leftovers</h3>
+        <p>Remove leftover APT and Flatpak configuration. Appector backs up configuration files before it deletes them.</p>
+      </article>
+    </div>
+  </section>
+
+  <section id="screenshots" class="wrap section">
+    <h2>Screenshots</h2>
+    <div class="shots">
+      <figure class="shot">
+        <img src="img/appector-list-view.png" width="2708" height="1878" alt="Appector list view with package details" loading="lazy">
+        <figcaption>List view with details and source filters</figcaption>
+      </figure>
+      <figure class="shot">
+        <img src="img/install-files.png" width="1140" height="664" alt="Install apps from files dialog with package review" loading="lazy">
+        <figcaption>Review a local package before you install it</figcaption>
+      </figure>
+      <figure class="shot">
+        <img src="img/install-flathub.png" width="1614" height="612" alt="Install from Flathub dialog" loading="lazy">
+        <figcaption>Install from Flathub by app ID or link</figcaption>
+      </figure>
+      <figure class="shot">
+        <img src="img/cleanup-residuals.png" width="1300" height="1120" alt="Cleanup residuals dialog listing leftover configuration" loading="lazy">
+        <figcaption>Preview a residual cleanup before anything is removed</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section id="install" class="wrap section">
+    <h2>Install</h2>
+    <p class="section-lead">Appector needs a Debian-based system. Ubuntu 26.04 amd64 is the target. Other distributions are not yet tested.</p>
+
+    <div class="install-grid">
+      <div class="panel">
+        <h3>APT repository <span class="pill">Recommended</span></h3>
+        <p>One-time setup. After this, <code>apt upgrade</code> and Ubuntu Software Center keep Appector up to date.</p>
+<pre><code>sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://raw.githubusercontent.com/ell-shad/appector/main/apt/keys/appector-archive-keyring.asc \
+  | sudo tee /etc/apt/keyrings/appector-archive-keyring.asc &gt; /dev/null
+echo "deb [signed-by=/etc/apt/keyrings/appector-archive-keyring.asc] https://ell-shad.github.io/appector stable main" \
+  | sudo tee /etc/apt/sources.list.d/appector.list &gt; /dev/null
+sudo apt update
+sudo apt install appector</code></pre>
+      </div>
+
+      <div class="panel">
+        <h3>Single <code>.deb</code></h3>
+        <p>Download the package and the checksum file from the latest release, then verify and install.</p>
+<pre><code>sha256sum --check SHA256SUMS
+sudo apt install ./appector_&lt;version&gt;_all.deb</code></pre>
+        <p class="small">A downloaded <code>.deb</code> does not receive updates through <code>apt upgrade</code>. Use the APT repository for that.</p>
+      </div>
+    </div>
+
+    <p class="small">
+      Build from source:
+      <a href="https://github.com/ell-shad/appector#build-from-source">instructions in the README</a>.
+      Read the <a href="https://github.com/ell-shad/appector/blob/main/README.md">full documentation</a>,
+      or report a bug in the <a href="https://github.com/ell-shad/appector/issues">issue tracker</a>.
+    </p>
+  </section>
+
+  <section class="wrap section">
+    <div class="notice">
+      <h2>Before you install</h2>
+      <p>
+        Appector is in beta and only supports Debian-based distributions. Backup and restore are not implemented yet.
+        Removal and cleanup can delete packages, configuration and files. Read each preview and confirmation.
+        Use it on a live system at your own risk.
+      </p>
+    </div>
+  </section>
+
+</main>
+
+<footer>
+  <div class="wrap footer-inner">
+    <p>© 2026 Elshad Guliyev · GPL-3.0</p>
+    <nav>
+      <a href="https://github.com/ell-shad/appector">Source</a>
+      <a href="https://github.com/ell-shad/appector/releases">Releases</a>
+      <a href="https://github.com/ell-shad/appector/blob/main/SECURITY.md">Security</a>
+      <a href="https://github.com/ell-shad/appector/issues">Issues</a>
+    </nav>
+  </div>
+  <p class="wrap small">Appector is not affiliated with or endorsed by Debian, Ubuntu, Canonical, Flathub or the Snap Store.</p>
+</footer>
+
+</body>
+</html>
