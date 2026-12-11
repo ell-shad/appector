@@ -774,6 +774,9 @@ class PolkitPolicyTests(unittest.TestCase):
                     0,
                     f"{action} is not registered with polkit:\n{result.output}",
                 )
+                # pkaction exits 0 even for an unknown action, so the
+                # registration is proven by the policy's contents.
+                self.assertNotIn("No action with action id", result.output)
                 # auth_admin_keep == an administrator must authenticate, and
                 # the consent is remembered briefly. That prompt is the
                 # consent boundary (ADR-0003, S-03).
