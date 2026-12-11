@@ -1518,6 +1518,45 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
         )
         self.assertIsNotNone(dialog)
 
+    def test_remaining_dialog_builders_live_in_ui(self):
+        # A-01 seam 14: the remaining dialog builders — about, the
+        # shortcuts window and the export chooser — leave window.py;
+        # the shortcut tables move to appector/ui/ so the controller
+        # can build the help without importing the window.
+        from appector import window as window_module
+        from appector.ui import shortcuts as shortcuts_module
+
+        self.assertFalse(hasattr(window_module, "SHORTCUT_GROUPS"))
+        self.assertTrue(hasattr(shortcuts_module, "SHORTCUT_GROUPS"))
+        self.assertFalse(
+            hasattr(type(self.window), "_show_export_app_list_dialog"),
+            "the export chooser still sits on the window",
+        )
+        self.assertFalse(
+            hasattr(type(self.window), "on_export_app_list_chooser_response"),
+            "the chooser callback still sits on the window",
+        )
+        # The string-pinned window actions stay as delegates.
+        self.assertTrue(hasattr(type(self.window), "show_about_dialog"))
+        self.assertTrue(hasattr(type(self.window), "show_shortcuts_window"))
+
+        # The pinned export handlers reach the controller.
+        with patch.object(
+            self.window.dialogs, "_show_export_app_list_dialog"
+        ) as real:
+            self.window.on_export_app_list_clicked()
+            real.assert_called_once_with("csv")
+            self.window.on_export_app_list_json_clicked()
+            real.assert_called_with("json")
+
+        # The moved builder still constructs — and parents on the window.
+        with patch("appector.ui.controllers.dialogs.Gtk.FileDialog") as fd:
+            self.window.dialogs._show_export_app_list_dialog("csv")
+            fd.new.return_value.save.assert_called_once()
+            self.assertIs(
+                fd.new.return_value.save.call_args.args[0], self.window
+            )
+
     @staticmethod
     def _report(dialog):
         buffer_ = dialog._buffer
