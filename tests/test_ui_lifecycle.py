@@ -1918,6 +1918,32 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             hasattr(type(self.window), "on_cleanup_residuals_clicked")
         )
 
+    def test_ui_state_module_holds_the_persisted_state(self):
+        # A-01 seam 23: the persisted UI state (path, load, save,
+        # restore) lives in appector/ui/ui_state.py. The window keeps
+        # only save_ui_state — the grid controller calls it — and
+        # reroutes its own init/restore/map call sites.
+        from appector.ui.ui_state import UiState
+
+        self.assertIsInstance(self.window.ui_state, UiState)
+        self.assertIs(self.window.ui_state.window, self.window)
+
+        # The cross-module save entry stays a window delegate.
+        with patch.object(self.window.ui_state, "save_ui_state") as real:
+            self.window.save_ui_state()
+            real.assert_called_once_with()
+
+        # The path/load/restore trio left MainWindow.
+        for name in ("_ui_state_path", "load_ui_state", "restore_ui_state"):
+            self.assertFalse(
+                hasattr(type(self.window), name),
+                f"MainWindow still owns {name}",
+            )
+            self.assertTrue(hasattr(self.window.ui_state, name))
+
+        # The save entry stays on the window.
+        self.assertTrue(hasattr(type(self.window), "save_ui_state"))
+
     @staticmethod
     def _report(dialog):
         buffer_ = dialog._buffer

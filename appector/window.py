@@ -1,4 +1,3 @@
-import json
 
 import gi
 
@@ -30,10 +29,10 @@ from .ui.tasks import run_async
 from .flow import FlowCoordinator
 from . import __version__
 from .updater import check_for_update
-from ._proc import _log_action, state_dir
-from .paths import write_private_json
+from ._proc import state_dir
 from .ui.shortcuts import SHORTCUT_ACCELERATORS, _SCOPE_ACTIONS
 from .ui.a11y import _set_accessible_label
+from .ui.ui_state import UiState
 
 
 def _app_coordinator(app):
@@ -96,6 +95,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.grid_ui = GridViewController(self)
         # A-01 seam 20: the empty-state region.
         self.empty_state = EmptyStateController(self)
+        # A-01 seam 23: the persisted UI state.
+        self.ui_state = UiState(self)
         # Staged removal marks survive restarts; keys that no longer match a
         # scanned app are pruned on the first scan.
         self.marked_keys = self.marks.load_marked_keys()
@@ -134,7 +135,7 @@ class MainWindow(Adw.ApplicationWindow):
         # against a scan that may run ungated behind a report.
         self._scanning = False
         self._selection_ui_pending = False
-        self.view_mode = self.load_ui_state().get("view_mode", "table")
+        self.view_mode = self.ui_state.load_ui_state().get("view_mode", "table")
         if self.view_mode not in {"table", "grid"}:
             self.view_mode = "table"
 
@@ -322,7 +323,7 @@ class MainWindow(Adw.ApplicationWindow):
             "installed": self.installed_column,
         }
 
-        self.restore_ui_state()
+        self.ui_state.restore_ui_state()
         self.connect("close-request", self.on_close_request)
         # A window of the right size should open at that size, not just hint it.
         self.connect("map", self._on_map_once)
@@ -489,93 +490,9 @@ class MainWindow(Adw.ApplicationWindow):
         self.flow_ui._on_flow_changed()
         self.scanning.on_reload_clicked(self.reload_button)
 
-    def _ui_state_path(self):
-        return self._state_dir() / "ui.json"
-
-    def load_ui_state(self):
-        try:
-            path = self._ui_state_path()
-            data = json.loads(path.read_text(encoding="utf-8"))
-
-            if isinstance(data, dict):
-                return data
-        except Exception:
-            pass
-
-        return {}
-
     def save_ui_state(self):
-        try:
-            state = self.load_ui_state()
-
-            if hasattr(self, "column_widgets"):
-                widths = {}
-
-                for title, column in self.column_widgets.items():
-                    try:
-                        width = column.get_width()
-
-                        if width > 0:
-                            widths[title] = width
-                    except Exception:
-                        continue
-
-                state["column_widths"] = widths
-
-            try:
-                state["window_size"] = [
-                    self.get_width(),
-                    self.get_height(),
-                ]
-            except Exception:
-                pass
-            state["view_mode"] = self.view_mode
-            state["show_installed_column"] = bool(
-                getattr(self, "show_installed_column", False)
-            )
-
-            write_private_json(self._ui_state_path(), state)
-        except Exception as error:
-            # Saving view state is a convenience, but a failure should not
-            # vanish silently: leave an audit line instead of a traceback.
-            _log_action(f"UI_STATE_SAVE_FAILED error={error}")
-
-    def restore_ui_state(self):
-        state = self.load_ui_state()
-
-        size = state.get("window_size")
-
-        if isinstance(size, list) and len(size) == 2:
-            try:
-                self.set_default_size(int(size[0]), int(size[1]))
-            except Exception:
-                pass
-
-        widths = state.get("column_widths", {})
-
-        if isinstance(widths, dict) and hasattr(self, "column_widgets"):
-            for title, width in widths.items():
-                column = self.column_widgets.get(title)
-
-                if column:
-                    try:
-                        column.set_fixed_width(int(width))
-                    except Exception:
-                        continue
-
-        shown = state.get("show_installed_column")
-        if isinstance(shown, bool):
-            self.columns._set_installed_column_visible(shown)
-
-            try:
-                action = self.action_group.lookup_action(
-                    "toggle-installed-column"
-                )
-            except Exception:
-                action = None
-
-            if action is not None:
-                action.set_state(GLib.Variant.new_boolean(shown))
+        """A-01: the persisted UI state lives in the module."""
+        return self.ui_state.save_ui_state()
 
     def _on_map_once(self, *_args):
         """Re-assert the saved window size the first time the window is shown.
@@ -591,7 +508,7 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _apply_window_size_on_map(self):
         """Apply the stored window size; runs from the main loop."""
-        state = self.load_ui_state()
+        state = self.ui_state.load_ui_state()
         size = state.get("window_size")
 
         if not (isinstance(size, list) and len(size) == 2):
