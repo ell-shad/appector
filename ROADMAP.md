@@ -384,9 +384,9 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       mark lifecycle, the scope-filter region, the dialog builders (alerts,
       about, shortcuts, export chooser — plus the shortcut tables relocated to
       `appector/ui/shortcuts.py`), the scanning workflow, the four column-view
-      regions, the context-menu builders and the grid card view are extracted
-      (fifteen controller modules, two small shared modules, eighteen
-      seams).** Seam 1: the leftover-purge
+      regions, the context-menu builders, the grid card view and the CONCUR-1
+      flow helpers are extracted (sixteen controller modules, two small shared
+      modules, nineteen seams).** Seam 1: the leftover-purge
       workflow (preview scan → selection → simulation plan/consent → purge execution;
       nine methods) → `appector/ui/controllers/maintenance.py`
       (`MaintenanceController`; reaches the window only via `self.window`, owns its
@@ -534,7 +534,20 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       the toggle as a one-line delegate (residuals signature pin + two init
       connects) and reroutes the two unpinned factory connects. The controller
       takes over `is_blocked` (dead window import) alongside `Pango`.
-      `window.py` 6,344 → **2,058 lines** (−4,286); thirty-eight
+      Seam 19: the CONCUR-1 region — `begin_flow`, `_on_flow_changed`,
+      `_finish_flow`, `_release_flow` and `_close_flow_dialog` (five
+      methods) → `appector/ui/controllers/flow.py` (`FlowController`,
+      registered `self.flow_ui` so it cannot read like a `Flow` next to
+      `coordinator.flow`); the window keeps **four one-line delegates**
+      (`begin_flow` / `_finish_flow` / `_release_flow` /
+      `_close_flow_dialog` — ~120 cross-module call sites across the
+      other controllers plus direct test calls), while the observer
+      `coordinator.observe(...)` and the restore-time call reroute
+      straight to the controller, so `_on_flow_changed` leaves
+      `MainWindow` entirely. The controller registers *before* the
+      observe line (right after the coordinator is created) and takes
+      over `InvalidTransition` (dead window import).
+      `window.py` 6,344 → **1,945 lines** (−4,399); thirty-eight
       dead imports dropped along the way (the window no longer builds any
       `TaskProgressDialog`); the Flatpak functions import from `managers.flatpak`
       directly (A-03 direction); the shared `_shorten_text` helper stays.
@@ -543,12 +556,11 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       `_install_workflow` families in `tests/test_ui_lifecycle.py` re-pointed at
       their controller modules, new GUI cases for the flatpakref app-id batch, the
       flatpak source install, the install-dialog, filtering, selection, marks,
-      scope, dialogs, scanning, column, context-menu and grid-view controllers
-      (including the remaining about/shortcuts/export builders), plus
+      scope, dialogs, scanning, column, context-menu, grid-view and flow
+      controllers (including the remaining about/shortcuts/export builders), plus
       delegate/ownership cases for removal, updates and file-install.
       **Not visually verified** (headless env; executed under Xvfb). Next
-      seams: the CONCUR-1 flow coordinator (four pinned delegates + the
-      observer reroutes), the empty-state region and the context-menu wiring
+      seams: the empty-state region and the context-menu wiring
       (`build_context_menu_model` / `update_context_menu_state` →
       `context_menu.py`); the purge/residuals UI block and the UI-state
       module follow, then the composition-root pass (layout + signal wiring
