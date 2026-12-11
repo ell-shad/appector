@@ -1435,6 +1435,42 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
         self.assertEqual(self.window.selected_count, 0)
         self.assertFalse(self.window._selection_ui_pending)
 
+    def test_mark_lifecycle_lives_in_its_own_controller(self):
+        # A-01 seam 11: mark persistence + marking + bulk marking are
+        # owned by MarksController; the window keeps the pinned button
+        # handlers as one-line delegates.
+        self.assertIs(self.window.marks.window, self.window)
+        for attr in ("mark_items", "update_marked_ui", "load_marked_keys"):
+            self.assertFalse(
+                hasattr(type(self.window), attr),
+                f"{attr} still sits on the window",
+            )
+        self.assertTrue(hasattr(type(self.window), "on_mark_clicked"))
+
+        # The pinned delegate still reaches the controller.
+        self.window.save_marked_keys()
+
+        # And the controller drives the window-owned mark state.
+        from appector.actions import app_key
+        from appector.app_item import AppItem
+        from appector.models import AppEntry
+
+        item = AppItem(
+            AppEntry(
+                name="x",
+                manager="APT",
+                source="s",
+                package_id="p",
+                is_gui_app=True,
+            )
+        )
+        self.window.marks.mark_items([item])
+        key = app_key(item)
+        self.assertIn(key, self.window.marked_keys)
+        # Leave no trace for the other tests.
+        self.window.marks.unmark_items([item])
+        self.assertNotIn(key, self.window.marked_keys)
+
     @staticmethod
     def _report(dialog):
         buffer_ = dialog._buffer

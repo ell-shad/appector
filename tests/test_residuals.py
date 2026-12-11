@@ -517,16 +517,18 @@ class MarkPersistenceTests(unittest.TestCase):
     def _stub(self):
         from types import SimpleNamespace
 
+        from appector.ui.controllers.marks import MarksController
         from appector.window import MainWindow
 
         stub = SimpleNamespace()
         stub.marked_keys = {"APT::vim", "Snap::firefox"}
+        # A-01: persistence moved to its controller; the stub plays the
+        # controller's window, so window-owned state reads still work.
+        marks = MarksController(stub)
+        stub.marks = marks
         stub._state_dir = lambda: MainWindow._state_dir(stub)
-        stub._write_private_json = lambda path, payload: (
-            MainWindow._write_private_json(stub, path, payload)
-        )
-        stub.load_marked_keys = lambda: MainWindow.load_marked_keys(stub)
-        stub.save_marked_keys = lambda: MainWindow.save_marked_keys(stub)
+        stub.load_marked_keys = lambda: marks.load_marked_keys()
+        stub.save_marked_keys = lambda: marks.save_marked_keys()
         return stub
 
     def _mark_file(self):
