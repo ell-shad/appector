@@ -1722,6 +1722,33 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
         # The selection entry point stays a window delegate.
         self.assertTrue(hasattr(type(self.window), "get_selected_items"))
 
+    def test_grid_view_region_lives_in_its_own_controller(self):
+        # A-01 seam 18: the grid card factories and the view-mode
+        # toggle are owned by GridViewController; the window keeps the
+        # toggle as a delegate (residuals signature pin + init wiring).
+        from appector.ui.controllers.grid_view import GridViewController
+
+        self.assertIsInstance(self.window.grid_ui, GridViewController)
+        self.assertIs(self.window.grid_ui.window, self.window)
+
+        # The pinned delegate forwards to the controller.
+        with patch.object(
+            self.window.grid_ui, "on_view_mode_toggled"
+        ) as real:
+            self.window.on_view_mode_toggled("button", "grid")
+            real.assert_called_once_with("button", "grid")
+
+        # The cell factories left MainWindow.
+        for name in ("on_setup_grid_item", "on_bind_grid_item"):
+            self.assertFalse(
+                hasattr(type(self.window), name),
+                f"MainWindow still owns {name}",
+            )
+            self.assertTrue(hasattr(self.window.grid_ui, name))
+
+        # The toggle stays on the window (signature pin).
+        self.assertTrue(hasattr(type(self.window), "on_view_mode_toggled"))
+
     @staticmethod
     def _report(dialog):
         buffer_ = dialog._buffer

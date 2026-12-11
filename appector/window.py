@@ -6,7 +6,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("GdkPixbuf", "2.0")
 
-from gi.repository import Gtk, Adw, Gio, GLib, Gdk, Pango
+from gi.repository import Gtk, Adw, Gio, GLib, Gdk
 
 from .app_item import AppItem
 from .ui.controllers.maintenance import MaintenanceController
@@ -23,15 +23,13 @@ from .ui.controllers.dialogs import DialogsController
 from .ui.controllers.scanning import ScanningController
 from .ui.controllers.columns import ColumnsController
 from .ui.controllers.context_menu import ContextMenuController
+from .ui.controllers.grid_view import GridViewController
 from .ui.tasks import run_async
 from .flow import FlowCoordinator, InvalidTransition
 from . import __version__
 from .updater import check_for_update
 from ._proc import _log_action, state_dir
 from .paths import write_private_json
-from .policy import (
-    is_blocked,
-)
 from .residual import (
     get_purge_backup_summaries,
     list_purge_backups,
@@ -98,6 +96,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.columns = ColumnsController(self)
         # A-01 seam 17: the context menu.
         self.context_menu = ContextMenuController(self)
+        # A-01 seam 18: the grid card view.
+        self.grid_ui = GridViewController(self)
         # Staged removal marks survive restarts; keys that no longer match a
         # scanned app are pruned on the first scan.
         self.marked_keys = self.marks.load_marked_keys()
@@ -345,8 +345,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.column_scrolled = scrolled
 
         grid_factory = Gtk.SignalListItemFactory()
-        grid_factory.connect("setup", self.on_setup_grid_item)
-        grid_factory.connect("bind", self.on_bind_grid_item)
+        grid_factory.connect("setup", self.grid_ui.on_setup_grid_item)
+        grid_factory.connect("bind", self.grid_ui.on_bind_grid_item)
         self.grid_view = Gtk.GridView.new(self.selection, grid_factory)
         self.grid_view.set_min_columns(1)
         self.grid_view.set_max_columns(6)
@@ -1923,128 +1923,8 @@ class MainWindow(Adw.ApplicationWindow):
         return expander
 
     def on_view_mode_toggled(self, button, mode):
-        if not button.get_active():
-            return
-        self.view_mode = mode
-        if hasattr(self, "view_stack"):
-            self.view_stack.set_visible_child_name(mode)
-        self.save_ui_state()
-
-    def on_setup_grid_item(self, factory, list_item):
-        card = Gtk.Frame()
-        card.add_css_class("app-grid-card")
-
-        content = Gtk.Box(
-            orientation=Gtk.Orientation.VERTICAL,
-            spacing=10,
-        )
-        content.set_margin_top(12)
-        content.set_margin_bottom(12)
-        content.set_margin_start(12)
-        content.set_margin_end(12)
-
-        header = Gtk.Box(
-            orientation=Gtk.Orientation.HORIZONTAL,
-            spacing=10,
-        )
-        check = Gtk.CheckButton()
-        check.set_valign(Gtk.Align.START)
-        icon = Gtk.Image()
-        icon.set_pixel_size(40)
-        icon.set_valign(Gtk.Align.START)
-        name = Gtk.Label()
-        name.set_xalign(0)
-        name.set_yalign(0)
-        name.set_wrap(True)
-        name.set_max_width_chars(28)
-        name.set_hexpand(True)
-        name.add_css_class("heading")
-        header.append(check)
-        header.append(icon)
-        header.append(name)
-
-        package_id = Gtk.Label()
-        package_id.set_xalign(0)
-        package_id.set_wrap(True)
-        package_id.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-        package_id.set_max_width_chars(40)
-        package_id.set_selectable(True)
-        package_id.add_css_class("caption")
-        package_id.add_css_class("dim-label")
-        origin = Gtk.Label()
-        origin.set_xalign(0)
-        origin.set_ellipsize(Pango.EllipsizeMode.END)
-        origin.set_max_width_chars(40)
-        origin.add_css_class("dim-label")
-        extra = Gtk.Label()
-        extra.set_xalign(0)
-        extra.set_ellipsize(Pango.EllipsizeMode.END)
-        extra.set_max_width_chars(40)
-        extra.add_css_class("caption")
-        extra.add_css_class("dim-label")
-
-        content.append(header)
-        content.append(package_id)
-        content.append(origin)
-        content.append(extra)
-        card.set_child(content)
-        list_item.set_child(card)
-
-    def on_bind_grid_item(self, factory, list_item):
-        item = list_item.get_item()
-        card = list_item.get_child()
-        if item is None or card is None:
-            return
-
-        # G-09: the card remembers its item so a right-click can pick it
-        # (the grid has no get_row_at_y like the table view).
-        card._app_item = item
-
-        content = card.get_child()
-        header = content.get_first_child()
-        check = header.get_first_child()
-        icon = check.get_next_sibling()
-        name = icon.get_next_sibling()
-        package_id = header.get_next_sibling()
-        origin = package_id.get_next_sibling()
-        extra = origin.get_next_sibling()
-
-        handler_id = getattr(check, "_app_manager_handler_id", None)
-        if handler_id is not None:
-            try:
-                check.handler_disconnect(handler_id)
-            except (TypeError, RuntimeError):
-                pass
-        check.set_active(bool(item.marked))
-        check.set_sensitive(not is_blocked(item))
-        check.set_tooltip_text(
-            "This package is protected from removal."
-            if is_blocked(item)
-            else f"Mark {item.name} for removal"
-        )
-        check._app_manager_handler_id = check.connect(
-            "toggled",
-            self.on_check_toggled,
-            item,
-        )
-
-        name.set_label(item.name or item.package_id)
-        name.set_tooltip_text(item.name or item.package_id)
-        package_id.set_label(item.package_id)
-        package_id.set_tooltip_text(item.package_id)
-        origin.set_label(f"{item.manager} · {item.source}")
-        origin.set_tooltip_text(f"{item.manager} · {item.source}")
-        if extra is not None:
-            bits = []
-            if getattr(item, "version", ""):
-                bits.append(str(item.version))
-            if getattr(item, "is_duplicate", False):
-                bits.append("Duplicate")
-            extra.set_label(" · ".join(bits))
-            extra.set_visible(bool(bits))
-        # G-02: the grid card asks for 40 px; the shared helper must not
-        # override it back to the list-view 16 px.
-        self.columns.set_image_from_icon(icon, item.icon, pixel_size=40)
+        """A-01: the grid card view lives in the controller."""
+        return self.grid_ui.on_view_mode_toggled(button, mode)
 
     def on_activate(self, column_view, position):
         """A-01: the column builders live in the controller."""

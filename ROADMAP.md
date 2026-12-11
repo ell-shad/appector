@@ -384,8 +384,9 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       mark lifecycle, the scope-filter region, the dialog builders (alerts,
       about, shortcuts, export chooser — plus the shortcut tables relocated to
       `appector/ui/shortcuts.py`), the scanning workflow, the four column-view
-      regions and the context-menu builders are extracted (fourteen controller
-      modules, two small shared modules, seventeen seams).** Seam 1: the leftover-purge
+      regions, the context-menu builders and the grid card view are extracted
+      (fifteen controller modules, two small shared modules, eighteen
+      seams).** Seam 1: the leftover-purge
       workflow (preview scan → selection → simulation plan/consent → purge execution;
       nine methods) → `appector/ui/controllers/maintenance.py`
       (`MaintenanceController`; reaches the window only via `self.window`, owns its
@@ -526,7 +527,14 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       (`get_selected_items`, the seam-10 selection delegate) simply stays.
       The controller imports `DetailsWindow` itself (no test patches that
       path); the now-dead window `DetailsWindow` import drops.
-      `window.py` 6,344 → **2,178 lines** (−4,166); thirty-eight
+      Seam 18: the grid region — `on_view_mode_toggled` plus the two card
+      factories `on_setup_grid_item` / `on_bind_grid_item` (three methods) →
+      `appector/ui/controllers/grid_view.py` (`GridViewController`, registered
+      `self.grid_ui` because `self.grid_view` is the widget); the window keeps
+      the toggle as a one-line delegate (residuals signature pin + two init
+      connects) and reroutes the two unpinned factory connects. The controller
+      takes over `is_blocked` (dead window import) alongside `Pango`.
+      `window.py` 6,344 → **2,058 lines** (−4,286); thirty-eight
       dead imports dropped along the way (the window no longer builds any
       `TaskProgressDialog`); the Flatpak functions import from `managers.flatpak`
       directly (A-03 direction); the shared `_shorten_text` helper stays.
@@ -535,13 +543,16 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       `_install_workflow` families in `tests/test_ui_lifecycle.py` re-pointed at
       their controller modules, new GUI cases for the flatpakref app-id batch, the
       flatpak source install, the install-dialog, filtering, selection, marks,
-      scope, dialogs, scanning, column and context-menu controllers (including
-      the remaining about/shortcuts/export builders), plus delegate/ownership
-      cases for removal, updates and file-install. **Not visually verified**
-      (headless env; executed under Xvfb). Next seams: the grid/view-mode
-      region and the CONCUR-1 flow coordinator + "Actions for context menu"
-      wiring regions; the composition-root pass (layout + signal wiring only,
-      ≲1,200 lines) follows.*
+      scope, dialogs, scanning, column, context-menu and grid-view controllers
+      (including the remaining about/shortcuts/export builders), plus
+      delegate/ownership cases for removal, updates and file-install.
+      **Not visually verified** (headless env; executed under Xvfb). Next
+      seams: the CONCUR-1 flow coordinator (four pinned delegates + the
+      observer reroutes), the empty-state region and the context-menu wiring
+      (`build_context_menu_model` / `update_context_menu_state` →
+      `context_menu.py`); the purge/residuals UI block and the UI-state
+      module follow, then the composition-root pass (layout + signal wiring
+      only, ≲1,200 lines).*
 - [ ] **ASYNC-1** — one background primitive (single `run_in_thread(cb)` posting via
       `GLib.idle_add`; ban bare `threading.Thread` in UI code) + one result type
       `OpResult { status: ok|failed|cancelled|drift, message, details, exit_code }` +
