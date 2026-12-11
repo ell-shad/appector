@@ -320,6 +320,10 @@ class InstallFilesController:
             # handler, so the verdict is read one idle turn later.
             if confirmed["accepted"]:
                 return False
+            if flow.terminal:
+                # A second "closed" must not discard the review or reopen
+                # the gate twice: the decline path is idempotent.
+                return False
             # Declined: nothing ran, so the staged copies are discarded
             # here — the batch worker only closes the review when it runs.
             review.close()
