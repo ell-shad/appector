@@ -22,6 +22,7 @@ from .ui.controllers.install_dialog import InstallDialogController
 from .ui.controllers.filtering import FilteringController
 from .ui.controllers.selection import SelectionController
 from .ui.controllers.marks import MarksController
+from .ui.controllers.scope import ScopeController
 from .ui.tasks import run_async
 from .ui.icons import IconPixbufCache
 from .flow import FlowCoordinator, InvalidTransition
@@ -178,6 +179,8 @@ class MainWindow(Adw.ApplicationWindow):
         # A-01 seam 11: mark persistence + marking (registered
         # before the mark load below, which goes through it).
         self.marks = MarksController(self)
+        # A-01 seam 12: the scope-filter region.
+        self.scope_filter = ScopeController(self)
         # Staged removal marks survive restarts; keys that no longer match a
         # scanned app are pruned on the first scan.
         self.marked_keys = self.marks.load_marked_keys()
@@ -1006,8 +1009,8 @@ class MainWindow(Adw.ApplicationWindow):
             return
 
         self.scope = scope
-        self._sync_legacy_scope_flags()
-        hidden_count = self._unmark_hidden_advanced_items()
+        self.scope_filter._sync_legacy_scope_flags()
+        hidden_count = self.scope_filter._unmark_hidden_advanced_items()
 
         if hidden_count:
             self.show_toast(
@@ -1695,7 +1698,7 @@ class MainWindow(Adw.ApplicationWindow):
         for scope in ("all", "apps", "system"):
             button = Gtk.ToggleButton(label=scope.capitalize())
             button.set_hexpand(True)
-            button.connect("toggled", self.on_scope_toggled, scope)
+            button.connect("toggled", self.scope_filter.on_scope_toggled, scope)
             if scope_group is None:
                 scope_group = button
             else:
@@ -3149,60 +3152,6 @@ class MainWindow(Adw.ApplicationWindow):
     # ------------------------------------------------------------
     # Scope filter
     # ------------------------------------------------------------
-
-    def on_scope_toggled(self, button, scope):
-        if not button.get_active():
-            return
-        self.set_scope(scope)
-        self.custom_filter.changed(Gtk.FilterChange.DIFFERENT)
-        self.update_empty_state()
-
-    def _sync_legacy_scope_flags(self):
-        """Keep the scope-derived visibility booleans consistent.
-
-        `filter_func` decides visibility directly from `self.scope`. These
-        flags mirror that decision so other helpers (marked-entry cleanup,
-        leftover selection state) stay consistent with what is on screen.
-        """
-        scope = self.scope
-        self.show_advanced_apps = scope in {"all", "system"}
-        self.hide_basic_apps = scope == "system"
-        self.show_leftovers = scope in {"all", "system"}
-
-    def _entry_hidden_by_advanced_options(self, app):
-        """Whether the scope selector hides this entry.
-
-        Mirrors the scope branch of `filter_func` exactly, so marks are only
-        cleared for entries that actually disappear from the list.
-        """
-        is_advanced = self.filtering._is_advanced_item(app)
-        scope = getattr(self, "scope", "all")
-
-        if scope == "apps":
-            return is_advanced
-        if scope == "system":
-            return not is_advanced
-        return False
-
-    def _unmark_hidden_advanced_items(self):
-        """Drop marks for entries the scope filter now hides.
-
-        Returns the number of marks that were cleared so callers can tell the
-        user why their selection changed.
-        """
-        hidden_keys = {
-            app_key(app)
-            for app in self.current_apps
-            if self._entry_hidden_by_advanced_options(app)
-        }
-
-        removed = len(self.marked_keys & hidden_keys)
-
-        if removed:
-            self.marked_keys.difference_update(hidden_keys)
-            self.save_marked_keys()
-
-        return removed
 
     def on_remove_marked_clicked(self, button=None):
         """A-01: the batch-removal workflow lives in the controller."""

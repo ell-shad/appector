@@ -378,11 +378,11 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       - dialog builders into `appector/ui/`;
       - MainWindow as **composition root** (layout + signal wiring only), target ≲1,200 lines.
       - Extract selection/filter/persisted-mark state into an owned state module (R2).
-      *Progress (2026-12-11): **seams 1-11 landed — maintenance, removal, updates, the
+      *Progress (2026-12-11): **seams 1-12 landed — maintenance, removal, updates, the
       whole install-files family (deb + flatpakref), flatpak installation, the
-      install dialog, the list's filtering + sorting, the selection bookkeeping and
-      now the mark lifecycle are extracted (nine controller modules, eleven
-      seams).** Seam 1: the leftover-purge
+      install dialog, the list's filtering + sorting, the selection bookkeeping, the
+      mark lifecycle and the scope-filter region are extracted (ten controller
+      modules, twelve seams).** Seam 1: the leftover-purge
       workflow (preview scan → selection → simulation plan/consent → purge execution;
       nine methods) → `appector/ui/controllers/maintenance.py`
       (`MaintenanceController`; reaches the window only via `self.window`, owns its
@@ -452,7 +452,20 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       `save_marked_keys()` calls keep the window delegate), and the residuals
       `MarkPersistenceTests` stub now hosts the controller (its dead
       `_write_private_json` binding — a symbol that no longer exists — was
-      dropped). `window.py` 6,344 → **3,270 lines** (−3,074); thirty-eight
+      dropped). Seam 12: the scope-filter region — the sidebar scope toggle, the
+      scope-derived visibility booleans, the `filter_func` mirror marks are
+      checked against, and the marked-entry cleanup for entries the scope hides
+      (four methods) → `appector/ui/controllers/scope.py` (`ScopeController`,
+      registered as `self.scope_filter` because `self.scope` is already the
+      scope string); `window.py` keeps `set_scope` as the state switchboard
+      (defined with the init-time state; it now calls the controller for the
+      flag sync + hidden-mark cleanup) and keeps `on_remove_marked_clicked`
+      (the seam-3 delegate) plus `_shorten_text` (shared with `removal.py` and
+      `flatpak_install.py`); the three call sites reroute straight to
+      `self.scope_filter` (the toggle's `connect`, and the two calls in
+      `set_scope`), and the residuals `on_scope_toggled` signature pin moved to
+      the controller class while `ScopeFilterTests`' stub now hosts the
+      controller. `window.py` 6,344 → **3,219 lines** (−3,125); thirty-eight
       dead imports dropped along the way (the window no longer builds any
       `TaskProgressDialog`); the Flatpak functions import from `managers.flatpak`
       directly (A-03 direction); the shared `_shorten_text` helper stays.
@@ -460,12 +473,12 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       on a shared `MainWindowHarness`), the `_removal_workflow` and
       `_install_workflow` families in `tests/test_ui_lifecycle.py` re-pointed at
       their controller modules, new GUI cases for the flatpakref app-id batch, the
-      flatpak source install, the install-dialog, filtering, selection and marks
-      controllers, plus delegate/ownership cases for removal, updates and
+      flatpak source install, the install-dialog, filtering, selection, marks and
+      scope controllers, plus delegate/ownership cases for removal, updates and
       file-install. **Not visually verified** (headless env; executed under
-      Xvfb). Next seams: the scope-filter region (which keeps the
-      `on_remove_marked_clicked` delegate), then the remaining dialog builders →
-      `appector/ui/`.*
+      Xvfb). Next seams: the message-dialog helper (`show_message` /
+      `_show_confirm_dialog`) and the remaining dialog builders →
+      `appector/ui/`, then the scanning / column-view regions.*
 - [ ] **ASYNC-1** — one background primitive (single `run_in_thread(cb)` posting via
       `GLib.idle_add`; ban bare `threading.Thread` in UI code) + one result type
       `OpResult { status: ok|failed|cancelled|drift, message, details, exit_code }` +
