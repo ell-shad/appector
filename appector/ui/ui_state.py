@@ -2,10 +2,15 @@
 
 Owns the window's ``ui.json``: the path, the tolerant load, the save
 (audit line instead of a traceback on failure) and the restore
-(window size, column widths, installed-column visibility).
+(window size, installed-column visibility).
+
+Column widths are not stored. The save read `GtkColumnViewColumn.get_width()`,
+which does not exist in GTK 4, so no width was ever saved; applying one at
+startup can only use `set_fixed_width()`, which overrides the width the
+content asks for. The columns size to their content instead.
 
 The window keeps one delegate — ``save_ui_state`` — because the grid
-controller persists column widths through it; its own init, map and
+controller persists its view state through it; its own init, map and
 restore call sites reroute here directly.
 """
 
@@ -42,20 +47,6 @@ class UiState:
         try:
             state = self.load_ui_state()
 
-            if hasattr(self.window, "column_widgets"):
-                widths = {}
-
-                for title, column in self.window.column_widgets.items():
-                    try:
-                        width = column.get_width()
-
-                        if width > 0:
-                            widths[title] = width
-                    except Exception:
-                        continue
-
-                state["column_widths"] = widths
-
             try:
                 state["window_size"] = [
                     self.window.get_width(),
@@ -84,18 +75,6 @@ class UiState:
                 self.window.set_default_size(int(size[0]), int(size[1]))
             except Exception:
                 pass
-
-        widths = state.get("column_widths", {})
-
-        if isinstance(widths, dict) and hasattr(self.window, "column_widgets"):
-            for title, width in widths.items():
-                column = self.window.column_widgets.get(title)
-
-                if column:
-                    try:
-                        column.set_fixed_width(int(width))
-                    except Exception:
-                        continue
 
         shown = state.get("show_installed_column")
         if isinstance(shown, bool):

@@ -26,6 +26,10 @@ from ..a11y import _set_accessible_label
 from ..details_window import DetailsWindow
 from ..icons import IconPixbufCache
 
+# Narrowest a resizable column may get. GTK 4 lets a divider drag set the
+# column's fixed width to 0, which hides the column and its title.
+MIN_COLUMN_WIDTH = 48
+
 
 def compare_version_items(first, second, _user_data=None):
     """Sort two app rows by their package versions."""
@@ -46,8 +50,6 @@ class ColumnsController:
         title: str,
         prop: str,
         expand: bool = False,
-        min_width: int = 100,
-        fixed_width: int = 160,
     ):
         factory = Gtk.SignalListItemFactory()
         factory.connect("setup", self.on_setup_cell)
@@ -65,13 +67,41 @@ class ColumnsController:
         column.set_resizable(True)
         column.set_expand(expand)
 
-        try:
-            column.set_minimum_width(min_width)
-            column.set_fixed_width(fixed_width)
-        except AttributeError:
-            pass
+        # GTK 4 has no minimum-width property, and a divider drag writes
+        # fixed-width directly. Clamp that write instead.
+        column.connect(
+            "notify::fixed-width", self._keep_column_above_minimum
+        )
 
+        # No fixed width: GTK 4 has no API for an initial width other than
+        # fixing it, and a fixed width overrides the width the content
+        # asks for. The columns size to their content and the header drag
+        # sets a width from then on.
         return column
+
+    def _keep_column_above_minimum(self, column, _pspec):
+        """Stop a divider drag from squeezing a column to nothing."""
+        width = column.get_fixed_width()
+
+        if 0 <= width < MIN_COLUMN_WIDTH:
+            column.set_fixed_width(MIN_COLUMN_WIDTH)
+
+    def sync_last_column_expand(self):
+        """Give the spare width to the last visible column.
+
+        Without an expanding column the table stops at its content width
+        and an empty strip of window is left after the last column. Only
+        the last visible column expands; the others keep the width the
+        user drags, so only the table's right edge fills the window.
+        """
+        columns = list(getattr(self.window, "column_widgets", {}).values())
+        visible = [column for column in columns if column.get_visible()]
+        last = visible[-1] if visible else None
+
+        for column in columns:
+            expand = column is last
+            if column.get_expand() != expand:
+                column.set_expand(expand)
 
     def _set_installed_column_visible(self, visible):
         self.window.show_installed_column = bool(visible)
@@ -79,6 +109,9 @@ class ColumnsController:
 
         if column is not None:
             column.set_visible(self.window.show_installed_column)
+
+        # Showing or hiding a column changes which one is last.
+        self.sync_last_column_expand()
 
     def on_toggle_installed_column(self, action, value):
         visible = bool(value.get_boolean())
@@ -97,12 +130,9 @@ class ColumnsController:
         column.set_sorter(sorter)
         column.set_resizable(True)
         column.set_expand(False)
-
-        try:
-            column.set_minimum_width(110)
-            column.set_fixed_width(120)
-        except AttributeError:
-            pass
+        column.connect(
+            "notify::fixed-width", self._keep_column_above_minimum
+        )
 
         return column
 
@@ -206,12 +236,6 @@ class ColumnsController:
 
         column.set_sorter(sorter)
         column.set_resizable(False)
-
-        try:
-            column.set_minimum_width(46)
-            column.set_fixed_width(52)
-        except AttributeError:
-            pass
 
         return column
 
@@ -363,13 +387,15 @@ class ColumnsController:
 
         column.set_sorter(sorter)
         column.set_resizable(True)
-        column.set_expand(True)
-
-        try:
-            column.set_minimum_width(240)
-            column.set_fixed_width(340)
-        except AttributeError:
-            pass
+        column.connect(
+            "notify::fixed-width", self._keep_column_above_minimum
+        )
+        # Name does not expand. GTK gives all spare width to expanding
+        # columns on every allocation, so a dragged width on the Name
+        # column was reset at once and resizing another column only moved
+        # space into or out of Name. Name sizes to its content and the
+        # user's drags; only the last visible column expands.
+        column.set_expand(False)
 
         return column
 
