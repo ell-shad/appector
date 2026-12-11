@@ -57,6 +57,20 @@ omit = [
     "appector/ui/details_window.py", # Adw.Dialog built from live app state
     "appector/app_item.py",          # GObject wrapper, only imported with GTK
     "appector/app.py",               # Adw.Application entry point
+    # Every controller and dialog/view module imports gi at module level,
+    # so the A-01 extractions moved thousands of lines into files this job
+    # measures at 0%. They belong to the same exception as window.py:
+    # `ui-smoke` exercises them under Xvfb, the floor measures the logic
+    # modules. The GTK-free ui modules (sensitivity, icons, shortcuts)
+    # stay measured here.
+    "appector/ui/controllers/*.py",
+    "appector/ui/a11y.py",
+    "appector/ui/confirm_dialog.py",
+    "appector/ui/install_dialog.py",
+    "appector/ui/progress_dialog.py",
+    "appector/ui/review_dialogs.py",
+    "appector/ui/tasks.py",
+    "appector/ui/ui_state.py",
 ]
 
 [tool.coverage.report]
