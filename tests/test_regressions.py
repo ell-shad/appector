@@ -1029,8 +1029,10 @@ class AptListsStalenessTests(unittest.TestCase):
         ):
             _success, result = actions.check_available_updates()
 
+        # ASYNC-1: the note is the canonical mapped sentence — apt's own
+        # E: line is quoted as the reason, the raw stream is not pasted.
         self.assertTrue(
-            any("reported a failure" in note and "E: boom" in note
+            any("APT lists refresh failed" in note and "E: boom" in note
                 for note in result["notes"]),
             result["notes"],
         )
@@ -1063,7 +1065,7 @@ class AptListsStalenessTests(unittest.TestCase):
             result["notes"],
         )
         self.assertTrue(
-            any("reported a failure" in note for note in result["notes"]),
+            any("APT lists refresh failed" in note for note in result["notes"]),
             result["notes"],
         )
 

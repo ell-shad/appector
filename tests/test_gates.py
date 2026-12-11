@@ -292,7 +292,11 @@ class MixedInstallationResultTests(unittest.TestCase):
             for app, success, message in results
         }
         self.assertFalse(by_installation["user"][0])
-        self.assertIn("user removal failed", by_installation["user"][1])
+        # ASYNC-1: the result message is mapped from the exit code, not the
+        # command's raw output.
+        self.assertEqual(
+            by_installation["user"][1], "Flatpak removal failed (exit code 1)."
+        )
         self.assertTrue(by_installation["system"][0])
         helper_call.assert_called_once()
 

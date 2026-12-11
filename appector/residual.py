@@ -43,6 +43,9 @@ from .helper_client import HelperUnavailable
 from ._proc import _log_action, _run_command_raw
 from .paths import is_acceptable_private_dir, state_dir, write_private_json
 from .plans import Plan
+# ASYNC-1: the purge result is rendered by the maintenance dialog, so the
+# simulation failures below are mapped sentences, not raw apt output.
+from .result import describe_exit
 from .policy import (
     _base_package_name,
     _deduplicate_package_ids,
@@ -779,18 +782,23 @@ def purge_leftover_configs(
     sim_success, sim_output, sim_purged = simulate_leftover_purge(packages_to_purge)
     if not sim_success:
         _log_action("LEFTOVER_PURGE_BLOCKED reason=simulation-failed")
+        # ASYNC-1: the mapped sentence replaces the raw simulation output;
+        # the assurance that nothing ran stays explicit.
         return False, (
-            "APT purge simulation failed; no packages were purged.\n\n"
-            f"{sim_output}"
+            describe_exit(None, sim_output, "APT purge simulation")
+            + "\n\nNo packages were purged."
         )
     not_confirmed = [
         p for p in packages_to_purge
         if not any(_same_package_instance(p, s) for s in sim_purged)
     ]
     if not_confirmed:
+        # ASYNC-1: the simulation succeeded, so there is no exit code to
+        # map — the header and the package list are the whole message, not
+        # the successful `apt -s` plan behind them.
         return False, (
             "APT simulation did not confirm purging:\n\n"
-            f"{_format_package_list(not_confirmed)}\n\n{sim_output}"
+            f"{_format_package_list(not_confirmed)}"
         )
     extra_purged = sorted(
         s for s in sim_purged
@@ -800,7 +808,7 @@ def purge_leftover_configs(
         return False, (
             "Blocked: APT simulation says purging would affect packages beyond "
             "the selected residuals:\n\n"
-            f"{_format_package_list(extra_purged)}\n\n{sim_output}"
+            f"{_format_package_list(extra_purged)}"
         )
     critical_residuals = [
         p for p in packages_to_purge if is_critical_apt_package_name(p)
