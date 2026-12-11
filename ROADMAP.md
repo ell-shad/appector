@@ -386,9 +386,9 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       `appector/ui/shortcuts.py`), the scanning workflow, the four column-view
       regions, the context-menu builders, the grid card view, the CONCUR-1
       flow helpers, the empty-state region, the context-menu wiring, the
-      purge/residuals UI block and the persisted UI state are extracted
-      (seventeen controller modules, three small shared modules, twenty-two
-      seams).** Seam 1: the leftover-purge
+      purge/residuals UI block, the persisted UI state and the Appector
+      self-update region are extracted (seventeen controller modules, three
+      small shared modules, twenty-three seams).** Seam 1: the leftover-purge
       workflow (preview scan → selection → simulation plan/consent → purge execution;
       nine methods) → `appector/ui/controllers/maintenance.py`
       (`MaintenanceController`; reaches the window only via `self.window`, owns its
@@ -590,7 +590,19 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       `_ui_state_path` and `restore_ui_state` leave `MainWindow`
       entirely. `test_ui_polish`'s installed-column contract now reads
       the persistence key from the new module.
-      `window.py` 6,344 → **1,365 lines** (−4,979); thirty-eight
+      Seam 24: the Appector self-update region — `on_check_appector_updates`,
+      `_check_appector_updates_worker`, `_show_appector_update_result` and
+      `_on_appector_update_dialog_response` (four methods) →
+      `appector/ui/controllers/updates.py` (`UpdatesController`, now 373
+      lines); only the string-resolved `add_window_action("check-appector-updates", …)`
+      entry returns as a window delegate — the worker/result/response trio
+      is reached from inside the region and leaves `MainWindow` with zero
+      reroutes. `Adw`/`Gio`, `check_for_update` and `__version__` join the
+      controller; the window's `updater`, `__version__` and — with no user
+      left — `run_async` imports die. The five test sites that patched
+      `appector.window.run_async` drop that patch (the per-module rule:
+      each site already patches the controllers it exercises).
+      `window.py` 6,344 → **1,286 lines** (−5,058); thirty-eight
       dead imports dropped along the way (the window no longer builds any
       `TaskProgressDialog`); the Flatpak functions import from `managers.flatpak`
       directly (A-03 direction); the shared `_shorten_text` helper stays.
@@ -600,14 +612,15 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       their controller modules, new GUI cases for the flatpakref app-id batch, the
       flatpak source install, the install-dialog, filtering, selection, marks,
       scope, dialogs, scanning, column, context-menu, grid-view, flow,
-      empty-state, purge-UI and UI-state cases (including the remaining
-      about/shortcuts/export builders), plus
+      empty-state, purge-UI, UI-state and self-update cases (including
+      the remaining about/shortcuts/export builders), plus
       delegate/ownership cases for removal, updates and file-install.
-      **Not visually verified** (headless env; executed under Xvfb). Next
-      seams: the appector self-update region
-      (`on_check_appector_updates` + worker/result/response handlers);
-      the composition-root pass (layout + signal wiring only,
-      ≲1,200 lines) follows.*
+      **Not visually verified** (headless env; executed under Xvfb). Next:
+      the composition-root pass — `window.py` is down to **1,286 lines**
+      of layout + signal wiring + thin delegates; splitting the builder
+      (`__init__`, `_setup_css`, `_setup_actions`, `_build_sidebar`,
+      `_setup_context_menu`) out to reach ≲1,200 lines and a
+      wiring-only composition root follows.*
 - [ ] **ASYNC-1** — one background primitive (single `run_in_thread(cb)` posting via
       `GLib.idle_add`; ban bare `threading.Thread` in UI code) + one result type
       `OpResult { status: ok|failed|cancelled|drift, message, details, exit_code }` +
