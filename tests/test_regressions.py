@@ -815,6 +815,40 @@ class ScannerOwnershipParserTests(unittest.TestCase):
             "stderr=DEVNULL must not be combined with capture_output=True",
         )
 
+    def test_no_call_mixes_capture_output_with_stdout_or_stderr(self):
+        """Same ValueError, everywhere in the package.
+
+        ``scan_leftover_configs`` passed ``stderr=subprocess.PIPE`` next to
+        ``capture_output=True``, so the leftover configuration check failed
+        with "stdout and stderr arguments may not be used with
+        capture_output" before dpkg even ran.
+        """
+        import ast
+
+        package = Path(scanners.__file__).parent
+        offenders = []
+        for path in sorted(package.rglob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                keywords = {k.arg for k in node.keywords if k.arg}
+                if "capture_output" in keywords and (
+                    {"stdout", "stderr"} & keywords
+                ):
+                    offenders.append(f"{path.name}:{node.lineno}")
+        self.assertEqual(
+            offenders,
+            [],
+            "capture_output=True conflicts with stdout/stderr",
+        )
+
+    def test_live_leftover_scan_accepts_its_subprocess_arguments(self):
+        """A real call: subprocess validates the arguments before dpkg runs."""
+        if not Path("/usr/bin/dpkg-query").exists():
+            self.skipTest("no dpkg-query on this system")
+        scanners.scan_leftover_configs()
+
 
 class F10ManualScanDirsTests(unittest.TestCase):
     """F10: user-configurable manual scan directories."""

@@ -565,3 +565,10 @@ def flatpak_update_system(packages, output_callback=None, cancel=None) -> Helper
         "flatpak-update-system", packages=packages,
         output_callback=output_callback, cancel=cancel,
     )
+
+
+def snap_update(packages, output_callback=None, cancel=None) -> HelperResult:
+    return run_helper(
+        "snap-update", packages=packages,
+        output_callback=output_callback, cancel=cancel,
+    )

@@ -76,6 +76,33 @@ class ExecuteUpdatesMessageTests(unittest.TestCase):
         self.assertIn(_REASON, summary)
         self.assertNotIn("second line", summary)
 
+    def test_a_snap_update_goes_through_the_privileged_helper(self):
+        # G-06: running `snap refresh` as the user only printed
+        # "access denied (try with sudo)"; the helper authorizes it.
+        updates = [{"manager": "Snap", "scope": None, "id": "firefox"}]
+        upgraded = HelperResult(ok=True, message="Updated.")
+        with (
+            patch.object(
+                actions, "prepare_available_updates", return_value=({}, [])
+            ),
+            patch(
+                "appector.actions.shutil.which",
+                side_effect=lambda name: (
+                    "/usr/bin/snap" if name == "snap" else None
+                ),
+            ),
+            patch.object(
+                actions.helper_client, "snap_update", return_value=upgraded
+            ) as snap_update,
+            patch("appector.actions._run_command_stream") as stream,
+        ):
+            ok, summary = actions.execute_available_updates(updates)
+
+        self.assertTrue(ok)
+        self.assertIn("Snap: updated 1 item(s).", summary)
+        self.assertEqual(snap_update.call_args.args[0], ["firefox"])
+        stream.assert_not_called()
+
     def test_a_user_flatpak_update_failure_is_mapped(self):
         updates = [{"manager": "Flatpak", "scope": "user", "id": "org.example.App"}]
 

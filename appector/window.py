@@ -294,16 +294,18 @@ class MainWindow(Adw.ApplicationWindow):
 
         marked_column = self.columns.create_check_column()
         name_column = self.columns.create_name_column()
-        source_column = self.columns.create_column("Origin", "source", expand=False, min_width=160, fixed_width=200)
+        source_column = self.columns.create_column(
+            "Origin", "source", expand=False
+        )
         manager_column = self.columns.create_manager_column()
-        version_column = self.columns.create_column("Version", "version", expand=False, min_width=120, fixed_width=160)
+        version_column = self.columns.create_column(
+            "Version", "version", expand=False
+        )
 
         self.installed_column = self.columns.create_column(
             "Installed",
             "installed_at",
             expand=False,
-            min_width=110,
-            fixed_width=130,
         )
         self.installed_column.set_visible(False)
 
@@ -322,6 +324,9 @@ class MainWindow(Adw.ApplicationWindow):
             "manager": manager_column, "version": version_column,
             "installed": self.installed_column,
         }
+
+        # The last visible column fills the rest of the window.
+        self.columns.sync_last_column_expand()
 
         self.ui_state.restore_ui_state()
         self.connect("close-request", self.on_close_request)
@@ -729,6 +734,14 @@ class MainWindow(Adw.ApplicationWindow):
     def save_marked_keys(self):
         """A-01: mark persistence lives in the controller."""
         return self.marks.save_marked_keys()
+
+    def mark_all_visible(self):
+        """The sidebar "Mark all" button and Ctrl+A call this."""
+        return self.marks.mark_all_visible()
+
+    def clear_all_marks(self):
+        """The sidebar "Clear" button and Ctrl+Shift+A call this."""
+        return self.marks.clear_all_marks()
 
     def on_action_mark_all_visible(self, action, param):
         self.marks.mark_all_visible()
