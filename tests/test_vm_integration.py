@@ -611,22 +611,25 @@ class MultiarchGuardTests(unittest.TestCase):
                         )
                     )
                 try:
-                    # dpkg, not apt: apt's cache has no record of a
-                    # locally built package under an explicit arch
-                    # qualifier ("E: Unable to locate package …:amd64"),
-                    # while dpkg owns the multiarch database under test.
+                    # A bare name removes the native instance only (S2's
+                    # own premise: apt resolves a bare name to the native
+                    # arch). dpkg --remove was wrong here, and apt's cache
+                    # has no record of a locally built package under an
+                    # explicit arch qualifier.
                     removed = _proc.run(
-                        [DPKG, "--remove", f"{MULTIARCH_FIXTURE}:amd64"],
+                        [APT_GET, "remove", "-y", MULTIARCH_FIXTURE],
                         timeout=600,
                     )
                     self.assertEqual(removed.returncode, 0, removed.output)
-                    self.assertIn(
-                        "deinstall ok config-files",
-                        _status_of(f"{MULTIARCH_FIXTURE}:amd64"),
+
+                    # Read the states through the guard's own reader, not
+                    # dpkg-query's arch-qualified lookup.
+                    status = residual._dpkg_status_map()
+                    self.assertEqual(
+                        status.get(f"{MULTIARCH_FIXTURE}:amd64"), "rc"
                     )
-                    self.assertIn(
-                        "install ok installed",
-                        _status_of(f"{MULTIARCH_FIXTURE}:i386"),
+                    self.assertEqual(
+                        status.get(f"{MULTIARCH_FIXTURE}:i386"), "ii"
                     )
 
                     success, message = residual.purge_leftover_configs(
@@ -637,9 +640,9 @@ class MultiarchGuardTests(unittest.TestCase):
                     self.assertIn("multi-arch", message)
                     self.assertIn("i386", message)
                     # The installed instance must be untouched by the refusal.
-                    self.assertIn(
-                        "install ok installed",
-                        _status_of(f"{MULTIARCH_FIXTURE}:i386"),
+                    status = residual._dpkg_status_map()
+                    self.assertEqual(
+                        status.get(f"{MULTIARCH_FIXTURE}:i386"), "ii"
                     )
                 finally:
                     _proc.run(
