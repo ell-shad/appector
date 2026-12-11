@@ -18,9 +18,11 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import GLib, Gtk
+from gi.repository import Adw, Gio, GLib, Gtk
 
 from ...actions import check_available_updates, execute_available_updates
+from ...updater import check_for_update
+from ... import __version__
 from ..progress_dialog import TaskProgressDialog
 from ..tasks import CancelToken, run_async
 
@@ -291,3 +293,81 @@ class UpdatesController:
         self.window.reload()
         return False
 
+    def on_check_appector_updates(self):
+        # CONCUR-1: the check is a flow like any other; the button goes
+        # dark through the coordinator observer, not by hand here.
+        flow = self.window.begin_flow("appector update check")
+        if flow is None:
+            return
+        self.window.show_toast("Checking for Appector updates…")
+        run_async(
+            lambda: self._check_appector_updates_worker(flow),
+            on_error=lambda error: self.window._worker_failed(
+                "Appector update check", error
+            ),
+            name="appector-update-check",
+        )
+
+    def _check_appector_updates_worker(self, flow):
+        try:
+            result = check_for_update(__version__)
+            GLib.idle_add(self._show_appector_update_result, flow, result, None)
+        except (RuntimeError, ValueError, OSError) as error:
+            GLib.idle_add(
+                self._show_appector_update_result, flow, None, str(error)
+            )
+
+    def _show_appector_update_result(self, flow, result, error):
+        # Terminal first: the gate may only open from a finished flow.
+        self.window._finish_flow(flow, "failed" if error else "ok")
+        self.window._release_flow(flow)
+        if error:
+            self.window.show_message(
+                "Could not check for updates",
+                error,
+                Gtk.MessageType.ERROR,
+            )
+        elif result["available"]:
+            version = result["version"]
+            # G-09: an Adw alert instead of the mixed Gtk.MessageDialog.
+            dialog = Adw.AlertDialog.new(
+                f"Appector {version} is available",
+                (
+                    f"Open the release page to download "
+                    f"appector_{version}_all.deb and SHA256SUMS.\n\n"
+                    "Install the upgrade with:\n"
+                    f"    sudo apt install ./appector_{version}_all.deb\n\n"
+                    "Use apt rather than Ubuntu Software Center: a release .deb "
+                    "is not registered as an APT source, so Software Center "
+                    "reports the installed Appector as \"already installed\" "
+                    "instead of offering the upgrade.\n\n"
+                    "Verify the download first:\n"
+                    "    sha256sum --check SHA256SUMS"
+                ),
+            )
+            dialog.add_response("close", "Close")
+            dialog.add_response("open", "Open Release")
+            dialog.set_response_appearance("open", Adw.ResponseAppearance.SUGGESTED)
+            dialog.set_default_response("close")
+            dialog.set_close_response("close")
+            dialog.connect(
+                "response", self._on_appector_update_dialog_response, result["url"]
+            )
+            dialog.present(self.window)
+        else:
+            self.window.show_toast("Appector is up to date.")
+        return GLib.SOURCE_REMOVE
+
+    def _on_appector_update_dialog_response(self, dialog, response, release_url):
+        # Adw closes the alert itself when a response is chosen.
+        if response != "open":
+            return
+
+        try:
+            Gio.AppInfo.launch_default_for_uri(release_url, None)
+        except GLib.Error as error:
+            self.window.show_message(
+                "Could not open release page",
+                str(error),
+                Gtk.MessageType.ERROR,
+            )

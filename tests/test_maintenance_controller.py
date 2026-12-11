@@ -91,9 +91,6 @@ class MainWindowHarness(unittest.TestCase):
         self.app = _application()
         # The startup scan never finishes (the run_async mocks below),
         # so tests complete it explicitly before opening a flow.
-        scan_patcher = patch("appector.window.run_async", Mock())
-        scan_patcher.start()
-        self.addCleanup(scan_patcher.stop)
         # A-01 seam 15: the scan flow lives in ScanningController.
         scan_flow_patcher = patch(
             "appector.ui.controllers.scanning.run_async", Mock()
