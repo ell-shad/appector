@@ -320,7 +320,9 @@ class InstallFilesController:
             # handler, so the verdict is read one idle turn later.
             if confirmed["accepted"]:
                 return False
-            # Declined: nothing ran, the flow ends and the gate reopens.
+            # Declined: nothing ran, so the staged copies are discarded
+            # here — the batch worker only closes the review when it runs.
+            review.close()
             self.window._finish_flow(flow, "cancelled")
             self.window._release_flow(flow)
             return False
@@ -401,16 +403,19 @@ class InstallFilesController:
                     user_install,
                     output_callback=output_callback,
                     delete_source=delete_source,
-                    reviewed_fields_by_path=getattr(
-                        self.window, "_flatpakref_reviewed_fields", None
-                    ),
-                    staged_by_path=getattr(self.window, "_flatpakref_staged", None),
+                    # S3: these live on *this controller* (the review was
+                    # built in _confirm_appimage_install). Reading them off
+                    # the window silently passed None for both, so Flatpak
+                    # re-read the original file instead of the staged,
+                    # digest-verified copy.
+                    reviewed_fields_by_path=self._flatpakref_reviewed_fields,
+                    staged_by_path=self._flatpakref_staged,
                 )
-                flatpak_review = getattr(self.window, "_flatpakref_review", None)
-                if flatpak_review is not None:
-                    flatpak_review.close()
+                if self._flatpakref_review is not None:
+                    self._flatpakref_review.close()
                     self._flatpakref_review = None
                     self._flatpakref_staged = None
+                    self._flatpakref_reviewed_fields = None
                 results.append(f"Flatpak references:\n{message}")
                 success_count += resolved_count
 
