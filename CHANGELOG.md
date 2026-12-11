@@ -10,18 +10,6 @@ published as a GitHub pre-release, which GitHub excludes from
 `/releases/latest`; Appector's in-app update check reads that endpoint and
 therefore cannot see pre-releases.
 
-## [Unreleased]
-
-### Added
-
-- A project website in `site/`, served by the repository's GitHub Pages site at
-  <https://ell-shad.github.io/appector/>: what Appector does, its screenshots,
-  and the `.deb` and APT repository install steps. Pages already serves the APT
-  repository from that same site, so the website is copied into the archive
-  root beside `dists/` and `pool/` rather than replacing them, and it ships
-  with every Pages deployment: a release tag, the weekly metadata refresh, and
-  a push to `main` that changes `site/`.
-
 ## [0.4.1] - 2026-12-11
 
 ### Fixed
