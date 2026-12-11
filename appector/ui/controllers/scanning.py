@@ -130,10 +130,13 @@ class ScanningController:
     def rebuild_list(self):
         """Rebuild the list model without losing selection or scroll (U8).
 
-        `Gio.ListStore.splice` swaps the whole model in one step instead of
-        remove_all + append (no flicker, no empty state flash), then the
-        previously selected entries are re-selected by identity and the
-        scroll position is restored proportionally.
+        A-04: the rebuild diffs by key — a row whose key is still present
+        keeps its AppItem, refreshed in place, and the model is only
+        replaced when the key sequence really changed. When a splice is
+        needed, `Gio.ListStore.splice` swaps the model in one step instead
+        of remove_all + append (no flicker, no empty state flash); then
+        the previously selected entries are re-selected by identity and
+        the scroll position is restored proportionally.
         """
         selected_keys = {app_key(item) for item in self.window.get_selected_items()}
 
@@ -150,24 +153,49 @@ class ScanningController:
             except Exception:
                 continue
 
+        # A-04: diff by key. A row whose key is still present keeps its
+        # AppItem (refreshed in place), so an unchanged rescan neither
+        # churns GObjects nor replaces the model — selection, scroll and
+        # focus simply survive. Only a new key builds an item, and the
+        # splice below only happens when the key sequence really changed.
+        store = self.window.list_store
+        existing = {}
+        previous_keys = []
+        for position in range(store.get_n_items()):
+            item = store.get_item(position)
+            key = app_key(item)
+            previous_keys.append(key)
+            # A list per key, not one item: duplicate keys must each keep
+            # their own row instead of sharing one GObject.
+            existing.setdefault(key, []).append(item)
+
         items = []
         for app in self.window.current_apps:
-            item = AppItem(app)
             key = app_key(app)
+            candidates = existing.get(key)
+            item = candidates.pop(0) if candidates else None
+            if item is None:
+                item = AppItem(app)
+            else:
+                item.update_from(app)
 
-            if key in self.window.marked_keys:
-                item.marked = True
-                item.marked_label = "✓"
+            marked = key in self.window.marked_keys
+            item.marked = marked
+            item.marked_label = "✓" if marked else ""
 
             items.append(item)
 
-        try:
-            self.window.list_store.splice(0, self.window.list_store.get_n_items(), items)
-        except (AttributeError, TypeError):
-            # Very old libadwaita stacks: fall back to the clear rebuild.
-            self.window.list_store.remove_all()
-            for item in items:
-                self.window.list_store.append(item)
+        new_keys = [app_key(item) for item in items]
+        if new_keys != previous_keys:
+            try:
+                store.splice(0, store.get_n_items(), items)
+            except (AttributeError, TypeError):
+                # Very old libadwaita stacks: fall back to the clear rebuild.
+                store.remove_all()
+                for item in items:
+                    store.append(item)
+        # Same keys in the same order: the property updates above are the
+        # whole rebuild, and the model is left alone.
 
         self.window.custom_filter.changed(Gtk.FilterChange.DIFFERENT)
 

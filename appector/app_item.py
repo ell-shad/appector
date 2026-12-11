@@ -28,6 +28,20 @@ class AppItem(GObject.Object):
     def __init__(self, app: AppEntry):
         super().__init__()
 
+        self.marked = False
+        self.marked_label = ""
+
+        self.update_from(app)
+
+    def update_from(self, app: AppEntry):
+        """(Re)apply one entry's scanned fields (A-04).
+
+        The diff-by-key store rebuild reuses the AppItem whose key is
+        still present and refreshes it here, so a rescan does not churn
+        GObjects. The mark flags are deliberately *not* set: they come
+        from the persisted marks, not from the scan, and are applied by
+        the rebuild itself.
+        """
         self.name = app.name
         self.manager = app.manager
         self.source = app.source
@@ -36,10 +50,6 @@ class AppItem(GObject.Object):
         self.installed_at = app.installed_at or ""
         self.category = app.category or "Other"
         self.details = app.details or ""
-
-        self.marked = False
-        self.marked_label = ""
-
         self.icon = app.icon or ""
         self.is_gui_app = getattr(app, "is_gui_app", True)
         self.exec_name = getattr(app, "exec_name", "") or ""

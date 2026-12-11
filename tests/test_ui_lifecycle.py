@@ -22,6 +22,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from appector.actions import CANCELLED_MESSAGE, app_key
+from appector.app_item import AppItem
 from appector.flow import InvalidTransition
 from appector.models import AppEntry
 
@@ -2026,6 +2027,93 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
         return buffer_.get_text(
             buffer_.get_start_iter(), buffer_.get_end_iter(), False
         )
+
+
+@unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
+class DiffByKeyRebuildTests(_MainWindowHarness, unittest.TestCase):
+    """A-04: the store rebuild diffs by key instead of replacing every row.
+
+    A rescan of the same system must not churn GObjects or fire a model
+    replacement: an unchanged row keeps its AppItem (so selection, scroll
+    and focus survive), only a new key builds one, and a row whose entry
+    changed is updated in place.
+    """
+
+    def _items(self):
+        store = self.window.list_store
+        return [store.get_item(i) for i in range(store.get_n_items())]
+
+    def test_an_unchanged_rescan_reuses_every_item(self):
+        apps = self._populate()
+        before = self._items()
+        self.assertEqual(len(before), 3)
+
+        with patch(
+            "appector.ui.controllers.scanning.AppItem", wraps=AppItem
+        ) as ctor:
+            self.window.populate_apps(list(apps))
+
+        self.assertEqual(
+            ctor.call_count, 0, "an unchanged rescan built new GObjects"
+        )
+        after = self._items()
+        self.assertEqual(len(after), len(before))
+        for old, new in zip(before, after, strict=True):
+            self.assertIs(old, new)
+
+    def test_a_changed_rescan_only_builds_the_new_rows(self):
+        apps = self._populate()
+        before = {app_key(item): item for item in self._items()}
+
+        newer_vim = AppEntry(  # same key, newer version
+            name="Vim",
+            manager="APT",
+            source="Ubuntu 24.04",
+            package_id="vim",
+            version="2:9.2.0",
+        )
+        nano = AppEntry(
+            name="Nano",
+            manager="APT",
+            source="Ubuntu 24.04",
+            package_id="nano",
+            version="7.2",
+        )
+        removed = apps[1]  # Firefox leaves the store
+
+        with patch(
+            "appector.ui.controllers.scanning.AppItem", wraps=AppItem
+        ) as ctor:
+            self.window.populate_apps([apps[0], newer_vim, nano])
+
+        self.assertEqual(
+            ctor.call_count, 1, "only the new key should build an item"
+        )
+        after = {app_key(item): item for item in self._items()}
+        self.assertNotIn(app_key(removed), after)
+        self.assertIs(after[app_key(apps[0])], before[app_key(apps[0])])
+        vim = after[app_key(newer_vim)]
+        self.assertIs(vim, before[app_key(newer_vim)])
+        self.assertEqual(vim.version, "2:9.2.0")
+
+    def test_a_reused_item_tracks_the_mark_state(self):
+        apps = self._populate()
+        key = app_key(apps[0])
+        item = self._items()[0]
+
+        self.window.marked_keys.add(key)
+        self.window.populate_apps(list(apps))
+        marked_item = self._items()[0]
+        self.assertIs(marked_item, item)
+        self.assertTrue(marked_item.marked)
+        self.assertEqual(marked_item.marked_label, "✓")
+
+        self.window.marked_keys.discard(key)
+        self.window.populate_apps(list(apps))
+        unmarked_item = self._items()[0]
+        self.assertIs(unmarked_item, item)
+        self.assertFalse(unmarked_item.marked)
+        self.assertEqual(unmarked_item.marked_label, "")
 
 
 @unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
