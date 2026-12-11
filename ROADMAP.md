@@ -385,8 +385,9 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       about, shortcuts, export chooser — plus the shortcut tables relocated to
       `appector/ui/shortcuts.py`), the scanning workflow, the four column-view
       regions, the context-menu builders, the grid card view, the CONCUR-1
-      flow helpers and the empty-state region are extracted (seventeen
-      controller modules, two small shared modules, twenty seams).** Seam 1: the leftover-purge
+      flow helpers, the empty-state region, the context-menu wiring and the
+      purge/residuals UI block are extracted (seventeen controller modules,
+      two small shared modules, twenty-one seams).** Seam 1: the leftover-purge
       workflow (preview scan → selection → simulation plan/consent → purge execution;
       nine methods) → `appector/ui/controllers/maintenance.py`
       (`MaintenanceController`; reaches the window only via `self.window`, owns its
@@ -558,7 +559,25 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       (the filtering and scope controllers refresh through it) — and
       reroutes the one unpinned site, the clear-filters button
       connect, so `on_clear_filters_clicked` leaves `MainWindow`
-      entirely. `window.py` 6,344 → **1,850 lines** (−4,494); thirty-eight
+      entirely.
+      Seam 21: the context-menu wiring — `build_context_menu_model`
+      and `update_context_menu_state` (two methods) → the existing
+      `appector/ui/controllers/context_menu.py` (`ContextMenuController`,
+      `Gio` joins its imports); both are reached cross-module only
+      (the context-menu controller calls both; the marks and selection
+      controllers refresh the action states), so the window keeps
+      **both as one-line delegates — zero call sites reroute**.
+      Seam 22: the purge/residuals UI block — `on_cleanup_residuals_clicked`
+      (the cleanup dialog), `on_show_purge_backups_clicked` (the backups
+      dialog) and `_build_purge_backup_expander` (three methods, ~350
+      lines) → `appector/ui/controllers/maintenance.py`
+      (`MaintenanceController`, now 1,264 lines); only the
+      string-resolved `add_window_action("cleanup-residuals", …)`
+      entry returns as a window delegate — the other two are reached
+      from inside the block itself and leave `MainWindow` with zero
+      reroutes. The window's whole `residual` import list dies (every
+      use lived in this block); the controller widens its own.
+      `window.py` 6,344 → **1,448 lines** (−4,896); thirty-eight
       dead imports dropped along the way (the window no longer builds any
       `TaskProgressDialog`); the Flatpak functions import from `managers.flatpak`
       directly (A-03 direction); the shared `_shorten_text` helper stays.
@@ -567,16 +586,16 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       `_install_workflow` families in `tests/test_ui_lifecycle.py` re-pointed at
       their controller modules, new GUI cases for the flatpakref app-id batch, the
       flatpak source install, the install-dialog, filtering, selection, marks,
-      scope, dialogs, scanning, column, context-menu, grid-view, flow and
-      empty-state controllers (including the remaining
+      scope, dialogs, scanning, column, context-menu, grid-view, flow,
+      empty-state and purge-UI cases (including the remaining
       about/shortcuts/export builders), plus
       delegate/ownership cases for removal, updates and file-install.
       **Not visually verified** (headless env; executed under Xvfb). Next
-      seams: the context-menu wiring
-      (`build_context_menu_model` / `update_context_menu_state` →
-      `context_menu.py`); the purge/residuals UI block and the UI-state
-      module follow, then the composition-root pass (layout + signal wiring
-      only, ≲1,200 lines).*
+      seams: the UI-state module
+      (`_ui_state_path` / `load_ui_state` / `save_ui_state` /
+      `restore_ui_state` → a new module), then the appector self-update
+      region; the composition-root pass (layout + signal wiring only,
+      ≲1,200 lines) follows.*
 - [ ] **ASYNC-1** — one background primitive (single `run_in_thread(cb)` posting via
       `GLib.idle_add`; ban bare `threading.Thread` in UI code) + one result type
       `OpResult { status: ok|failed|cancelled|drift, message, details, exit_code }` +

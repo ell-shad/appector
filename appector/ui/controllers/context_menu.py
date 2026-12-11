@@ -12,7 +12,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 
-from gi.repository import Gdk, Gtk
+from gi.repository import Gdk, Gio, Gtk
 
 from ..details_window import DetailsWindow
 
@@ -179,3 +179,57 @@ class ContextMenuController:
 
     def on_action_remove_marked(self, action, param):
         self.window.on_remove_marked_clicked()
+
+    def build_context_menu_model(self):
+        model = Gio.Menu()
+
+        details_enabled = bool(self.window.context_item) or self.window.selected_count == 1
+        mark_enabled = self.window.selected_count > 0 or bool(self.window.context_item)
+
+        context_item_marked = False
+
+        if self.window.context_item:
+            context_item_marked = bool(getattr(self.window.context_item, "marked", False))
+
+        unmark_enabled = self.window.selected_marked_count > 0 or context_item_marked
+
+        remove_marked_enabled = self.window.removable_marked_count > 0
+
+        if details_enabled:
+            model.append("Details", "win.details")
+
+        if mark_enabled:
+            model.append("Mark for Removal", "win.mark-selected")
+
+        if unmark_enabled:
+            model.append("Unmark", "win.unmark-selected")
+
+        if remove_marked_enabled:
+            model.append("Remove Marked…", "win.remove-marked")
+
+        return model
+
+    def update_context_menu_state(self):
+        if not hasattr(self.window, "action_details"):
+            return
+
+        details_enabled = bool(self.window.context_item) or self.window.selected_count == 1
+        mark_enabled = self.window.selected_count > 0 or bool(self.window.context_item)
+
+        context_item_marked = False
+
+        if self.window.context_item:
+            context_item_marked = bool(getattr(self.window.context_item, "marked", False))
+
+        unmark_enabled = self.window.selected_marked_count > 0 or context_item_marked
+
+        remove_marked_enabled = (
+            self.window.removable_marked_count > 0 and not self.window.coordinator.busy
+        )
+
+        self.window.action_details.set_enabled(details_enabled)
+        self.window.action_mark_selected.set_enabled(mark_enabled)
+        self.window.action_unmark_selected.set_enabled(unmark_enabled)
+        # CONCUR-1: the gate has the final word on the destructive action,
+        # whatever the counts say (this runs from both update handlers).
+        self.window.action_remove_marked.set_enabled(remove_marked_enabled)
