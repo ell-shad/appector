@@ -12,6 +12,7 @@ WINDOW = ROOT / "appector" / "window.py"
 SCANNING = ROOT / "appector" / "ui" / "controllers" / "scanning.py"
 COLUMNS = ROOT / "appector" / "ui" / "controllers" / "columns.py"
 UI_STATE = ROOT / "appector" / "ui" / "ui_state.py"
+CHROME = ROOT / "appector" / "ui" / "controllers" / "chrome.py"
 APP = ROOT / "appector" / "app.py"
 
 
@@ -60,11 +61,13 @@ class TablePolishContractTests(unittest.TestCase):
     def test_installed_column_is_optional_and_remembered(self):
         # A-01 seam 23: the persistence half of the contract (the
         # show_installed_column key) lives with the UI-state module.
+        # Seam 25: the action registration moved with the chrome builders.
         source = WINDOW.read_text(encoding="utf-8")
         state_source = UI_STATE.read_text(encoding="utf-8")
+        chrome_source = CHROME.read_text(encoding="utf-8")
         self.assertIn('"installed_at"', source)
         self.assertIn("Show installed column", source)
-        self.assertIn('"toggle-installed-column"', source)
+        self.assertIn('"toggle-installed-column"', chrome_source)
         self.assertIn('"show_installed_column"', state_source)
 
     def test_spinner_covers_the_whole_scan(self):
