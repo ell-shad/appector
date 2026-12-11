@@ -5,7 +5,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("GdkPixbuf", "2.0")
 
-from gi.repository import Gtk, Adw, Gio, GLib, Gdk
+from gi.repository import Gtk, Adw, Gio, GLib
 
 from .app_item import AppItem
 from .ui.controllers.maintenance import MaintenanceController
@@ -25,9 +25,9 @@ from .ui.controllers.context_menu import ContextMenuController
 from .ui.controllers.grid_view import GridViewController
 from .ui.controllers.flow import FlowController
 from .ui.controllers.empty_state import EmptyStateController
+from .ui.controllers.chrome import ChromeController
 from .flow import FlowCoordinator
 from ._proc import state_dir
-from .ui.shortcuts import SHORTCUT_ACCELERATORS, _SCOPE_ACTIONS
 from .ui.a11y import _set_accessible_label
 from .ui.ui_state import UiState
 
@@ -94,6 +94,9 @@ class MainWindow(Adw.ApplicationWindow):
         self.empty_state = EmptyStateController(self)
         # A-01 seam 23: the persisted UI state.
         self.ui_state = UiState(self)
+        # A-01 seam 25: the static chrome builders (CSS, actions,
+        # sidebar, context-menu popovers).
+        self.chrome = ChromeController(self)
         # Staged removal marks survive restarts; keys that no longer match a
         # scanned app are pruned on the first scan.
         self.marked_keys = self.marks.load_marked_keys()
@@ -136,8 +139,8 @@ class MainWindow(Adw.ApplicationWindow):
         if self.view_mode not in {"table", "grid"}:
             self.view_mode = "table"
 
-        self._setup_css()
-        self._setup_actions()
+        self.chrome.setup_css()
+        self.chrome.setup_actions()
 
         # ------------------------------------------------------------
         # Header Bar (Redesigned)
@@ -369,7 +372,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.view_stack.add_titled(grid_scrolled, "grid", "Grid")
         self.view_stack.set_visible_child_name(self.view_mode)
 
-        self._setup_context_menu()
+        self.chrome.setup_context_menu()
 
         # Contextual selection action bar
         self.action_bar = Gtk.ActionBar()
@@ -439,7 +442,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.filter_model.connect("items-changed", self.on_filter_items_changed)
 
         # Sidebar
-        self.sidebar_revealer = self._build_sidebar()
+        self.sidebar_revealer = self.chrome.build_sidebar()
         sidebar_wrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         sidebar_wrap.set_hexpand(False)
         sidebar_wrap.append(self.sidebar_revealer)
@@ -766,205 +769,9 @@ class MainWindow(Adw.ApplicationWindow):
     # Actions for context menu
     # ------------------------------------------------------------
 
-    def _setup_css(self):
-        css = """
-        .sidebar-group-label {
-            font-size: 0.75em;
-            font-weight: bold;
-            text-transform: uppercase;
-            opacity: 0.6;
-            margin-bottom: 4px;
-            margin-top: 8px;
-        }
-        .manager-badge {
-            font-size: 0.85em;
-            font-weight: bold;
-            border-radius: 6px;
-            padding: 2px 8px;
-        }
-        /* Subtle tinted backgrounds that work in both light and dark themes */
-        .manager-apt { background-color: rgba(224, 27, 36, 0.15); }
-        .manager-snap { background-color: rgba(255, 120, 0, 0.15); }
-        .manager-flatpak { background-color: rgba(28, 113, 216, 0.15); }
-        .manager-appimage { background-color: rgba(38, 162, 105, 0.15); }
-        .manager-manual { background-color: rgba(145, 65, 172, 0.15); }
-        .manager-leftover { background-color: rgba(119, 118, 123, 0.15); }
-        .app-grid-card {
-            border-radius: 12px;
-            padding: 2px;
-        }
-        .app-grid-card:hover {
-            background-color: alpha(currentColor, 0.04);
-        }
-        """
-        provider = Gtk.CssProvider()
-        try:
-            provider.load_from_string(css)
-        except AttributeError:
-            provider.load_from_data(css.encode(), len(css.encode()))
-
-        Gtk.StyleContext.add_provider_for_display(
-            Gdk.Display.get_default(),
-            provider,
-            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
-        )
-
-    def _setup_actions(self):
-        # Remove previous win group if this method is re-run during development
-        try:
-            self.insert_action_group("win", None)
-        except Exception:
-            pass
-
-        self.action_group = Gio.SimpleActionGroup.new()
-
-        installed_action = Gio.SimpleAction.new_stateful(
-            "toggle-installed-column",
-            None,
-            GLib.Variant.new_boolean(False),
-        )
-        installed_action.connect(
-            "change-state", self.columns.on_toggle_installed_column
-        )
-        self.action_group.add_action(installed_action)
-
-        # ------------------------------------------------------------
-        # Context menu / selection actions
-        # ------------------------------------------------------------
-        def add_context_action(action_name, method_name, enabled=False):
-            action = Gio.SimpleAction.new(action_name, None)
-            callback = getattr(self, method_name, None)
-
-            if callback:
-                action.connect("activate", callback)
-            else:
-                action.connect(
-                    "activate",
-                    lambda a, p, n=method_name: self.show_message(
-                        "Not available",
-                        f"{n} is not implemented yet.",
-                        Gtk.MessageType.WARNING,
-                    ),
-                )
-
-            action.set_enabled(enabled)
-            self.action_group.add_action(action)
-            setattr(self, f"action_{action_name.replace('-', '_')}", action)
-
-        add_context_action("details", "on_action_details", False)
-        add_context_action("mark-selected", "on_action_mark_selected", False)
-        add_context_action("unmark-selected", "on_action_unmark_selected", False)
-        add_context_action("remove-marked", "on_action_remove_marked", False)
-        add_context_action("mark-all-visible", "on_action_mark_all_visible", True)
-        add_context_action("unmark-all-visible", "on_action_unmark_all_visible", True)
-        add_context_action("clear-all-marks", "on_action_clear_all_marks", False)
-
-        # ------------------------------------------------------------
-        # Header / main-menu actions
-        # ------------------------------------------------------------
-        def add_window_action(action_name, method_name):
-            action = Gio.SimpleAction.new(action_name, None)
-            callback = getattr(self, method_name, None)
-
-            if callback:
-                # Most window actions accept no arguments.
-                action.connect("activate", lambda a, p, cb=callback: cb())
-            else:
-                action.connect(
-                    "activate",
-                    lambda a, p, n=method_name: self.show_message(
-                        "Not available",
-                        f"{n} is not implemented yet.",
-                        Gtk.MessageType.WARNING,
-                    ),
-                )
-
-            action.set_enabled(True)
-            self.action_group.add_action(action)
-            setattr(self, f"action_{action_name.replace('-', '_')}", action)
-
-        add_window_action("install", "on_install_clicked")
-
-        add_window_action("cleanup-residuals", "on_cleanup_residuals_clicked")
-        add_window_action("check-updates", "on_check_updates_clicked")
-        add_window_action("check-appector-updates", "on_check_appector_updates")
-        add_window_action("export-app-list", "on_export_app_list_clicked")
-        add_window_action("export-app-list-json", "on_export_app_list_json_clicked")
-
-        add_window_action("show-log", "on_show_log_clicked")
-        add_window_action("refresh", "on_reload_clicked")
-
-        add_window_action("mark-all", "mark_all_visible")
-        add_window_action("clear-marks", "clear_all_marks")
-
-        add_window_action("toggle-search", "_focus_search")
-        add_window_action("shortcuts", "show_shortcuts_window")
-        add_window_action("about", "show_about_dialog")
-
-        # Scope shortcuts need a distinct action per scope, because an
-        # accelerator is bound to an action rather than to a parameter.
-        for scope, (action_name, _accel) in _SCOPE_ACTIONS.items():
-            action = Gio.SimpleAction.new(action_name, None)
-            action.connect(
-                "activate",
-                lambda _a, _p, selected=scope: self.set_scope(selected),
-            )
-            action.set_enabled(True)
-            self.action_group.add_action(action)
-            setattr(self, f"action_{action_name.replace('-', '_')}", action)
-
-        # ------------------------------------------------------------
-        # Insert action group
-        # ------------------------------------------------------------
-        self.insert_action_group("win", self.action_group)
-
-        # ------------------------------------------------------------
-        # Keyboard shortcuts
-        # ------------------------------------------------------------
-        app = self.get_application()
-
-        if app:
-            try:
-                for action_name, accelerators in SHORTCUT_ACCELERATORS:
-                    app.set_accels_for_action(action_name, accelerators)
-                for _scope, (action_name, accelerator) in _SCOPE_ACTIONS.items():
-                    # The action lives in the "win" group, but accelerators
-                    # are registered against the fully qualified name.
-                    app.set_accels_for_action(f"win.{action_name}", [accelerator])
-            except Exception:
-                pass
-
-
-
     def on_sidebar_toggle_btn_toggled(self, button):
         if hasattr(self, "sidebar_revealer"):
             self.sidebar_revealer.set_reveal_child(button.get_active())
-
-    def _setup_context_menu(self):
-        empty_model = Gio.Menu()
-
-        self.context_popover = Gtk.PopoverMenu.new_from_model(empty_model)
-        self.context_popover.set_parent(self.column_view)
-        self.context_popover.set_autohide(True)
-
-        # G-09: the grid view gets its own popover, anchored to itself —
-        # a popover is bound to one parent widget, so sharing one would
-        # make the menu open in the wrong view.
-        self.grid_context_popover = Gtk.PopoverMenu.new_from_model(empty_model)
-        self.grid_context_popover.set_parent(self.grid_view)
-        self.grid_context_popover.set_autohide(True)
-
-        for popover in (self.context_popover, self.grid_context_popover):
-            try:
-                popover.set_has_arrow(True)
-            except AttributeError:
-                pass
-
-        for view in (self.column_view, self.grid_view):
-            right_click = Gtk.GestureClick.new()
-            right_click.set_button(3)
-            right_click.connect("released", self.on_right_click_released, view)
-            view.add_controller(right_click)
 
     def build_context_menu_model(self):
         """A-01: the context-menu model lives in the controller."""
@@ -999,152 +806,6 @@ class MainWindow(Adw.ApplicationWindow):
     def show_shortcuts_window(self):
         """A-01: the shortcuts builder lives in the controller."""
         return self.dialogs.show_shortcuts_window()
-
-    def _build_sidebar(self):
-        sidebar_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        sidebar_box.set_size_request(248, -1)
-
-        # Scrolled window for top groups
-        scrolled = Gtk.ScrolledWindow()
-        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        scrolled.set_vexpand(True)
-
-        content_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
-        content_box.set_margin_top(12)
-        content_box.set_margin_bottom(12)
-        content_box.set_margin_start(12)
-        content_box.set_margin_end(12)
-
-        # 1. Search
-        self.search_entry = Gtk.SearchEntry()
-        self.search_entry.set_hexpand(True)
-        self.search_entry.set_placeholder_text("Search apps")
-        _set_accessible_label(self.search_entry, "Search installed apps")
-        self.search_entry.connect("search-changed", self.filtering.on_search_changed)
-        content_box.append(self.search_entry)
-
-        # 2. FILTER
-        filter_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        filter_label = Gtk.Label(label="FILTER")
-        filter_label.add_css_class("sidebar-group-label")
-        filter_label.set_xalign(0.0)
-        filter_box.append(filter_label)
-
-        self.marked_only_toggle = Gtk.ToggleButton(label="Marked only")
-        self.marked_only_toggle.set_tooltip_text(
-            "Show only apps marked for removal"
-        )
-        self.marked_only_toggle.connect("toggled", self.filtering.on_marked_only_toggled)
-        filter_box.append(self.marked_only_toggle)
-
-        self.duplicates_only_toggle = Gtk.ToggleButton(label="Duplicates only")
-        self.duplicates_only_toggle.set_tooltip_text(
-            "Show only apps installed more than once"
-        )
-        self.duplicates_only_toggle.connect("toggled", self.filtering.on_duplicates_only_toggled)
-        filter_box.append(self.duplicates_only_toggle)
-
-        # One scope selector replaces the previous pair of independent
-        # "Show system items" / "System items only" toggles, which could be
-        # active at the same time and produced a confusing empty list.
-        scope_holder = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        scope_label = Gtk.Label(label="SCOPE")
-        scope_label.add_css_class("sidebar-group-label")
-        scope_label.set_xalign(0.0)
-
-        self.scope_buttons = {}
-        scope_group = None
-        for scope in ("all", "apps", "system"):
-            button = Gtk.ToggleButton(label=scope.capitalize())
-            button.set_hexpand(True)
-            button.connect("toggled", self.scope_filter.on_scope_toggled, scope)
-            if scope_group is None:
-                scope_group = button
-            else:
-                button.set_group(scope_group)
-            self.scope_buttons[scope] = button
-
-        self.scope_buttons["all"].set_active(True)
-        self.scope_buttons["all"].set_tooltip_text(
-            "Show installed applications and system items"
-        )
-        self.scope_buttons["apps"].set_tooltip_text(
-            "Show applications only; hide runtimes, components, and "
-            "residual configurations"
-        )
-        self.scope_buttons["system"].set_tooltip_text(
-            "Show system items only: runtimes, components, and residual "
-            "configurations"
-        )
-
-        scope_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
-        scope_row.set_homogeneous(True)
-        for scope in ("all", "apps", "system"):
-            scope_row.append(self.scope_buttons[scope])
-        scope_row.add_css_class("linked")
-
-        # U9: per-manager filter chips; counts refresh with every scan.
-        manager_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        manager_label = Gtk.Label(label="PACKAGE SOURCE")
-        manager_label.add_css_class("sidebar-group-label")
-        manager_label.set_xalign(0.0)
-        manager_box.append(manager_label)
-
-        self.manager_filter_buttons = {}
-        self.active_manager_filters = set()
-        for manager in ("APT", "Snap", "Flatpak", "AppImage", "Manual", "Leftover"):
-            chip = Gtk.ToggleButton(label=f"{manager} (0)")
-            chip.set_tooltip_text(f"Show only {manager} items")
-            chip.connect("toggled", self.filtering.on_manager_filter_toggled, manager)
-            self.manager_filter_buttons[manager] = chip
-            manager_box.append(chip)
-
-        content_box.append(filter_box)
-        content_box.append(manager_box)
-        scope_holder.append(scope_label)
-        scope_holder.append(scope_row)
-        content_box.append(scope_holder)
-
-        # 4. SELECTION
-        selection_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        selection_label = Gtk.Label(label="SELECTION")
-        selection_label.add_css_class("sidebar-group-label")
-        selection_label.set_xalign(0.0)
-        selection_box.append(selection_label)
-
-        selection_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        selection_btns.set_homogeneous(True)
-
-        self.mark_all_button = Gtk.Button(
-            label="Mark all",
-            icon_name="list-add-symbolic",
-        )
-        self.mark_all_button.set_action_name("win.mark-all")
-        self.mark_all_button.set_tooltip_text(
-            "Mark every currently visible app that is allowed to be removed"
-        )
-        selection_btns.append(self.mark_all_button)
-
-        self.clear_all_marks_button = Gtk.Button(
-            label="Clear",
-            icon_name="edit-clear-all-symbolic",
-        )
-        self.clear_all_marks_button.set_action_name("win.clear-marks")
-        self.clear_all_marks_button.set_tooltip_text("Remove every mark")
-        selection_btns.append(self.clear_all_marks_button)
-
-        selection_box.append(selection_btns)
-        content_box.append(selection_box)
-
-        scrolled.set_child(content_box)
-        sidebar_box.append(scrolled)
-
-        revealer = Gtk.Revealer()
-        revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_RIGHT)
-        revealer.set_reveal_child(True)
-        revealer.set_child(sidebar_box)
-
-        return revealer
 
     def on_cleanup_residuals_clicked(self, button=None):
         """A-01: the purge/residuals UI lives in the controller."""

@@ -615,12 +615,27 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       empty-state, purge-UI, UI-state and self-update cases (including
       the remaining about/shortcuts/export builders), plus
       delegate/ownership cases for removal, updates and file-install.
-      **Not visually verified** (headless env; executed under Xvfb). Next:
-      the composition-root pass — `window.py` is down to **1,286 lines**
-      of layout + signal wiring + thin delegates; splitting the builder
-      (`__init__`, `_setup_css`, `_setup_actions`, `_build_sidebar`,
-      `_setup_context_menu`) out to reach ≲1,200 lines and a
-      wiring-only composition root follows.*
+      **Not visually verified** (headless env; executed under Xvfb).
+      Seam 25 (the composition-root pass): the static-chrome builders —
+      `_setup_css`, `_setup_actions` (the `win` action group, the
+      string-resolved callbacks and the accelerators), `_setup_context_menu`
+      and `_build_sidebar` — move to `appector/ui/controllers/chrome.py`
+      (`ChromeController`), which builds them onto the window
+      (`self.window.<attr>`), because the rest of the UI reaches those
+      widgets and `win.*` actions there. `window.py` **1,286 → 947 lines**;
+      `Gdk` and the shortcut tables leave the window's imports. Two
+      extraction traps are pinned by the new region test:
+      `getattr(self, …)`/`setattr(self, …)` have no dot, so a blanket
+      `self.` rewrite misses them — unresolved, every `win.*` action fell
+      back to "not implemented yet" — and the `test_ui_polish`
+      installed-column source contract re-points at `chrome.py`.
+      The ≲1,200-line target is met; what still keeps A-01 open is the
+      residue that is not layout or wiring: the activity-log dialog
+      (`on_show_log_clicked`), the export helper, `set_scope`, the
+      map-time size restore, `_worker_failed`, `_set_scanning`,
+      `show_toast` and `_shorten_text`. Those get homes in the
+      architecture pass (§6), which is the gate for "MainWindow is a
+      composition root".*
 - [x] **ASYNC-1** — one background primitive (single `run_in_thread(cb)` posting via
       `GLib.idle_add`; ban bare `threading.Thread` in UI code) + one result type
       `OpResult { status: ok|failed|cancelled|drift, message, details, exit_code }` +
