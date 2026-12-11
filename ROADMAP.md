@@ -381,10 +381,10 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       *Progress (2026-12-11): **seams 1-14 landed — maintenance, removal, updates, the
       whole install-files family (deb + flatpakref), flatpak installation, the
       install dialog, the list's filtering + sorting, the selection bookkeeping, the
-      mark lifecycle, the scope-filter region and the dialog builders (alerts,
+      mark lifecycle, the scope-filter region, the dialog builders (alerts,
       about, shortcuts, export chooser — plus the shortcut tables relocated to
-      `appector/ui/shortcuts.py`) are extracted (eleven controller modules, one
-      data module, fourteen seams).** Seam 1: the leftover-purge
+      `appector/ui/shortcuts.py`) and the scanning workflow are extracted (twelve
+      controller modules, one data module, fifteen seams).** Seam 1: the leftover-purge
       workflow (preview scan → selection → simulation plan/consent → purge execution;
       nine methods) → `appector/ui/controllers/maintenance.py`
       (`MaintenanceController`; reaches the window only via `self.window`, owns its
@@ -485,8 +485,22 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       `show_about_dialog` and `show_shortcuts_window` as one-line delegates
       (both string-pinned by `add_window_action`) and reroutes the two pinned
       export handlers straight to `self.dialogs` — `_export_installed_apps`
-      stays (pinned by `tests/test_safety.py`). `window.py` 6,344 → **3,000
-      lines** (−3,344); thirty-eight
+      stays (pinned by `tests/test_safety.py`). Seam 15: the scanning region —
+      `on_reload_clicked` / `reload` (the CONCUR-1 gate decides how a refresh
+      starts), `scan_worker`, `populate_apps` / `rebuild_list` (model + view),
+      `detect_duplicates`, `_update_scan_banner` and `on_scan_banner_details`
+      (eight methods) → `appector/ui/controllers/scanning.py`
+      (`ScanningController`); `window.py` keeps `on_reload_clicked` (string-
+      resolved refresh action), `reload` (twelve controller call sites +
+      `details_window`'s `hasattr` check + tests patching it) and
+      `populate_apps` (direct test calls) as one-line delegates, reroutes the
+      two unpinned init lines (scan-banner connect, startup scan) and drops the
+      now-dead `scan_all` / `enrich` / `mark_duplicate_apps` imports. Because
+      each module owns its `run_async` symbol, the five test sites that patched
+      `appector.window.run_async` to suppress the startup scan gained a matching
+      patch on `appector.ui.controllers.scanning.run_async`, and the
+      `test_ui_polish` spinner contract now reads the controller source.
+      `window.py` 6,344 → **2,792 lines** (−3,552); thirty-eight
       dead imports dropped along the way (the window no longer builds any
       `TaskProgressDialog`); the Flatpak functions import from `managers.flatpak`
       directly (A-03 direction); the shared `_shorten_text` helper stays.
@@ -495,12 +509,13 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       `_install_workflow` families in `tests/test_ui_lifecycle.py` re-pointed at
       their controller modules, new GUI cases for the flatpakref app-id batch, the
       flatpak source install, the install-dialog, filtering, selection, marks,
-      scope and dialogs controllers (including the remaining about/shortcuts/
-      export builders), plus delegate/ownership cases for removal, updates and
-      file-install. **Not visually verified** (headless env;
-      executed under Xvfb). Next seams: the scanning / column-view regions, then
-      the context-menu builders; the composition-root pass (layout + signal
-      wiring only, ≲1,200 lines) follows.*
+      scope, dialogs and scanning controllers (including the remaining
+      about/shortcuts/export builders), plus delegate/ownership cases for removal,
+      updates and file-install. **Not visually verified** (headless env;
+      executed under Xvfb). Next seams: the column-view regions (helpers,
+      checkbox, icon+name, details) and the context-menu builders; the
+      composition-root pass (layout + signal wiring only, ≲1,200 lines)
+      follows.*
 - [ ] **ASYNC-1** — one background primitive (single `run_in_thread(cb)` posting via
       `GLib.idle_add`; ban bare `threading.Thread` in UI code) + one result type
       `OpResult { status: ok|failed|cancelled|drift, message, details, exit_code }` +
