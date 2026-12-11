@@ -195,10 +195,75 @@ def _build_slow_package(directory: Path, started: Path, done: Path) -> Path:
 
 
 def _package_status() -> str:
-    result = _proc.run(
-        [DPKG_QUERY, "-W", "-f=${Status}", FIXTURE], timeout=60
-    )
+    return _status_of(FIXTURE)
+
+
+def _status_of(name: str) -> str:
+    result = _proc.run([DPKG_QUERY, "-W", "-f=${Status}", name], timeout=60)
     return result.output.strip()
+
+
+RESIDUAL_FIXTURE = "appector-integration-residual"
+RESIDUAL_CONFFILE = Path("/etc/appector-integration-residual.conf")
+MULTIARCH_FIXTURE = "appector-integration-multiarch"
+
+
+def _build_package(
+    directory: Path, name: str, architecture="all", conffile: Path | None = None
+) -> Path:
+    """Build a fixture .deb; a conffile makes removal leave residual state."""
+    staging = directory / f"{name}_1.0_{architecture}"
+    control = staging / "DEBIAN"
+    control.mkdir(parents=True)
+    (control / "control").write_text(
+        "\n".join(
+            (
+                f"Package: {name}",
+                "Version: 1.0",
+                f"Architecture: {architecture}",
+                "Maintainer: Appector Integration <integration@example.invalid>",
+                f"Description: Appector integration fixture ({architecture})",
+                " Installed and removed only by the disposable integration job.",
+                "",
+            )
+        ),
+        encoding="utf-8",
+    )
+    # Distinct payload per architecture: two arch instances of one package
+    # must never fight over the same path.
+    payload = staging / "usr" / "share" / name / f"README-{architecture}"
+    payload.parent.mkdir(parents=True, exist_ok=True)
+    payload.write_text(
+        "Installed and removed only by the disposable Appector integration job.\n",
+        encoding="utf-8",
+    )
+    if conffile is not None:
+        (control / "conffiles").write_text(f"{conffile}\n", encoding="utf-8")
+        target = staging / str(conffile).lstrip("/")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("# fixture configuration\n", encoding="utf-8")
+
+    package = directory / f"{name}_1.0_{architecture}.deb"
+    result = _proc.run(
+        [DPKG_DEB, "--build", "--root-owner-group", str(staging), str(package)],
+        timeout=120,
+    )
+    if result.returncode != 0:
+        raise AssertionError(
+            f"could not build the fixture package {name}:{architecture}:\n"
+            f"{result.output}"
+        )
+    return package
+
+
+def _install(package: Path) -> None:
+    result = _proc.run([APT_GET, "install", "-y", str(package)], timeout=600)
+    if result.returncode != 0:
+        raise AssertionError(f"could not install {package}:\n{result.output}")
+
+
+def _purge(*names: str) -> None:
+    _proc.run([APT_GET, "purge", "-y", *names], timeout=600)
 
 
 @unittest.skipIf(_INSTALLED_MISSING, _SKIP_REASON)
@@ -377,6 +442,132 @@ class PackageRemovalTests(unittest.TestCase):
             "",
             "dpkg is left in a broken state",
         )
+
+
+@unittest.skipIf(_INSTALLED_MISSING, _SKIP_REASON)
+class ResidualPurgeTests(unittest.TestCase):
+    """A remove (not a purge) leaves rc config; the residual purge ends it.
+
+    This is the real S2/S9 path: dpkg's rc state, the staged conffile
+    backup as root, and the purge through the installed helper.
+    """
+
+    def test_residual_purge_removes_the_conffile_and_keeps_a_backup(self):
+        from appector import residual
+
+        with tempfile.TemporaryDirectory() as temporary:
+            package = _build_package(
+                Path(temporary),
+                RESIDUAL_FIXTURE,
+                conffile=RESIDUAL_CONFFILE,
+            )
+            _install(package)
+            try:
+                removed = _proc.run(
+                    [APT_GET, "remove", "-y", RESIDUAL_FIXTURE], timeout=600
+                )
+                self.assertEqual(removed.returncode, 0, removed.output)
+                self.assertIn(
+                    "deinstall ok config-files", _status_of(RESIDUAL_FIXTURE)
+                )
+                self.assertTrue(
+                    RESIDUAL_CONFFILE.exists(),
+                    "removing the package took its conffile with it",
+                )
+
+                success, message = residual.purge_leftover_configs(
+                    [RESIDUAL_FIXTURE]
+                )
+
+                self.assertTrue(success, message)
+                self.assertFalse(
+                    RESIDUAL_CONFFILE.exists(),
+                    "the residual purge left the conffile behind",
+                )
+                self.assertNotIn(
+                    "deinstall ok config-files", _status_of(RESIDUAL_FIXTURE)
+                )
+                self.assertTrue(
+                    residual.list_purge_backups(),
+                    "no pre-purge conffile backup was written",
+                )
+            finally:
+                _purge(RESIDUAL_FIXTURE)
+                if RESIDUAL_CONFFILE.exists():
+                    RESIDUAL_CONFFILE.unlink()
+
+
+@unittest.skipIf(_INSTALLED_MISSING, _SKIP_REASON)
+class MultiarchGuardTests(unittest.TestCase):
+    """S2: a bare-name purge must not hit the other arch's installed copy."""
+
+    def test_the_guard_refuses_while_the_other_arch_is_installed(self):
+        from appector import residual
+
+        added = _proc.run([DPKG, "--add-architecture", "i386"], timeout=120)
+        self.assertEqual(added.returncode, 0, added.output)
+        try:
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                # One conffile *per arch*: without one, removal leaves no rc
+                # state at all, and a shared path would make the two arch
+                # instances fight over the same file.
+                for architecture in ("amd64", "i386"):
+                    _install(
+                        _build_package(
+                            root,
+                            MULTIARCH_FIXTURE,
+                            architecture,
+                            conffile=Path(
+                                f"/etc/appector-integration-multiarch-{architecture}.conf"
+                            ),
+                        )
+                    )
+                try:
+                    removed = _proc.run(
+                        [
+                            APT_GET,
+                            "remove",
+                            "-y",
+                            f"{MULTIARCH_FIXTURE}:amd64",
+                        ],
+                        timeout=600,
+                    )
+                    self.assertEqual(removed.returncode, 0, removed.output)
+                    self.assertIn(
+                        "deinstall ok config-files",
+                        _status_of(f"{MULTIARCH_FIXTURE}:amd64"),
+                    )
+                    self.assertIn(
+                        "install ok installed",
+                        _status_of(f"{MULTIARCH_FIXTURE}:i386"),
+                    )
+
+                    success, message = residual.purge_leftover_configs(
+                        [MULTIARCH_FIXTURE]
+                    )
+
+                    self.assertFalse(success)
+                    self.assertIn("multi-arch", message)
+                    self.assertIn("i386", message)
+                    # The installed instance must be untouched by the refusal.
+                    self.assertIn(
+                        "install ok installed",
+                        _status_of(f"{MULTIARCH_FIXTURE}:i386"),
+                    )
+                finally:
+                    _purge(
+                        f"{MULTIARCH_FIXTURE}:amd64",
+                        f"{MULTIARCH_FIXTURE}:i386",
+                    )
+                    for architecture in ("amd64", "i386"):
+                        leftover = Path(
+                            f"/etc/appector-integration-multiarch-{architecture}.conf"
+                        )
+                        if leftover.exists():
+                            leftover.unlink()
+        finally:
+            _proc.run([DPKG, "--remove-architecture", "i386"], timeout=120)
 
 
 if __name__ == "__main__":
