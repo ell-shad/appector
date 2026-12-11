@@ -385,9 +385,10 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       about, shortcuts, export chooser — plus the shortcut tables relocated to
       `appector/ui/shortcuts.py`), the scanning workflow, the four column-view
       regions, the context-menu builders, the grid card view, the CONCUR-1
-      flow helpers, the empty-state region, the context-menu wiring and the
-      purge/residuals UI block are extracted (seventeen controller modules,
-      two small shared modules, twenty-one seams).** Seam 1: the leftover-purge
+      flow helpers, the empty-state region, the context-menu wiring, the
+      purge/residuals UI block and the persisted UI state are extracted
+      (seventeen controller modules, three small shared modules, twenty-two
+      seams).** Seam 1: the leftover-purge
       workflow (preview scan → selection → simulation plan/consent → purge execution;
       nine methods) → `appector/ui/controllers/maintenance.py`
       (`MaintenanceController`; reaches the window only via `self.window`, owns its
@@ -577,7 +578,19 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       from inside the block itself and leave `MainWindow` with zero
       reroutes. The window's whole `residual` import list dies (every
       use lived in this block); the controller widens its own.
-      `window.py` 6,344 → **1,448 lines** (−4,896); thirty-eight
+      Seam 23: the persisted UI state — `_ui_state_path`,
+      `load_ui_state`, `save_ui_state` and `restore_ui_state` (four
+      methods) → a new shared module **`appector/ui/ui_state.py`**
+      (`UiState`, registered `self.ui_state`; `json`, `GLib`,
+      `write_private_json` and `_log_action` move with it). The window
+      keeps **one delegate** — `save_ui_state`, which the grid
+      controller calls to persist column widths — and reroutes its own
+      three call sites (the init `view_mode` line, the first-map
+      reload and the init `restore_ui_state()`); `load_ui_state`,
+      `_ui_state_path` and `restore_ui_state` leave `MainWindow`
+      entirely. `test_ui_polish`'s installed-column contract now reads
+      the persistence key from the new module.
+      `window.py` 6,344 → **1,365 lines** (−4,979); thirty-eight
       dead imports dropped along the way (the window no longer builds any
       `TaskProgressDialog`); the Flatpak functions import from `managers.flatpak`
       directly (A-03 direction); the shared `_shorten_text` helper stays.
@@ -587,14 +600,13 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       their controller modules, new GUI cases for the flatpakref app-id batch, the
       flatpak source install, the install-dialog, filtering, selection, marks,
       scope, dialogs, scanning, column, context-menu, grid-view, flow,
-      empty-state and purge-UI cases (including the remaining
+      empty-state, purge-UI and UI-state cases (including the remaining
       about/shortcuts/export builders), plus
       delegate/ownership cases for removal, updates and file-install.
       **Not visually verified** (headless env; executed under Xvfb). Next
-      seams: the UI-state module
-      (`_ui_state_path` / `load_ui_state` / `save_ui_state` /
-      `restore_ui_state` → a new module), then the appector self-update
-      region; the composition-root pass (layout + signal wiring only,
+      seams: the appector self-update region
+      (`on_check_appector_updates` + worker/result/response handlers);
+      the composition-root pass (layout + signal wiring only,
       ≲1,200 lines) follows.*
 - [ ] **ASYNC-1** — one background primitive (single `run_in_thread(cb)` posting via
       `GLib.idle_add`; ban bare `threading.Thread` in UI code) + one result type
