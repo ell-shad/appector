@@ -1844,10 +1844,37 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             else:
                 self.assertTrue(column.get_resizable(), key)
 
-        # No column expands: GTK resets a dragged width on an expanding
-        # column, which is why Name could not be resized.
+        # Name does not expand: GTK resets a dragged width on an expanding
+        # column, which is why Name could not be resized. Only the last
+        # visible column expands, so the table reaches the window edge.
+        self.assertFalse(self.window.column_widgets["name"].get_expand())
+        self.assertFalse(self.window.column_widgets["source"].get_expand())
+        self.assertTrue(self.window.column_widgets["version"].get_expand())
+
+        # Showing Installed moves the expanding role to that column.
+        self.window.columns._set_installed_column_visible(True)
+        self.assertTrue(self.window.column_widgets["installed"].get_expand())
+        self.assertFalse(self.window.column_widgets["version"].get_expand())
+        self.window.columns._set_installed_column_visible(False)
+        self.assertTrue(self.window.column_widgets["version"].get_expand())
+
+    def test_columns_stop_at_a_minimum_width(self):
+        # GTK 4 sets fixed-width to 0 on a divider drag to the left edge,
+        # which hid the column and its title.
+        from appector.ui.controllers import columns as columns_module
+
         for key, column in self.window.column_widgets.items():
-            self.assertFalse(column.get_expand(), key)
+            if key == "marked":
+                continue
+            column.set_fixed_width(0)
+            self.assertEqual(
+                column.get_fixed_width(),
+                columns_module.MIN_COLUMN_WIDTH,
+                key,
+            )
+            wider = columns_module.MIN_COLUMN_WIDTH + 40
+            column.set_fixed_width(wider)
+            self.assertEqual(column.get_fixed_width(), wider, key)
 
     def test_closing_the_export_chooser_is_not_an_error(self):
         # U6: closing the save dialog without saving raised a GtkDialogError
