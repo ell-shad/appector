@@ -209,26 +209,33 @@ MULTIARCH_FIXTURE = "appector-integration-multiarch"
 
 
 def _build_package(
-    directory: Path, name: str, architecture="all", conffile: Path | None = None
+    directory: Path,
+    name: str,
+    architecture="all",
+    conffile: Path | None = None,
+    multi_arch: str | None = None,
 ) -> Path:
     """Build a fixture .deb; a conffile makes removal leave residual state."""
     staging = directory / f"{name}_1.0_{architecture}"
     control = staging / "DEBIAN"
     control.mkdir(parents=True)
-    (control / "control").write_text(
-        "\n".join(
-            (
-                f"Package: {name}",
-                "Version: 1.0",
-                f"Architecture: {architecture}",
-                "Maintainer: Appector Integration <integration@example.invalid>",
-                f"Description: Appector integration fixture ({architecture})",
-                " Installed and removed only by the disposable integration job.",
-                "",
-            )
-        ),
-        encoding="utf-8",
-    )
+    # Multi-Arch: same is what lets two arch instances coexist at all;
+    # without it the second install *replaces* the first, so there is no
+    # multiarch situation left to guard against.
+    fields = [
+        f"Package: {name}",
+        "Version: 1.0",
+        f"Architecture: {architecture}",
+    ]
+    if multi_arch is not None:
+        fields.append(f"Multi-Arch: {multi_arch}")
+    fields += [
+        "Maintainer: Appector Integration <integration@example.invalid>",
+        f"Description: Appector integration fixture ({architecture})",
+        " Installed and removed only by the disposable integration job.",
+        "",
+    ]
+    (control / "control").write_text("\n".join(fields), encoding="utf-8")
     # Distinct payload per architecture: two arch instances of one package
     # must never fight over the same path.
     payload = staging / "usr" / "share" / name / f"README-{architecture}"
@@ -521,16 +528,18 @@ class MultiarchGuardTests(unittest.TestCase):
                             conffile=Path(
                                 f"/etc/appector-integration-multiarch-{architecture}.conf"
                             ),
+                            multi_arch="same",
                         )
                     )
                 try:
-                    # A bare name removes the native instance only (S2's
-                    # own premise: apt resolves a bare name to the native
-                    # arch). dpkg --remove was wrong here, and apt's cache
-                    # has no record of a locally built package under an
-                    # explicit arch qualifier.
+                    # dpkg, not apt: apt's cache has no record of a
+                    # locally built package under an explicit arch
+                    # qualifier ("E: Unable to locate package …:amd64"),
+                    # while dpkg addresses the co-installed instance
+                    # directly. Both fixtures are Multi-Arch: same, so the
+                    # i386 instance really is still installed beside it.
                     removed = _proc.run(
-                        [APT_GET, "remove", "-y", MULTIARCH_FIXTURE],
+                        [DPKG, "--remove", f"{MULTIARCH_FIXTURE}:amd64"],
                         timeout=600,
                     )
                     self.assertEqual(removed.returncode, 0, removed.output)
