@@ -444,6 +444,93 @@ class PackageRemovalTests(unittest.TestCase):
         )
 
 
+FLATPAK = shutil.which("flatpak")
+PKACTION = shutil.which("pkaction")
+PKCHECK = shutil.which("pkcheck")
+FLATPAK_APP = "com.example.Hero"
+FLATPAK_RUNTIME = "org.test.Runtime"
+FLATPAK_REMOTE = "appector-fixture"
+POLKIT_ENABLED = os.environ.get("APPECTOR_VM_POLKIT") == "1"
+
+
+def _flatpak_repo(root: Path) -> Path:
+    """A tiny offline Flatpak repository: one runtime and one app.
+
+    No network and no SDK download — the runtime's /usr and both metadata
+    files are written by hand and exported with flatpak's own tooling, so
+    the job installs a real ref instead of a stub.
+    """
+    runtime = root / "runtime"
+    app = root / "app"
+    (runtime / "usr").mkdir(parents=True)
+    (runtime / "usr" / "runtime.txt").write_text("fixture runtime\n")
+    (runtime / "metadata").write_text(f"[Runtime]\nname={FLATPAK_RUNTIME}\n")
+    (app / "files").mkdir(parents=True)
+    (app / "files" / "hero.txt").write_text("fixture app\n")
+    (app / "metadata").write_text(
+        "[Application]\n"
+        f"name={FLATPAK_APP}\n"
+        f"runtime={FLATPAK_RUNTIME}/x86_64/1.0\n"
+    )
+    repo = root / "repo"
+    for command in (
+        [FLATPAK, "build-export", "--runtime", str(repo), str(runtime), "1.0"],
+        [FLATPAK, "build-finish", "--command=true", str(app)],
+        [FLATPAK, "build-export", str(repo), str(app), "1.0"],
+        [FLATPAK, "build-update-repo", str(repo)],
+    ):
+        result = _proc.run(command, timeout=180)
+        if result.returncode != 0:
+            raise AssertionError(
+                f"could not build the flatpak fixture: {command}\n{result.output}"
+            )
+    return repo
+
+
+def _flatpak_install(scope: str, repo: Path) -> None:
+    for command in (
+        [
+            FLATPAK,
+            "remote-add",
+            f"--{scope}",
+            "--no-gpg-verify",
+            FLATPAK_REMOTE,
+            str(repo),
+        ],
+        [
+            FLATPAK,
+            "install",
+            f"--{scope}",
+            "--noninteractive",
+            FLATPAK_REMOTE,
+            FLATPAK_APP,
+        ],
+    ):
+        result = _proc.run(command, timeout=300)
+        if result.returncode != 0:
+            raise AssertionError(
+                f"could not install the flatpak fixture for {scope}:\n"
+                f"{result.output}"
+            )
+
+
+def _flatpak_installed(scope: str) -> str:
+    result = _proc.run(
+        [FLATPAK, "list", f"--{scope}", "--app", "--columns=application"],
+        timeout=60,
+    )
+    return result.output
+
+
+def _flatpak_cleanup(scope: str) -> None:
+    _proc.run(
+        [FLATPAK, "uninstall", f"--{scope}", "-y", FLATPAK_APP], timeout=300
+    )
+    _proc.run(
+        [FLATPAK, "remote-delete", f"--{scope}", FLATPAK_REMOTE], timeout=120
+    )
+
+
 @unittest.skipIf(_INSTALLED_MISSING, _SKIP_REASON)
 class ResidualPurgeTests(unittest.TestCase):
     """A remove (not a purge) leaves rc config; the residual purge ends it.
