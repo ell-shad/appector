@@ -372,7 +372,7 @@ Turn three reviews into one tracked backlog; no product code changes.
 *Rationale (all three reviews): the refactor moves the files that earlier fixes touch, so it
 follows them. Pair every extraction with tests first — one seam per change, ADR style.*
 
-- [ ] **A-01** — decompose `window.py` along existing seams:
+- [x] **A-01** — decompose `window.py` along existing seams:
       - GTK-free controllers: scan/marks, removal, maintenance, updates, .deb & flatpakref flows
         (R2: extract maintenance + removal workflows first — most destructive-state complexity);
       - dialog builders into `appector/ui/`;
@@ -629,13 +629,22 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       `self.` rewrite misses them — unresolved, every `win.*` action fell
       back to "not implemented yet" — and the `test_ui_polish`
       installed-column source contract re-points at `chrome.py`.
-      The ≲1,200-line target is met; what still keeps A-01 open is the
-      residue that is not layout or wiring: the activity-log dialog
-      (`on_show_log_clicked`), the export helper, `set_scope`, the
-      map-time size restore, `_worker_failed`, `_set_scanning`,
-      `show_toast` and `_shorten_text`. Those get homes in the
-      architecture pass (§6), which is the gate for "MainWindow is a
-      composition root".*
+      The ≲1,200-line target was met there. Seam 26 (the architecture pass)
+      gave the non-wiring residue homes: the scan spinner →
+      `ScanningController`, crashed-worker recovery → `FlowController`,
+      toasts / the activity-log dialog / the export write + report /
+      display truncation → `DialogsController`, the scope switchboard →
+      `ScopeController`, and the map-time size restore → `UiState`. The
+      window keeps one-line delegates for each because the entry points are
+      cross-module (controller callbacks, string-resolved actions, the drop
+      handler, test stubs); the two test stubs host controller instances
+      now, the map test patches `ui_state.GLib.idle_add`, and the
+      `test_ui_polish` spinner contract re-points at
+      `FlowController._worker_failed`. `window.py` 947 → **783 lines**
+      (6,344 → 783 overall): controller instantiation, `__init__` layout
+      assembly and thin delegates only, with selection/filter/mark state
+      owned by `SelectionController`, `FilteringController`,
+      `MarksController` and `UiState`. **A-01 is done.***
 - [x] **ASYNC-1** — one background primitive (single `run_in_thread(cb)` posting via
       `GLib.idle_add`; ban bare `threading.Thread` in UI code) + one result type
       `OpResult { status: ok|failed|cancelled|drift, message, details, exit_code }` +
@@ -1039,8 +1048,18 @@ Release gate Phase 8 DOC-1 + acceptance checklist (below)
       Not visually verified (headless env; executed under Xvfb).
 
 **Architecture & tests**
-- [ ] Removal/maintenance orchestration separated from widget construction; MainWindow is a
+- [x] Removal/maintenance orchestration separated from widget construction; MainWindow is a
       composition root with an owned selection/filter/mark state interface.
+      Removal and maintenance orchestration live in `RemovalController` and
+      `MaintenanceController`; selection, filtering and persisted-mark state are owned by
+      `SelectionController`, `FilteringController`, `MarksController` and `UiState`. After
+      seams 25-26 `window.py` is **783 lines** (from 6,344): controller instantiation,
+      `__init__` layout assembly and one-line delegates — no workflow, dialog or persistence
+      bodies remain. Evidence: the region-ownership tests in `tests/test_ui_lifecycle.py`
+      (one per controller, including `test_chrome_builder_region_lives_in_its_own_controller`
+      and `test_the_composition_root_keeps_only_delegates`, which also activate
+      `win.about`/`win.check-updates` to prove the action → delegate → controller chain).
+      Not visually verified (headless env; executed under Xvfb).
 - [x] Coverage: extracted modules leave the `omit` list; floor ratchets up from 42.
       Extracted modules (`managers/*`, `snap_meta`, `export`, `apt_metadata`) were never omitted and
       are measured; `main.py` left the omit list at 75%; the floor is now 52% against a measured

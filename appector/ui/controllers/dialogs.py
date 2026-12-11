@@ -46,6 +46,19 @@ class DialogsController:
         dialog.present(self.window)
         return dialog
 
+    def show_toast(self, message):
+        """An inline toast on the window's overlay; an alert as fallback."""
+        try:
+            toast = Adw.Toast.new(message)
+            toast.set_timeout(3)
+            self.window.toast_overlay.add_toast(toast)
+        except Exception:
+            self.window.show_message(
+                "Appector",
+                message,
+                Gtk.MessageType.INFO,
+            )
+
     def _show_confirm_dialog(
         self,
         title,
@@ -221,3 +234,100 @@ class DialogsController:
             win.set_transient_for(self.window)
             win.present()
 
+
+    def on_show_log_clicked(self, button=None):
+        """The activity log: the latest 500 lines, read-only."""
+        log_path = self.window._state_dir() / "actions.log"
+
+        lines = []
+
+        if log_path.exists():
+            try:
+                lines = log_path.read_text(
+                    encoding="utf-8",
+                    errors="ignore",
+                ).splitlines()
+
+                # Show only the latest 500 lines.
+                lines = lines[-500:]
+            except Exception:
+                lines = ["Failed to read log file."]
+        else:
+            lines = ["No actions logged yet."]
+
+        dialog = Gtk.Dialog(
+            transient_for=self.window,
+            modal=True,
+            title="Action Log",
+            default_width=720,
+            default_height=480,
+        )
+
+        dialog.set_resizable(True)
+
+        dialog.add_button("Close", Gtk.ResponseType.CLOSE)
+
+        content = dialog.get_content_area()
+
+        content.set_margin_top(8)
+        content.set_margin_bottom(8)
+        content.set_margin_start(8)
+        content.set_margin_end(8)
+
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_vexpand(True)
+        scrolled.set_hexpand(True)
+
+        textview = Gtk.TextView()
+        textview.set_editable(False)
+        textview.set_monospace(True)
+
+        buffer = textview.get_buffer()
+        buffer.set_text("\n".join(lines))
+
+        scrolled.set_child(textview)
+        content.append(scrolled)
+
+        # G-09: legacy Gtk dialogs are destroyed, not close()d — close()
+        # only requests a close and can be intercepted.
+        dialog.connect("response", lambda d, response: d.destroy())
+        dialog.present()
+
+    def _export_installed_apps(self, path, file_format="csv"):
+        """Export the installed app list via the shared exporter (S10).
+
+        Formula-injection escaping, atomic 0600 writes and symlink
+        replacement live in `appector.export`, which is testable headless.
+        """
+        from ...export import write_app_export
+
+        try:
+            count = write_app_export(
+                path, self.window.current_apps, file_format
+            )
+        except (OSError, ValueError, TypeError) as error:
+            self.window.show_message(
+                "Export failed",
+                f"Could not save the installed app list:\n{error}",
+                Gtk.MessageType.ERROR,
+            )
+            return
+
+        self.window.show_message(
+            "Export complete",
+            f"Exported {count} installed app(s) as {file_format.upper()} "
+            f"to:\n{path}",
+            Gtk.MessageType.INFO,
+        )
+
+    def shorten_text(self, text, limit=2500):
+        """Cap the text a dialog shows; the full output stays in the log."""
+        if not text:
+            return ""
+
+        text = str(text)
+
+        if len(text) <= limit:
+            return text
+
+        return text[:limit] + "\n…"

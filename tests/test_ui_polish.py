@@ -13,6 +13,7 @@ SCANNING = ROOT / "appector" / "ui" / "controllers" / "scanning.py"
 COLUMNS = ROOT / "appector" / "ui" / "controllers" / "columns.py"
 UI_STATE = ROOT / "appector" / "ui" / "ui_state.py"
 CHROME = ROOT / "appector" / "ui" / "controllers" / "chrome.py"
+FLOW = ROOT / "appector" / "ui" / "controllers" / "flow.py"
 APP = ROOT / "appector" / "app.py"
 
 
@@ -83,7 +84,9 @@ class TablePolishContractTests(unittest.TestCase):
         )
         self.assertIn(
             "_set_scanning(False)",
-            _method(WINDOW, "MainWindow", "_worker_failed"),
+            # A-01 seam 26: crashed-worker recovery (which also stops the
+            # spinner) moved to FlowController; the window only delegates.
+            _method(FLOW, "FlowController", "_worker_failed"),
         )
 
     def test_quit_is_an_application_action(self):

@@ -111,3 +111,36 @@ class UiState:
             if action is not None:
                 action.set_state(GLib.Variant.new_boolean(shown))
 
+
+    def on_map_once(self, *_args):
+        """Re-assert the saved window size the first time the window is shown.
+
+        `restore_ui_state` runs during construction, before the window
+        manager has applied its constraints, so the requested size is usually
+        ignored. Re-applying it after the first map fixes that.
+        """
+        if getattr(self.window, "_map_size_applied", False):
+            return
+        self.window._map_size_applied = True
+        GLib.idle_add(self.apply_window_size_on_map)
+
+    def apply_window_size_on_map(self):
+        """Apply the stored window size; runs from the main loop."""
+        state = self.load_ui_state()
+        size = state.get("window_size")
+
+        if not (isinstance(size, list) and len(size) == 2):
+            return False
+
+        try:
+            width = int(size[0])
+            height = int(size[1])
+        except (TypeError, ValueError):
+            return False
+
+        if width > 0 and height > 0:
+            try:
+                self.window.set_default_size(width, height)
+            except Exception:
+                pass
+        return False
