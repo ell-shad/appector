@@ -1845,6 +1845,79 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
                 f"MainWindow lost the pinned {name}",
             )
 
+    def test_context_menu_wiring_lives_in_its_own_controller(self):
+        # A-01 seam 21: the context-menu model + action-state wiring
+        # joins ContextMenuController. Both are reached cross-module
+        # (context_menu / marks / selection controllers), so the window
+        # keeps them as delegates.
+        from appector.ui.controllers.context_menu import (
+            ContextMenuController,
+        )
+
+        self.assertIsInstance(
+            self.window.context_menu, ContextMenuController
+        )
+
+        with patch.object(
+            self.window.context_menu, "build_context_menu_model"
+        ) as real:
+            real.return_value = "model"
+            self.assertEqual(self.window.build_context_menu_model(), "model")
+            real.assert_called_once_with()
+
+        with patch.object(
+            self.window.context_menu, "update_context_menu_state"
+        ) as real:
+            self.window.update_context_menu_state()
+            real.assert_called_once_with()
+
+        # Both stay window delegates (cross-module call sites).
+        for name in (
+            "build_context_menu_model",
+            "update_context_menu_state",
+        ):
+            self.assertTrue(
+                hasattr(type(self.window), name),
+                f"MainWindow lost the pinned {name}",
+            )
+
+    def test_purge_ui_block_lives_in_its_own_controller(self):
+        # A-01 seam 22: the purge/residuals UI block (the cleanup
+        # dialog, the purge-backups dialog and the expander) joins
+        # MaintenanceController. Only the string-resolved action entry
+        # stays on the window; the other two are reached from inside
+        # the block itself.
+        from appector.ui.controllers.maintenance import (
+            MaintenanceController,
+        )
+
+        self.assertIsInstance(
+            self.window.maintenance, MaintenanceController
+        )
+
+        # The string-pinned delegate forwards to the controller.
+        with patch.object(
+            self.window.maintenance, "on_cleanup_residuals_clicked"
+        ) as real:
+            self.window.on_cleanup_residuals_clicked("button")
+            real.assert_called_once_with("button")
+
+        # The two internal builders left MainWindow.
+        for name in (
+            "on_show_purge_backups_clicked",
+            "_build_purge_backup_expander",
+        ):
+            self.assertFalse(
+                hasattr(type(self.window), name),
+                f"MainWindow still owns {name}",
+            )
+            self.assertTrue(hasattr(self.window.maintenance, name))
+
+        # The add_window_action entry point stays a window delegate.
+        self.assertTrue(
+            hasattr(type(self.window), "on_cleanup_residuals_clicked")
+        )
+
     @staticmethod
     def _report(dialog):
         buffer_ = dialog._buffer
