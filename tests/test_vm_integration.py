@@ -524,13 +524,12 @@ class MultiarchGuardTests(unittest.TestCase):
                         )
                     )
                 try:
+                    # dpkg, not apt: apt's cache has no record of a
+                    # locally built package under an explicit arch
+                    # qualifier ("E: Unable to locate package …:amd64"),
+                    # while dpkg owns the multiarch database under test.
                     removed = _proc.run(
-                        [
-                            APT_GET,
-                            "remove",
-                            "-y",
-                            f"{MULTIARCH_FIXTURE}:amd64",
-                        ],
+                        [DPKG, "--remove", f"{MULTIARCH_FIXTURE}:amd64"],
                         timeout=600,
                     )
                     self.assertEqual(removed.returncode, 0, removed.output)
@@ -556,9 +555,14 @@ class MultiarchGuardTests(unittest.TestCase):
                         _status_of(f"{MULTIARCH_FIXTURE}:i386"),
                     )
                 finally:
-                    _purge(
-                        f"{MULTIARCH_FIXTURE}:amd64",
-                        f"{MULTIARCH_FIXTURE}:i386",
+                    _proc.run(
+                        [
+                            DPKG,
+                            "--purge",
+                            f"{MULTIARCH_FIXTURE}:amd64",
+                            f"{MULTIARCH_FIXTURE}:i386",
+                        ],
+                        timeout=600,
                     )
                     for architecture in ("amd64", "i386"):
                         leftover = Path(
