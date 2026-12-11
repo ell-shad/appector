@@ -860,7 +860,7 @@ follows them. Pair every extraction with tests first — one seam per change, AD
 - [x] Mutation-style tests for the new gates (user-Flatpak `is_blocked`, metadata gate).
       The call-site tests pin both: blocking or gating removal makes them fail, and
       `MetadataGateTests` covers the remove and autoremove call sites, not just the helper.
-- [ ] Disposable **Ubuntu VM** integration job: real .deb install/remove, helper authorization,
+- [x] Disposable **Ubuntu VM** integration job: real .deb install/remove, helper authorization,
       residual purge, multiarch, Snap/Flatpak scope — isolated image + fixture packages; test
       doubles for destructive actions in routine CI.
       The `vm-integration` job in `ci.yml` now runs in a throwaway `ubuntu:24.04` container: it
@@ -869,10 +869,29 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       `APPECTOR_VM_INTEGRATION=1`. That module drives the installed client through the real
       helper and cancels a real removal of a fixture package whose `prerm` sleeps: it proves apt
       (not dpkg) receives SIGTERM, the maintainer script finishes, the helper reports
-      `cancelled`, and `dpkg --audit` is clean. The module skips on every other machine. Still
-      open: a real polkit prompt, residual purge, multiarch, and Snap/Flatpak scope. The job is
-      green on `main` (run 47765097394): it builds the `.deb` in the container, installs it with
-      `apt-get`, and cancels a real removal mid-`prerm`. The failures that had to be fixed first
+      `cancelled`, and `dpkg --audit` is clean. The module skips on every other machine.
+      Completed 2026-12-11 (PRs #78 and #79): the four remaining areas are covered. Residual
+      purge: a fixture .deb with a conffile is installed, removed without purging, then purged
+      through `residual.purge_leftover_configs` and the installed helper — the conffile is
+      gone, the package leaves rc state, and a pre-purge backup exists. Multiarch: both
+      instances of a `Multi-Arch: same` fixture are co-installed (without that field the second
+      install replaces the first, which is why earlier attempts found no rc state at all), the
+      native one is removed through dpkg's arch-qualified name, and a bare-name purge is
+      refused by the S2 guard with the i386 instance untouched; the states are asserted through
+      `residual._dpkg_status_map()`, the guard's own reader. polkit: `pkaction` proves every
+      helper action is registered with `auth_admin_keep` and bound to the installed helper, and
+      with dbus + polkitd started by hand, `pkcheck` shows an unprivileged subject denied for
+      `com.appector.appector.apt-update` and authorized once a rules.d grant names it — an
+      interactive prompt cannot be answered headless, so the boundary is verified from the
+      deciding side (the subject is spawned with `Popen(user=…)`; `runuser`'s own pid is root,
+      which made the first version authorize as admin). Flatpak scope: a tiny offline
+      repository (a hand-written runtime and app exported with flatpak's own tooling) is
+      installed for both scopes; the user-scope removal leaves the system copy installed and
+      the system removal through the helper removes it (F-02 for real). Snap is the one
+      deliberate exception: snapd needs systemd, which the container does not run, so Snap
+      scope stays covered by the unit/fake tests. The job is green on `main` (runs for #78 and
+      #79). Earlier runs (47765097394) covered the build, the install and the mid-`prerm`
+      cancel. The failures that had to be fixed first
       were a container build that emptied `SOURCE_DATE_EPOCH` (git refusing the mounted
       checkout) and lacked `gzip`, an `apt-get install dist/…deb` argument apt reads as a
       package name rather than a local file, a cancel trigger that raced dpkg, and - a real
@@ -1070,8 +1089,21 @@ Release gate Phase 8 DOC-1 + acceptance checklist (below)
       under Xvfb, the floor measures the logic modules — and the measured total is **70%**
       (reproduced locally with gi blocked). The GTK-free ui modules (`sensitivity`, `icons`,
       `shortcuts`) stay measured.
-- [ ] Xvfb lifecycle + workflow tests green; disposable VM job validates real helper/polkit/
+- [x] Xvfb lifecycle + workflow tests green; disposable VM job validates real helper/polkit/
       package-manager interaction.
+      Verified 2026-12-11 on `main`: the full suite runs green under Xvfb — **601 tests, 14
+      skipped** (the skips are the VM tier and the display-less integration guards) — including
+      the MainWindow lifecycle, selection/row behaviour, mark → preview → confirm → execute →
+      refresh, the install workflows (AppImage, the .deb review chain, the .flatpakref review,
+      the mixed-file batch, the delete-source checkbox), cancellation and partial-failure
+      paths, and the CONCUR-1 gate reactions. The disposable `ubuntu:24.04` job is green on
+      `main` (the runs for #78 and #79): it builds and installs the real .deb, checks the
+      helper/policy/launcher, cancels a real apt removal mid-`prerm`, purges residual
+      configuration with a conffile backup, refuses a multiarch bare-name purge, decides
+      polkit authorization for an unprivileged subject with and without a rules.d grant, and
+      removes real Flatpak refs per scope from a local offline repository. GUI items are not
+      visually verified in this environment; the executed Xvfb suite and the container job
+      are the evidence.
 - [x] Helper binary verified at startup; nonce mandatory on every protocol event.
 
 **Documentation & release**
