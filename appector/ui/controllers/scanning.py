@@ -40,7 +40,7 @@ class ScanningController:
 
         self.window.reload_button.set_sensitive(False)
         self.window.window_title.set_subtitle("Scanning…")
-        self.window._set_scanning(True)
+        self._set_scanning(True)
 
         run_async(
             lambda: self.scan_worker(flow),
@@ -79,10 +79,25 @@ class ScanningController:
             )
         )
 
+    def _set_scanning(self, scanning):
+        """Show the header spinner only for the duration of a scan."""
+        window = self.window
+        window._scanning = bool(scanning)
+        spinner = getattr(window, "scan_spinner", None)
+        if spinner is None:
+            return
+
+        if scanning:
+            spinner.set_visible(True)
+            spinner.start()
+        else:
+            spinner.stop()
+            spinner.set_visible(False)
+
     def populate_apps(self, apps, source_status=None, flow=None):
         if flow is not None:
             self.window._finish_flow(flow, "ok")
-        self.window._set_scanning(False)
+        self._set_scanning(False)
 
         # Keep the last per-source scan status for the UI (F6/U8).
         self.window.scan_source_status = list(source_status or [])

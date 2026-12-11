@@ -2273,6 +2273,46 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             # The delegate's optional button argument defaults to None.
             check.assert_called_once_with(None)
 
+    def test_the_composition_root_keeps_only_delegates(self):
+        # A-01 seam 26: the non-wiring residue has homes, so MainWindow is
+        # left with controller instantiation, layout and thin delegates.
+        from appector.ui.controllers.dialogs import DialogsController
+        from appector.ui.controllers.flow import FlowController
+        from appector.ui.controllers.scanning import ScanningController
+        from appector.ui.controllers.scope import ScopeController
+        from appector.ui.ui_state import UiState
+
+        self.assertIsInstance(self.window.dialogs, DialogsController)
+        self.assertIsInstance(self.window.flow_ui, FlowController)
+        self.assertIsInstance(self.window.scanning, ScanningController)
+        self.assertIsInstance(self.window.scope_filter, ScopeController)
+        self.assertIsInstance(self.window.ui_state, UiState)
+
+        # Every delegate forwards instead of owning the behaviour itself.
+        with patch.object(self.window.dialogs, "show_toast") as toast:
+            self.window.show_toast("hello")
+            toast.assert_called_once_with("hello")
+        with patch.object(self.window.scope_filter, "set_scope") as scope:
+            self.window.set_scope("apps")
+            scope.assert_called_once_with("apps")
+        with patch.object(self.window.flow_ui, "_worker_failed") as failed:
+            self.window._worker_failed("scan", "boom")
+            failed.assert_called_once_with("scan", "boom")
+        with patch.object(self.window.scanning, "_set_scanning") as scanning:
+            self.window._set_scanning(True)
+            scanning.assert_called_once_with(True)
+        with patch.object(
+            self.window.dialogs, "shorten_text", return_value="x"
+        ) as short:
+            self.assertEqual(self.window._shorten_text("y"), "x")
+            short.assert_called_once_with("y", 2500)
+        with patch.object(self.window.dialogs, "on_show_log_clicked") as log:
+            self.window.on_show_log_clicked()
+            log.assert_called_once_with(None)
+        with patch.object(self.window.ui_state, "on_map_once") as mapped:
+            self.window._on_map_once(self.window)
+            mapped.assert_called_once()
+
     @staticmethod
     def _report(dialog):
         buffer_ = dialog._buffer

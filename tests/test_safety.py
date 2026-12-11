@@ -124,6 +124,12 @@ class RemovalSafetyTests(unittest.TestCase):
                 ],
                 show_message=Mock(),
             )
+            # A-01 seam 26: the export write + report lives in the dialog
+            # controller; the window delegate forwards to it, so the stub
+            # hosts a controller instance like the other GUI seams.
+            from appector.ui.controllers.dialogs import DialogsController
+
+            exporter.dialogs = DialogsController(exporter)
 
             from appector.window import MainWindow
 

@@ -495,94 +495,28 @@ class MainWindow(Adw.ApplicationWindow):
         return self.ui_state.save_ui_state()
 
     def _on_map_once(self, *_args):
-        """Re-assert the saved window size the first time the window is shown.
-
-        `restore_ui_state` runs during construction, before the window
-        manager has applied its constraints, so the requested size is usually
-        ignored. Re-applying it after the first map fixes that.
-        """
-        if getattr(self, "_map_size_applied", False):
-            return
-        self._map_size_applied = True
-        GLib.idle_add(self._apply_window_size_on_map)
+        """A-01: the map-time size restore lives in the UI-state module."""
+        return self.ui_state.on_map_once(*_args)
 
     def _apply_window_size_on_map(self):
-        """Apply the stored window size; runs from the main loop."""
-        state = self.ui_state.load_ui_state()
-        size = state.get("window_size")
-
-        if not (isinstance(size, list) and len(size) == 2):
-            return False
-
-        try:
-            width = int(size[0])
-            height = int(size[1])
-        except (TypeError, ValueError):
-            return False
-
-        if width > 0 and height > 0:
-            try:
-                self.set_default_size(width, height)
-            except Exception:
-                pass
-        return False
+        """A-01: the map-time size restore lives in the UI-state module."""
+        return self.ui_state.apply_window_size_on_map()
 
     def on_close_request(self, *args):
         self.save_ui_state()
         return False
 
     def _set_scanning(self, scanning):
-        """Show the header spinner only for the duration of a scan."""
-        self._scanning = bool(scanning)
-        spinner = getattr(self, "scan_spinner", None)
-        if spinner is None:
-            return
-
-        if scanning:
-            spinner.set_visible(True)
-            spinner.start()
-        else:
-            spinner.stop()
-            spinner.set_visible(False)
+        """A-01: the scan spinner lives in the controller."""
+        return self.scanning._set_scanning(scanning)
 
     def _worker_failed(self, what, error):
-        """U3: a crashed worker must never leave a modal window behind."""
-        if what == "scan":
-            self._set_scanning(False)
-        # CONCUR-1: the flow's dialog lives on the coordinator — the one
-        # place two flows can never fight over.
-        dialog = self.coordinator.dialog
-        if dialog is not None:
-            try:
-                dialog.finish_failure(error)
-            except Exception:
-                try:
-                    dialog.close()
-                except Exception:
-                    pass
-        self._finish_flow(self.coordinator.flow, "failed")
-        self._release_flow(self.coordinator.flow)
-        # The observer re-applied the gate; a scan that is still running
-        # (ungated, behind this operation) keeps the refresh dark.
-        self.reload_button.set_sensitive(not self._scanning)
-        self.marks.update_marked_ui()
-        self.show_message(
-            "Operation failed",
-            f"The {what} failed unexpectedly:\n{error}",
-            Gtk.MessageType.ERROR,
-        )
+        """A-01: crashed-worker recovery lives in the flow controller."""
+        return self.flow_ui._worker_failed(what, error)
 
     def show_toast(self, message):
-        try:
-            toast = Adw.Toast.new(message)
-            toast.set_timeout(3)
-            self.toast_overlay.add_toast(toast)
-        except Exception:
-            self.show_message(
-                "Appector",
-                message,
-                Gtk.MessageType.INFO,
-            )
+        """A-01: the toast overlay lives in the dialog controller."""
+        return self.dialogs.show_toast(message)
 
     def begin_flow(self, kind):
         """A-01: the flow coordinator lives in the controller."""
@@ -624,82 +558,12 @@ class MainWindow(Adw.ApplicationWindow):
         return self.empty_state.update_empty_state()
 
     def set_scope(self, scope):
-        """Switch the sidebar scope selector, keeping state consistent."""
-        if scope not in ("all", "apps", "system"):
-            return
-        if scope == self.scope:
-            return
-
-        self.scope = scope
-        self.scope_filter._sync_legacy_scope_flags()
-        hidden_count = self.scope_filter._unmark_hidden_advanced_items()
-
-        if hidden_count:
-            self.show_toast(
-                f"{hidden_count} marked item(s) hidden by the scope filter "
-                "were unmarked"
-            )
-
-        button = getattr(self, "scope_buttons", {}).get(scope)
-        if button is not None and not button.get_active():
-            button.set_active(True)
+        """A-01: the scope switchboard lives in the scope controller."""
+        return self.scope_filter.set_scope(scope)
 
     def on_show_log_clicked(self, button=None):
-        log_path = self._state_dir() / "actions.log"
-
-        lines = []
-
-        if log_path.exists():
-            try:
-                lines = log_path.read_text(
-                    encoding="utf-8",
-                    errors="ignore",
-                ).splitlines()
-
-                # Show only the latest 500 lines.
-                lines = lines[-500:]
-            except Exception:
-                lines = ["Failed to read log file."]
-        else:
-            lines = ["No actions logged yet."]
-
-        dialog = Gtk.Dialog(
-            transient_for=self,
-            modal=True,
-            title="Action Log",
-            default_width=720,
-            default_height=480,
-        )
-
-        dialog.set_resizable(True)
-
-        dialog.add_button("Close", Gtk.ResponseType.CLOSE)
-
-        content = dialog.get_content_area()
-
-        content.set_margin_top(8)
-        content.set_margin_bottom(8)
-        content.set_margin_start(8)
-        content.set_margin_end(8)
-
-        scrolled = Gtk.ScrolledWindow()
-        scrolled.set_vexpand(True)
-        scrolled.set_hexpand(True)
-
-        textview = Gtk.TextView()
-        textview.set_editable(False)
-        textview.set_monospace(True)
-
-        buffer = textview.get_buffer()
-        buffer.set_text("\n".join(lines))
-
-        scrolled.set_child(textview)
-        content.append(scrolled)
-
-        # G-09: legacy Gtk dialogs are destroyed, not close()d — close()
-        # only requests a close and can be intercepted.
-        dialog.connect("response", lambda d, response: d.destroy())
-        dialog.present()
+        """A-01: the activity-log dialog lives in the dialog controller."""
+        return self.dialogs.on_show_log_clicked(button)
 
     def on_check_updates_clicked(self, button=None):
         """A-01: the update workflows live in the controller."""
@@ -712,29 +576,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.dialogs._show_export_app_list_dialog("json")
 
     def _export_installed_apps(self, path, file_format="csv"):
-        """Export the installed app list via the shared exporter (S10).
-
-        Formula-injection escaping, atomic 0600 writes and symlink
-        replacement live in `appector.export`, which is testable headless.
-        """
-        from .export import write_app_export
-
-        try:
-            count = write_app_export(path, self.current_apps, file_format)
-        except (OSError, ValueError, TypeError) as error:
-            self.show_message(
-                "Export failed",
-                f"Could not save the installed app list:\n{error}",
-                Gtk.MessageType.ERROR,
-            )
-            return
-
-        self.show_message(
-            "Export complete",
-            f"Exported {count} installed app(s) as {file_format.upper()} "
-            f"to:\n{path}",
-            Gtk.MessageType.INFO,
-        )
+        """A-01: the export write + report lives in the dialog controller."""
+        return self.dialogs._export_installed_apps(path, file_format)
 
     def on_install_clicked(self, button=None, initial_paths=None):
         """A-01: the file-install workflows live in the controller."""
@@ -907,15 +750,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.removal.on_remove_marked_clicked(button)
 
     def _shorten_text(self, text, limit=2500):
-        if not text:
-            return ""
-
-        text = str(text)
-
-        if len(text) <= limit:
-            return text
-
-        return text[:limit] + "\n…"
+        """A-01: display truncation lives in the dialog controller."""
+        return self.dialogs.shorten_text(text, limit)
 
 
     # ------------------------------------------------------------

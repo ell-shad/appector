@@ -12,6 +12,12 @@ is wired straight to this controller (the window no longer owns
 ``self.window.coordinator`` — the app-wide gate (ADR/CONCUR-1).
 """
 
+import gi
+
+gi.require_version("Gtk", "4.0")
+
+from gi.repository import Gtk
+
 from ...flow import InvalidTransition
 
 
@@ -92,6 +98,34 @@ class FlowController:
                 flow.fail()
         except InvalidTransition:
             pass
+
+    def _worker_failed(self, what, error):
+        """U3: a crashed worker must never leave a modal window behind."""
+        window = self.window
+        if what == "scan":
+            window._set_scanning(False)
+        # CONCUR-1: the flow's dialog lives on the coordinator — the one
+        # place two flows can never fight over.
+        dialog = window.coordinator.dialog
+        if dialog is not None:
+            try:
+                dialog.finish_failure(error)
+            except Exception:
+                try:
+                    dialog.close()
+                except Exception:
+                    pass
+        self._finish_flow(window.coordinator.flow, "failed")
+        self._release_flow(window.coordinator.flow)
+        # The observer re-applied the gate; a scan that is still running
+        # (ungated, behind this operation) keeps the refresh dark.
+        window.reload_button.set_sensitive(not window._scanning)
+        window.marks.update_marked_ui()
+        window.show_message(
+            "Operation failed",
+            f"The {what} failed unexpectedly:\n{error}",
+            Gtk.MessageType.ERROR,
+        )
 
     def _release_flow(self, expected=None):
         """Drop the held flow once its dialog is gone; never raises.
