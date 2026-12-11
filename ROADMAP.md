@@ -383,9 +383,9 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       install dialog, the list's filtering + sorting, the selection bookkeeping, the
       mark lifecycle, the scope-filter region, the dialog builders (alerts,
       about, shortcuts, export chooser — plus the shortcut tables relocated to
-      `appector/ui/shortcuts.py`), the scanning workflow and the four column-view
-      regions are extracted (thirteen controller modules, two small shared
-      modules, sixteen seams).** Seam 1: the leftover-purge
+      `appector/ui/shortcuts.py`), the scanning workflow, the four column-view
+      regions and the context-menu builders are extracted (fourteen controller
+      modules, two small shared modules, seventeen seams).** Seam 1: the leftover-purge
       workflow (preview scan → selection → simulation plan/consent → purge execution;
       nine methods) → `appector/ui/controllers/maintenance.py`
       (`MaintenanceController`; reaches the window only via `self.window`, owns its
@@ -516,7 +516,17 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       `set_image_from_icon`. Per-module patch rule: `test_ui_polish`'s
       Debian-comparator source contract now reads the controller, and the
       details-activator test patches `columns.DetailsWindow`.
-      `window.py` 6,344 → **2,315 lines** (−4,029); thirty-eight
+      Seam 17: the context-menu region — the right-click hit-testing trio
+      (`get_row_item_at_y` / `get_position_of_item` / `_grid_item_at`),
+      `on_right_click_released` and the four `on_action_*` context handlers
+      (nine methods) → `appector/ui/controllers/context_menu.py`
+      (`ContextMenuController`); `window.py` keeps five one-line delegates —
+      the four string-resolved `add_context_action` handlers and the gesture
+      connect — so **zero call sites reroute**, while the region's ninth def
+      (`get_selected_items`, the seam-10 selection delegate) simply stays.
+      The controller imports `DetailsWindow` itself (no test patches that
+      path); the now-dead window `DetailsWindow` import drops.
+      `window.py` 6,344 → **2,178 lines** (−4,166); thirty-eight
       dead imports dropped along the way (the window no longer builds any
       `TaskProgressDialog`); the Flatpak functions import from `managers.flatpak`
       directly (A-03 direction); the shared `_shorten_text` helper stays.
@@ -525,12 +535,13 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       `_install_workflow` families in `tests/test_ui_lifecycle.py` re-pointed at
       their controller modules, new GUI cases for the flatpakref app-id batch, the
       flatpak source install, the install-dialog, filtering, selection, marks,
-      scope, dialogs, scanning and column controllers (including the remaining
-      about/shortcuts/export builders), plus delegate/ownership cases for removal,
-      updates and file-install. **Not visually verified** (headless env;
-      executed under Xvfb). Next seams: the context-menu builders and the
-      grid/view-mode + CONCUR-1 regions; the composition-root pass (layout +
-      signal wiring only, ≲1,200 lines) follows.*
+      scope, dialogs, scanning, column and context-menu controllers (including
+      the remaining about/shortcuts/export builders), plus delegate/ownership
+      cases for removal, updates and file-install. **Not visually verified**
+      (headless env; executed under Xvfb). Next seams: the grid/view-mode
+      region and the CONCUR-1 flow coordinator + "Actions for context menu"
+      wiring regions; the composition-root pass (layout + signal wiring only,
+      ≲1,200 lines) follows.*
 - [ ] **ASYNC-1** — one background primitive (single `run_in_thread(cb)` posting via
       `GLib.idle_add`; ban bare `threading.Thread` in UI code) + one result type
       `OpResult { status: ok|failed|cancelled|drift, message, details, exit_code }` +

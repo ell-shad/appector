@@ -9,7 +9,6 @@ gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gtk, Adw, Gio, GLib, Gdk, Pango
 
 from .app_item import AppItem
-from .ui.details_window import DetailsWindow
 from .ui.controllers.maintenance import MaintenanceController
 from .ui.controllers.removal import RemovalController
 from .ui.controllers.updates import UpdatesController
@@ -23,6 +22,7 @@ from .ui.controllers.scope import ScopeController
 from .ui.controllers.dialogs import DialogsController
 from .ui.controllers.scanning import ScanningController
 from .ui.controllers.columns import ColumnsController
+from .ui.controllers.context_menu import ContextMenuController
 from .ui.tasks import run_async
 from .flow import FlowCoordinator, InvalidTransition
 from . import __version__
@@ -96,6 +96,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.scanning = ScanningController(self)
         # A-01 seam 16: the column-view builders.
         self.columns = ColumnsController(self)
+        # A-01 seam 17: the context menu.
+        self.context_menu = ContextMenuController(self)
         # Staged removal marks survive restarts; keys that no longer match a
         # scanned app are pruned on the first scan.
         self.marked_keys = self.marks.load_marked_keys()
@@ -2056,166 +2058,27 @@ class MainWindow(Adw.ApplicationWindow):
         """A-01: the column builders live in the controller."""
         return self.columns._apply_mark_state(items)
 
-    # ------------------------------------------------------------
-    # Context menu
-    # ------------------------------------------------------------
-
-    def get_row_item_at_y(self, y):
-        try:
-            row = self.column_view.get_row_at_y(int(y))
-        except AttributeError:
-            return None, None
-        except Exception:
-            return None, None
-
-        if not row:
-            return None, None
-
-        try:
-            item = row.get_item()
-        except Exception:
-            item = None
-
-        try:
-            position = row.get_position()
-        except Exception:
-            position = None
-
-        return item, position
-
-    def get_position_of_item(self, item):
-        try:
-            n = self.sort_model.get_n_items()
-        except Exception:
-            return None
-
-        for position in range(n):
-            try:
-                if self.sort_model.get_item(position) is item:
-                    return position
-            except Exception:
-                continue
-
-        return None
-
-    def _grid_item_at(self, x, y):
-        """Item under the pointer in the grid view (G-09).
-
-        ``Gtk.GridView`` has no ``get_row_at_y``; the picked child chain
-        leads to the card, which remembers its item at bind time.
-        """
-        try:
-            flags = getattr(Gtk, "PickFlags", None)
-            pick_flags = flags.DEFAULT if flags is not None else 0
-            child = self.grid_view.pick(x, y, pick_flags)
-        except Exception:
-            return None
-
-        while child is not None:
-            item = getattr(child, "_app_item", None)
-            if item is not None:
-                return item
-            try:
-                child = child.get_parent()
-            except Exception:
-                break
-        return None
-
     def on_right_click_released(self, gesture, n_press, x, y, view=None):
-        view = view if view is not None else self.column_view
-
-        if view is self.grid_view:
-            item = self._grid_item_at(x, y)
-            position = (
-                self.get_position_of_item(item) if item is not None else None
-            )
-        else:
-            item, position = self.get_row_item_at_y(y)
-
-        if item is not None:
-            self.context_item = item
-
-            if position is None:
-                position = self.get_position_of_item(item)
-
-            if position is not None:
-                try:
-                    if not self.selection.is_selected(position):
-                        self.selection.select_item(position, True)
-                except Exception:
-                    pass
-        else:
-            selected_items = self.get_selected_items()
-
-            if len(selected_items) == 1:
-                self.context_item = selected_items[0]
-            else:
-                self.context_item = None
-
-        self.selection_ui.update_selection_ui()
-        self.update_context_menu_state()
-
-        menu_model = self.build_context_menu_model()
-
-        if menu_model.get_n_items() == 0:
-            return
-
-        popover = (
-            self.grid_context_popover
-            if view is self.grid_view
-            else self.context_popover
+        """A-01: the context menu lives in the controller."""
+        return self.context_menu.on_right_click_released(
+            gesture, n_press, x, y, view=view
         )
-        popover.set_menu_model(menu_model)
-
-        try:
-            rect = Gdk.Rectangle()
-            rect.x = int(x)
-            rect.y = int(y)
-            rect.width = 1
-            rect.height = 1
-
-            popover.set_pointing_to(rect)
-        except Exception:
-            pass
-
-        popover.popup()
-
-        try:
-            gesture.set_state(Gtk.EventSequenceState.CLAIMED)
-        except Exception:
-            pass
 
     def on_action_details(self, action, param):
-        item = self.context_item
-
-        if not item:
-            selected_items = self.get_selected_items()
-
-            if len(selected_items) == 1:
-                item = selected_items[0]
-
-        if item:
-            details_window = DetailsWindow(self, item)
-            details_window.present(self)
+        """A-01: the context menu lives in the controller."""
+        return self.context_menu.on_action_details(action, param)
 
     def on_action_mark_selected(self, action, param):
-        items = self.get_selected_items()
-
-        if not items and self.context_item:
-            items = [self.context_item]
-
-        self.marks.mark_items(items)
+        """A-01: the context menu lives in the controller."""
+        return self.context_menu.on_action_mark_selected(action, param)
 
     def on_action_unmark_selected(self, action, param):
-        items = self.get_selected_items()
-
-        if not items and self.context_item:
-            items = [self.context_item]
-
-        self.marks.unmark_items(items)
+        """A-01: the context menu lives in the controller."""
+        return self.context_menu.on_action_unmark_selected(action, param)
 
     def on_action_remove_marked(self, action, param):
-        self.on_remove_marked_clicked()
+        """A-01: the context menu lives in the controller."""
+        return self.context_menu.on_action_remove_marked(action, param)
 
     def get_selected_items(self):
         """A-01: selection bookkeeping lives in the controller."""
