@@ -975,8 +975,27 @@ Release gate Phase 8 DOC-1 + acceptance checklist (below)
 - [x] Test proves post-review source replacement cannot change the installed payload.
 
 **Concurrency & GUI**
-- [ ] One flow at a time; one progress dialog; no orphaned modals; buttons driven by coordinator
+- [x] One flow at a time; one progress dialog; no orphaned modals; buttons driven by coordinator
       state.
+      Audited 2026-12-11. **One flow:** `FlowCoordinator.begin` returns None while a flow is
+      held — including a finished-but-unreleased one — and all 16 `begin_flow` call sites
+      early-return on that refusal, so a refused operation creates no dialog and leaves the
+      owning flow untouched. **One dialog:** `attach_dialog` binds only to a held flow and
+      refuses a second dialog over an unfinished one; all 17 `TaskProgressDialog` creation
+      sites attach (removal, updates, install, maintenance, details card), and `release`
+      clears the slot. **No orphaned modals:** a running task cannot be closed (cancel
+      first, and only the worker's terminal report finishes it), `_close_flow_dialog`
+      finishes → closes → releases with a `force_close` fallback so the gate opens even if
+      the "closed" signal never fires, and the message/review dialogs are Adw alerts with a
+      close response presented on the window. **Buttons:** one observer
+      (`FlowController._on_flow_changed`, registered in `window.py`) dims the five
+      start-work actions plus reload, and `update_marked_ui` ANDs the count-driven
+      sensitivity table with the gate — handlers no longer toggle buttons themselves.
+      Evidence: `test_flow_coordinator.py` (19 cases), `ProgressDialogLifecycleTests` and
+      `FlowGateAndContextMenuTests`, extended here with
+      `test_a_busy_gate_means_no_second_progress_dialog` (a real entry point creates no
+      dialog while busy) and `test_a_real_flow_attaches_its_one_dialog_to_the_gate`.
+      Not visually verified (headless env; executed under Xvfb).
 
 **Architecture & tests**
 - [ ] Removal/maintenance orchestration separated from widget construction; MainWindow is a
