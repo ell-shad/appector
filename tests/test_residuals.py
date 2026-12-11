@@ -344,14 +344,20 @@ class SignalSignatureTests(unittest.TestCase):
         from appector.window import MainWindow
 
         stub = _SignalStub("_on_map_once")
+        # A-01 seam 26: the map-time size restore lives in UiState; the
+        # window's delegate forwards to it, and idle_add is now the
+        # module's own import.
+        from appector.ui.ui_state import UiState
+
+        stub.ui_state = UiState(stub)
         scheduled = []
 
-        with patch("appector.window.GLib.idle_add", side_effect=scheduled.append):
+        with patch("appector.ui.ui_state.GLib.idle_add", side_effect=scheduled.append):
             MainWindow._on_map_once(stub, stub)
         self.assertEqual(len(scheduled), 1, "map should schedule the size apply")
 
         # A second map (window re-shown) must not schedule again.
-        with patch("appector.window.GLib.idle_add", side_effect=scheduled.append):
+        with patch("appector.ui.ui_state.GLib.idle_add", side_effect=scheduled.append):
             MainWindow._on_map_once(stub, stub)
         self.assertEqual(len(scheduled), 1, "size apply must happen only once")
 

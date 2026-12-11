@@ -4,8 +4,8 @@ The window used to spread this over four methods: the sidebar scope
 toggle, the scope-derived visibility booleans, the predicate mirror
 marks are checked against, and the marked-entry cleanup for entries
 the scope hides. It lives here now (R2 of the Phase 5 plan); the
-window keeps ``set_scope`` (the state switchboard, defined with the
-init-time state) and the pinned ``on_remove_marked_clicked`` delegate
+window keeps a thin ``set_scope`` delegate (the switchboard lives
+here) and the pinned ``on_remove_marked_clicked`` delegate
 and reaches the controller only through ``self.window``.
 """
 
@@ -25,10 +25,32 @@ class ScopeController:
         self.window = window
 
 
+    def set_scope(self, scope):
+        """Switch the sidebar scope selector, keeping state consistent."""
+        window = self.window
+        if scope not in ("all", "apps", "system"):
+            return
+        if scope == window.scope:
+            return
+
+        window.scope = scope
+        self._sync_legacy_scope_flags()
+        hidden_count = self._unmark_hidden_advanced_items()
+
+        if hidden_count:
+            window.show_toast(
+                f"{hidden_count} marked item(s) hidden by the scope filter "
+                "were unmarked"
+            )
+
+        button = getattr(window, "scope_buttons", {}).get(scope)
+        if button is not None and not button.get_active():
+            button.set_active(True)
+
     def on_scope_toggled(self, button, scope):
         if not button.get_active():
             return
-        self.window.set_scope(scope)
+        self.set_scope(scope)
         self.window.custom_filter.changed(Gtk.FilterChange.DIFFERENT)
         self.window.update_empty_state()
 
