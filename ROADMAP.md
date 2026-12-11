@@ -378,10 +378,11 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       - dialog builders into `appector/ui/`;
       - MainWindow as **composition root** (layout + signal wiring only), target ≲1,200 lines.
       - Extract selection/filter/persisted-mark state into an owned state module (R2).
-      *Progress (2026-12-10): **seams 1-10 landed — maintenance, removal, updates, the
+      *Progress (2026-12-11): **seams 1-11 landed — maintenance, removal, updates, the
       whole install-files family (deb + flatpakref), flatpak installation, the
-      install dialog, the list's filtering + sorting and the selection bookkeeping
-      are extracted (eight controller modules, ten seams).** Seam 1: the leftover-purge
+      install dialog, the list's filtering + sorting, the selection bookkeeping and
+      now the mark lifecycle are extracted (nine controller modules, eleven
+      seams).** Seam 1: the leftover-purge
       workflow (preview scan → selection → simulation plan/consent → purge execution;
       nine methods) → `appector/ui/controllers/maintenance.py`
       (`MaintenanceController`; reaches the window only via `self.window`, owns its
@@ -434,7 +435,24 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       Gtk selection model); `window.py` keeps `get_selected_items` as a one-line
       delegate (lifecycle tests and the context-menu actions call it) and
       reroutes the signal connection plus the three `update_selection_ui()`
-      calls directly. `window.py` 6,344 → **3,503 lines** (−2,841); thirty-four
+      calls directly. Seam 11: the mark lifecycle — the private `marked.json`
+      round-trip (load/save), the marking core (entries reader, marked-UI
+      refresh, mark/unmark items, the two button handlers, the visible-items
+      reader) and the bulk actions (mark/unmark visible, clear all; twelve
+      methods across three regions) → `appector/ui/controllers/marks.py`
+      (`MarksController`, registered before the `__init__` mark load, which now
+      goes through it); `window.py` keeps `on_mark_clicked`,
+      `on_unmark_clicked` and `save_marked_keys` as one-line delegates (pinned
+      by direct test calls), keeps `_state_dir` (shared with the activity log
+      and purge backups) and keeps the three context-menu bulk handlers as
+      delegates because `add_context_action` resolves those by name off the
+      window; seven call sites reroute straight to `self.marks` (the four
+      `update_marked_ui()` refreshes, the mark/unmark context-menu actions,
+      the init load) plus `removal.py`'s two `get_marked_entries()` reads (its
+      `save_marked_keys()` calls keep the window delegate), and the residuals
+      `MarkPersistenceTests` stub now hosts the controller (its dead
+      `_write_private_json` binding — a symbol that no longer exists — was
+      dropped). `window.py` 6,344 → **3,270 lines** (−3,074); thirty-eight
       dead imports dropped along the way (the window no longer builds any
       `TaskProgressDialog`); the Flatpak functions import from `managers.flatpak`
       directly (A-03 direction); the shared `_shorten_text` helper stays.
@@ -442,12 +460,12 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       on a shared `MainWindowHarness`), the `_removal_workflow` and
       `_install_workflow` families in `tests/test_ui_lifecycle.py` re-pointed at
       their controller modules, new GUI cases for the flatpakref app-id batch, the
-      flatpak source install, the install-dialog, filtering and selection
+      flatpak source install, the install-dialog, filtering, selection and marks
       controllers, plus delegate/ownership cases for removal, updates and
       file-install. **Not visually verified** (headless env; executed under
-      Xvfb). Next seams: mark persistence / marking / bulk marking, then the
-      scope-filter region (which keeps the `on_remove_marked_clicked` delegate),
-      then the remaining dialog builders → `appector/ui/`.*
+      Xvfb). Next seams: the scope-filter region (which keeps the
+      `on_remove_marked_clicked` delegate), then the remaining dialog builders →
+      `appector/ui/`.*
 - [ ] **ASYNC-1** — one background primitive (single `run_in_thread(cb)` posting via
       `GLib.idle_add`; ban bare `threading.Thread` in UI code) + one result type
       `OpResult { status: ok|failed|cancelled|drift, message, details, exit_code }` +

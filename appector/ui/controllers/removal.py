@@ -121,7 +121,7 @@ class RemovalController:
         # keyboard shortcut must not fire while the user is editing text.
         if self.window.filtering._focus_is_editable():
             return
-        marked_entries = self.window.get_marked_entries()
+        marked_entries = self.window.marks.get_marked_entries()
         removable = [app for app in marked_entries if can_remove(app)]
 
         if not removable:
@@ -166,7 +166,7 @@ class RemovalController:
         buttons can never fall off-screen, and the disk estimate is computed
         by a worker (U2) instead of blocking the GTK thread.
         """
-        marked_entries = self.window.get_marked_entries()
+        marked_entries = self.window.marks.get_marked_entries()
         skipped = [app for app in marked_entries if not can_remove(app)]
 
         selected = [f"{app.name} ({getattr(app, 'manager', '')})" for app in removable]
