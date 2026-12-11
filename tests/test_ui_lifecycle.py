@@ -1286,6 +1286,258 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             self.assertIn("the file is not executable", InstallWorkflowTests._report(progress))
             self.assertEqual(flow.requests[-1], "scan")
 
+    def test_the_deb_review_chain_reviews_then_installs_the_staged_files(self):
+        # The review chain: prepare dialog -> DebReviewDialog -> Install ->
+        # the batch, which must receive the *staged* paths and the review
+        # that authorized them, then finish, report and refresh.
+        from appector.ui import review_dialogs
+
+        review = SimpleNamespace(
+            package_records=[
+                {"filename": "hero.deb", "package": "hero", "version": "1.0"}
+            ],
+            simulation="Inst hero (1.0)",
+            staged_paths=["/tmp/staging/hero.deb"],
+            original_paths=["/tmp/hero.deb"],
+            close=Mock(),
+        )
+        captured = {}
+        real_dialog = review_dialogs.DebReviewDialog
+
+        def _capture(*args, **kwargs):
+            dialog = real_dialog(*args, **kwargs)
+            captured["review_dialog"] = dialog
+            self.addCleanup(dialog.force_close)
+            return dialog
+
+        def _install(paths, output_callback=None, delete_source=False, review=None):
+            captured["install"] = (list(paths), delete_source, review)
+            return True, "hero installed."
+
+        with self._install_workflow(Mock()) as flow, patch(
+            "appector.ui.controllers.install_files.review_deb_batch",
+            return_value=(review, None),
+        ), patch(
+            "appector.ui.review_dialogs.DebReviewDialog", side_effect=_capture
+        ), patch(
+            "appector.ui.controllers.install_files.install_deb_batch",
+            side_effect=_install,
+        ), patch(
+            "appector.ui.controllers.install_files.shutil.which",
+            return_value="/usr/bin/apt-get",
+        ):
+            self.window.install_files.start_deb_install_review(
+                ["/tmp/hero.deb"], [], [], True, False
+            )
+
+            self.assertTrue(
+                _wait_until(lambda: "review_dialog" in captured),
+                "the deb review dialog never appeared",
+            )
+            captured["review_dialog"]._on_install_clicked(None)
+
+            self.assertTrue(
+                _wait_until(lambda: "install" in captured),
+                "confirming the review never ran the batch",
+            )
+            paths, delete_source, authorized = captured["install"]
+            self.assertEqual(paths, review.staged_paths)
+            self.assertFalse(delete_source)
+            self.assertIs(authorized, review)
+            review.close.assert_called_once_with()
+
+            progress = self.window.coordinator.dialog
+            self.assertTrue(progress is None or _wait_until(lambda: progress._finished))
+            flow.message.assert_called_once()
+            self.assertEqual(flow.message.call_args.args[0], "Installation finished")
+            self.assertIn("DEB packages installed:", flow.message.call_args.args[1])
+            self.assertIn("hero.deb", flow.message.call_args.args[1])
+            self.assertEqual(flow.requests[-1], "scan")
+
+    def test_declining_the_deb_review_runs_nothing(self):
+        from appector.ui import review_dialogs
+
+        review = SimpleNamespace(
+            package_records=[{"filename": "hero.deb"}],
+            simulation="",
+            staged_paths=["/tmp/staging/hero.deb"],
+            original_paths=["/tmp/hero.deb"],
+            close=Mock(),
+        )
+        captured = {}
+        real_dialog = review_dialogs.DebReviewDialog
+
+        def _capture(*args, **kwargs):
+            dialog = real_dialog(*args, **kwargs)
+            captured["review_dialog"] = dialog
+            self.addCleanup(dialog.force_close)
+            return dialog
+
+        with self._install_workflow(Mock()) as flow, patch(
+            "appector.ui.controllers.install_files.review_deb_batch",
+            return_value=(review, None),
+        ), patch(
+            "appector.ui.review_dialogs.DebReviewDialog", side_effect=_capture
+        ), patch(
+            "appector.ui.controllers.install_files.install_deb_batch"
+        ) as install:
+            self.window.install_files.start_deb_install_review(
+                ["/tmp/hero.deb"], [], [], True, False
+            )
+            self.assertTrue(_wait_until(lambda: "review_dialog" in captured))
+
+            # Cancel, not Install: consent is withheld and the gate reopens.
+            captured["review_dialog"].close()
+
+            self.assertTrue(
+                _wait_until(lambda: not self.window.coordinator.busy),
+                "declining the review left the flow gate closed",
+            )
+            install.assert_not_called()
+            review.close.assert_called_once_with()
+            flow.message.assert_not_called()
+
+    def test_the_flatpakref_review_installs_the_staged_bytes(self):
+        # S3: what Flatpak installs is the reviewed, staged copy — never the
+        # original path, which could be replaced after the review.
+        review = SimpleNamespace(
+            texts=["hero.flatpakref: Url=https://example.com/hero.flatpakrepo"],
+            fields_by_path={
+                "/tmp/hero.flatpakref": {
+                    "Url": "https://example.com/hero.flatpakrepo"
+                }
+            },
+            entries={"/tmp/hero.flatpakref": "/tmp/staging/0000-hero.flatpakref"},
+            close=Mock(),
+        )
+        captured = {}
+        from appector.ui import review_dialogs
+
+        real_dialog = review_dialogs.FlatpakRefReviewDialog
+
+        def _capture(*args, **kwargs):
+            dialog = real_dialog(*args, **kwargs)
+            captured["review_dialog"] = dialog
+            self.addCleanup(dialog.force_close)
+            return dialog
+
+        def _install(paths, user_install, output_callback=None,
+                     delete_source=False, reviewed_fields_by_path=None,
+                     staged_by_path=None):
+            captured["fields"] = reviewed_fields_by_path
+            captured["staged"] = staged_by_path
+            return True, "hero.flatpakref installed.", 1
+
+        with self._install_workflow(Mock()) as flow, patch(
+            "appector.managers.flatpak.FlatpakRefReview", return_value=review
+        ), patch(
+            "appector.ui.controllers.install_files.FlatpakRefReviewDialog",
+            side_effect=_capture,
+        ), patch(
+            "appector.ui.controllers.install_files.install_flatpak_ref_batch",
+            side_effect=_install,
+        ), patch(
+            "appector.ui.controllers.install_files.shutil.which",
+            return_value="/usr/bin/flatpak",
+        ):
+            self.window.install_files._confirm_appimage_install(
+                [], ["/tmp/hero.flatpakref"], [], True, False
+            )
+
+            self.assertTrue(
+                _wait_until(lambda: "review_dialog" in captured),
+                "the flatpakref review dialog never appeared",
+            )
+            captured["review_dialog"]._on_install_clicked(None)
+
+            self.assertTrue(_wait_until(lambda: "staged" in captured))
+            self.assertEqual(captured["staged"], review.entries)
+            self.assertEqual(captured["fields"], review.fields_by_path)
+            self.assertTrue(
+                _wait_until(lambda: flow.message.called),
+                "the flatpakref install never reached its finish handler",
+            )
+            review.close.assert_called_once_with()
+            self.assertEqual(flow.requests[-1], "scan")
+
+    def test_a_mixed_file_batch_routes_each_format_to_its_installer(self):
+        calls = {}
+
+        def _deb(paths, output_callback=None, delete_source=False, review=None):
+            calls["deb"] = (list(paths), delete_source)
+            return True, "hero.deb installed."
+
+        def _ref(paths, user_install, output_callback=None, delete_source=False,
+                 reviewed_fields_by_path=None, staged_by_path=None):
+            calls["ref"] = (list(paths), user_install, delete_source)
+            return True, "hero.flatpakref installed.", 1
+
+        def _appimage(paths, output_callback=None, delete_source=False):
+            calls["appimage"] = (list(paths), delete_source)
+            return True, "Hero.AppImage installed.", 1
+
+        with self._install_workflow(Mock()) as flow, patch(
+            "appector.ui.controllers.install_files.install_deb_batch",
+            side_effect=_deb,
+        ), patch(
+            "appector.ui.controllers.install_files.install_flatpak_ref_batch",
+            side_effect=_ref,
+        ), patch(
+            "appector.ui.controllers.install_files.install_appimage_batch",
+            side_effect=_appimage,
+        ), patch(
+            "appector.ui.controllers.install_files.shutil.which",
+            side_effect=lambda name: f"/usr/bin/{name}",
+        ):
+            self.window.start_install_files_batch(
+                ["/tmp/hero.deb"],
+                ["/tmp/hero.flatpakref"],
+                ["/tmp/Hero.AppImage"],
+                user_install=False,
+                delete_source=True,
+            )
+
+            self.assertTrue(_wait_until(lambda: len(calls) == 3))
+            self.assertEqual(calls["deb"], (["/tmp/hero.deb"], True))
+            self.assertEqual(calls["ref"], (["/tmp/hero.flatpakref"], False, True))
+            self.assertEqual(calls["appimage"], (["/tmp/Hero.AppImage"], True))
+
+            self.assertTrue(
+                _wait_until(lambda: flow.message.called),
+                "the mixed batch never reached its finish handler",
+            )
+            flow.message.assert_called_once()
+            summary = flow.message.call_args.args[1]
+            self.assertIn("DEB packages installed:", summary)
+            self.assertIn("Flatpak references:", summary)
+            self.assertIn("AppImages:", summary)
+            self.assertEqual(flow.requests[-1], "scan")
+
+    def test_the_delete_source_checkbox_reaches_the_batch(self):
+        # The install dialog's checkbox is the only thing that decides
+        # delete_source; it must survive the routing into the batch.
+        dialog = SimpleNamespace(
+            install_button=SimpleNamespace(get_sensitive=lambda: True),
+            mode_id_button=SimpleNamespace(get_active=lambda: 0),
+            user_check=SimpleNamespace(get_active=lambda: True),
+            flatpakref_paths=["/tmp/hero.flatpakref"],
+            delete_source_check=SimpleNamespace(get_active=lambda: True),
+            status_label=SimpleNamespace(set_label=Mock()),
+            destroy=Mock(),
+        )
+
+        with patch.object(
+            self.window.install_files, "_confirm_appimage_install"
+        ) as confirm:
+            self.window.install_dialog.on_flatpak_install_response(
+                dialog, Gtk.ResponseType.OK
+            )
+
+        confirm.assert_called_once_with(
+            [], ["/tmp/hero.flatpakref"], [], True, True
+        )
+        dialog.destroy.assert_called_once_with()
+
     def test_flatpakref_app_id_batch_runs_in_the_install_controller(self):
         # A-01 seam 6: the flatpakref browsing + app-id batch flow is
         # owned by the install controller; the window's install dialog
