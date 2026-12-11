@@ -780,8 +780,13 @@ class PolkitPolicyTests(unittest.TestCase):
                 # auth_admin_keep == an administrator must authenticate, and
                 # the consent is remembered briefly. That prompt is the
                 # consent boundary (ADR-0003, S-03).
+                # pkaction spells the defaults "implicit active" (older
+                # releases said "allow_active"); auth_admin_keep means an
+                # administrator must authenticate, so the prompt really is
+                # the consent boundary (ADR-0003, S-03).
                 self.assertRegex(
-                    result.output, r"allow_active:\s+auth_admin_keep"
+                    result.output,
+                    r"(?:allow|implicit) active:\s+auth_admin_keep",
                 )
                 self.assertIn(
                     "/usr/lib/appector/appector-helper",
@@ -833,9 +838,10 @@ class PolkitAuthorizationTests(unittest.TestCase):
         except KeyError:
             self.skipTest(f"the {self.USER} account was not created")
 
-        subject = subprocess.Popen(
-            ["runuser", "-u", self.USER, "--", "sleep", "120"]
-        )
+        # Popen(user=...) rather than runuser: pkcheck evaluates the
+        # *process*, and runuser's own pid belongs to root, so the subject
+        # would have been authorized as an administrator.
+        subject = subprocess.Popen(["sleep", "120"], user=self.USER)
         try:
             denied = self._pkcheck(subject.pid)
             self.assertNotEqual(
