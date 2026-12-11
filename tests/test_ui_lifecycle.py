@@ -406,7 +406,11 @@ class MainWindowSelectionAndRowTests(_MainWindowHarness, unittest.TestCase):
             opened.append((dialog, app))
             return dialog
 
-        with patch("appector.window.DetailsWindow", side_effect=_build):
+        # A-01 seam 16: the activator lives in ColumnsController, so
+        # the details builder it reaches is patched on that module.
+        with patch(
+            "appector.ui.controllers.columns.DetailsWindow", side_effect=_build
+        ):
             self.window.on_activate(self.window.column_view, 1)
 
         self.assertEqual(len(opened), 1, "activating a row opened no details")
@@ -1615,6 +1619,48 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
                 f"MainWindow still owns {name}",
             )
             self.assertTrue(hasattr(self.window.scanning, name))
+
+    def test_column_regions_live_in_their_own_controller(self):
+        # A-01 seam 16: the four column-view regions — helpers,
+        # checkbox, icon+name and the details activator — are owned by
+        # ColumnsController; the window keeps the externally connected
+        # or controller-called names as delegates.
+        from appector.ui.controllers.columns import ColumnsController
+
+        self.assertIsInstance(self.window.columns, ColumnsController)
+        self.assertIs(self.window.columns.window, self.window)
+
+        # The pinned delegates forward to the controller.
+        with patch.object(self.window.columns, "_apply_mark_state") as real:
+            self.window._apply_mark_state()
+            real.assert_called_once_with(None)
+
+        with patch.object(self.window.columns, "on_check_toggled") as real:
+            self.window.on_check_toggled("check", "item")
+            real.assert_called_once_with("check", "item")
+
+        with patch.object(self.window.columns, "on_activate") as real:
+            self.window.on_activate("view", 3)
+            real.assert_called_once_with("view", 3)
+
+        # The builders and helpers left MainWindow.
+        for name in (
+            "create_column",
+            "create_check_column",
+            "create_name_column",
+            "create_manager_column",
+            "set_image_from_icon",
+            "_set_installed_column_visible",
+            "on_toggle_installed_column",
+            "_icon_pixbuf_cache",
+            "on_setup_cell",
+            "on_bind_cell",
+        ):
+            self.assertFalse(
+                hasattr(type(self.window), name),
+                f"MainWindow still owns {name}",
+            )
+            self.assertTrue(hasattr(self.window.columns, name))
 
     @staticmethod
     def _report(dialog):

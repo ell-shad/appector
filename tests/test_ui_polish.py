@@ -10,6 +10,7 @@ from appector.models import compare_debian_versions
 ROOT = Path(__file__).resolve().parents[1]
 WINDOW = ROOT / "appector" / "window.py"
 SCANNING = ROOT / "appector" / "ui" / "controllers" / "scanning.py"
+COLUMNS = ROOT / "appector" / "ui" / "controllers" / "columns.py"
 APP = ROOT / "appector" / "app.py"
 
 
@@ -49,7 +50,9 @@ class DebianVersionOrderTests(unittest.TestCase):
 
 class TablePolishContractTests(unittest.TestCase):
     def test_version_column_uses_the_debian_comparator(self):
-        source = _method(WINDOW, "MainWindow", "create_column")
+        # A-01 seam 16: the column builders moved to ColumnsController;
+        # the comparator contract follows them there.
+        source = _method(COLUMNS, "ColumnsController", "create_column")
         self.assertIn("Gtk.CustomSorter", source)
         self.assertIn("compare_version_items", source)
 

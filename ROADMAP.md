@@ -383,8 +383,9 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       install dialog, the list's filtering + sorting, the selection bookkeeping, the
       mark lifecycle, the scope-filter region, the dialog builders (alerts,
       about, shortcuts, export chooser — plus the shortcut tables relocated to
-      `appector/ui/shortcuts.py`) and the scanning workflow are extracted (twelve
-      controller modules, one data module, fifteen seams).** Seam 1: the leftover-purge
+      `appector/ui/shortcuts.py`), the scanning workflow and the four column-view
+      regions are extracted (thirteen controller modules, two small shared
+      modules, sixteen seams).** Seam 1: the leftover-purge
       workflow (preview scan → selection → simulation plan/consent → purge execution;
       nine methods) → `appector/ui/controllers/maintenance.py`
       (`MaintenanceController`; reaches the window only via `self.window`, owns its
@@ -500,7 +501,22 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       `appector.window.run_async` to suppress the startup scan gained a matching
       patch on `appector.ui.controllers.scanning.run_async`, and the
       `test_ui_polish` spinner contract now reads the controller source.
-      `window.py` 6,344 → **2,792 lines** (−3,552); thirty-eight
+      Seam 16: the four column-view regions — Column helpers (8 methods),
+      Checkbox column (7), Icon + name column (5) and Details (1), 22 methods
+      total → `appector/ui/controllers/columns.py` (`ColumnsController`); the
+      module-level `compare_version_items` helper moves with its only runtime
+      user, and `_set_accessible_label` (used by both sides) relocates to a new
+      shared `appector/ui/a11y.py` (importing the window would be circular).
+      `window.py` keeps three one-line delegates — `on_activate` (two signal
+      connects + a direct test call + the residuals signature pin),
+      `on_check_toggled` (the grid-row bind connect + two test calls) and
+      `_apply_mark_state` (five `marks.py` call sites) — and reroutes eight
+      unpinned call sites: the six `create_*` column builds, the installed-
+      column restore, the `change-state` action connect and the grid bind's
+      `set_image_from_icon`. Per-module patch rule: `test_ui_polish`'s
+      Debian-comparator source contract now reads the controller, and the
+      details-activator test patches `columns.DetailsWindow`.
+      `window.py` 6,344 → **2,315 lines** (−4,029); thirty-eight
       dead imports dropped along the way (the window no longer builds any
       `TaskProgressDialog`); the Flatpak functions import from `managers.flatpak`
       directly (A-03 direction); the shared `_shorten_text` helper stays.
@@ -509,13 +525,12 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       `_install_workflow` families in `tests/test_ui_lifecycle.py` re-pointed at
       their controller modules, new GUI cases for the flatpakref app-id batch, the
       flatpak source install, the install-dialog, filtering, selection, marks,
-      scope, dialogs and scanning controllers (including the remaining
+      scope, dialogs, scanning and column controllers (including the remaining
       about/shortcuts/export builders), plus delegate/ownership cases for removal,
       updates and file-install. **Not visually verified** (headless env;
-      executed under Xvfb). Next seams: the column-view regions (helpers,
-      checkbox, icon+name, details) and the context-menu builders; the
-      composition-root pass (layout + signal wiring only, ≲1,200 lines)
-      follows.*
+      executed under Xvfb). Next seams: the context-menu builders and the
+      grid/view-mode + CONCUR-1 regions; the composition-root pass (layout +
+      signal wiring only, ≲1,200 lines) follows.*
 - [ ] **ASYNC-1** — one background primitive (single `run_in_thread(cb)` posting via
       `GLib.idle_add`; ban bare `threading.Thread` in UI code) + one result type
       `OpResult { status: ok|failed|cancelled|drift, message, details, exit_code }` +
