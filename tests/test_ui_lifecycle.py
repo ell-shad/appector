@@ -120,6 +120,12 @@ class MainWindowLifecycleTests(unittest.TestCase):
         async_patcher = patch("appector.window.run_async", self.run_async)
         async_patcher.start()
         self.addCleanup(async_patcher.stop)
+        # A-01 seam 15: the scan flow lives in ScanningController.
+        scan_patcher = patch(
+            "appector.ui.controllers.scanning.run_async", self.run_async
+        )
+        scan_patcher.start()
+        self.addCleanup(scan_patcher.stop)
 
         self.window = MainWindow(self.app)
         self.addCleanup(self._destroy_window)
@@ -261,6 +267,12 @@ class _MainWindowHarness:
         async_patcher = patch("appector.window.run_async", self.run_async)
         async_patcher.start()
         self.addCleanup(async_patcher.stop)
+        # A-01 seam 15: the scan flow lives in ScanningController.
+        scan_patcher = patch(
+            "appector.ui.controllers.scanning.run_async", self.run_async
+        )
+        scan_patcher.start()
+        self.addCleanup(scan_patcher.stop)
 
         self.window = MainWindow(self.app)
         # The startup scan never runs under a mocked run_async; finish it
@@ -523,6 +535,10 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
 
         patches = [
             patch("appector.window.run_async", side_effect=_inline),
+            patch(
+                "appector.ui.controllers.scanning.run_async",
+                side_effect=_inline,
+            ),
             patch(
                 "appector.ui.controllers.removal.run_async",
                 side_effect=_inline,
@@ -1201,6 +1217,10 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
         with (
             patch("appector.window.run_async", side_effect=_inline),
             patch(
+                "appector.ui.controllers.scanning.run_async",
+                side_effect=_inline,
+            ),
+            patch(
                 "appector.ui.controllers.install_files.run_async",
                 side_effect=_inline,
             ),
@@ -1556,6 +1576,45 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             self.assertIs(
                 fd.new.return_value.save.call_args.args[0], self.window
             )
+
+    def test_scanning_region_lives_in_its_own_controller(self):
+        # A-01 seam 15: the scanning workflow — the reload entry
+        # points, the scan worker, list population and the scan banner
+        # — is owned by ScanningController; the window keeps the three
+        # pinned names (string-resolved refresh action, controller /
+        # details-window call sites, direct test calls) as delegates.
+        from appector.ui.controllers.scanning import ScanningController
+
+        self.assertIsInstance(self.window.scanning, ScanningController)
+        self.assertIs(self.window.scanning.window, self.window)
+
+        with patch.object(self.window.scanning, "reload") as real:
+            self.window.reload()
+            real.assert_called_once_with()
+
+        with patch.object(self.window.scanning, "on_reload_clicked") as real:
+            self.window.on_reload_clicked(self.window.reload_button)
+            real.assert_called_once_with(
+                self.window.reload_button, gated=True
+            )
+
+        with patch.object(self.window.scanning, "populate_apps") as real:
+            self.window.populate_apps([], [])
+            real.assert_called_once_with([], [], flow=None)
+
+        # The helpers left MainWindow for the controller.
+        for name in (
+            "scan_worker",
+            "rebuild_list",
+            "detect_duplicates",
+            "_update_scan_banner",
+            "on_scan_banner_details",
+        ):
+            self.assertFalse(
+                hasattr(type(self.window), name),
+                f"MainWindow still owns {name}",
+            )
+            self.assertTrue(hasattr(self.window.scanning, name))
 
     @staticmethod
     def _report(dialog):

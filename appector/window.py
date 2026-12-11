@@ -9,8 +9,7 @@ gi.require_version("GdkPixbuf", "2.0")
 
 from gi.repository import Gtk, Adw, Gio, GLib, Gdk, GdkPixbuf, Pango
 
-from .scanners import scan_all
-from .models import compare_debian_versions, mark_duplicate_apps
+from .models import compare_debian_versions
 from .app_item import AppItem
 from .ui.details_window import DetailsWindow
 from .ui.controllers.maintenance import MaintenanceController
@@ -24,6 +23,7 @@ from .ui.controllers.selection import SelectionController
 from .ui.controllers.marks import MarksController
 from .ui.controllers.scope import ScopeController
 from .ui.controllers.dialogs import DialogsController
+from .ui.controllers.scanning import ScanningController
 from .ui.tasks import run_async
 from .ui.icons import IconPixbufCache
 from .flow import FlowCoordinator, InvalidTransition
@@ -34,7 +34,6 @@ from .actions import (
 )
 from ._proc import _log_action, state_dir
 from .paths import write_private_json
-from .apt_metadata import enrich_apps_with_apt_metadata
 from .policy import (
     is_blocked,
 )
@@ -120,6 +119,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.scope_filter = ScopeController(self)
         # A-01 seam 13: the message-dialog builders.
         self.dialogs = DialogsController(self)
+        # A-01 seam 15: the scanning workflow.
+        self.scanning = ScanningController(self)
         # Staged removal marks survive restarts; keys that no longer match a
         # scanned app are pruned on the first scan.
         self.marked_keys = self.marks.load_marked_keys()
@@ -486,7 +487,9 @@ class MainWindow(Adw.ApplicationWindow):
         # offers the per-source detail.
         self.scan_banner = Adw.Banner()
         self.scan_banner.set_button_label("Details")
-        self.scan_banner.connect("button-clicked", self.on_scan_banner_details)
+        self.scan_banner.connect(
+            "button-clicked", self.scanning.on_scan_banner_details
+        )
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         outer.append(header)
@@ -505,7 +508,7 @@ class MainWindow(Adw.ApplicationWindow):
         # Apply the coordinator-owned sensitivity first, so a window
         # created while another flow runs starts with dark controls.
         self._on_flow_changed()
-        self.on_reload_clicked(self.reload_button)
+        self.scanning.on_reload_clicked(self.reload_button)
 
     def _ui_state_path(self):
         return self._state_dir() / "ui.json"
@@ -2695,229 +2698,18 @@ class MainWindow(Adw.ApplicationWindow):
         """A-01: selection bookkeeping lives in the controller."""
         return self.selection_ui.get_selected_items()
 
-    # ------------------------------------------------------------
-    # Scanning
-    # ------------------------------------------------------------
-
     def on_reload_clicked(self, button=None, gated=True):
-        flow = None
-        if gated:
-            flow = self.begin_flow("scan")
-            if flow is None:
-                return
-
-        if button:
-            button.set_sensitive(False)
-
-        self.reload_button.set_sensitive(False)
-        self.window_title.set_subtitle("Scanning…")
-        self._set_scanning(True)
-
-        run_async(
-            lambda: self.scan_worker(flow),
-            on_error=lambda error: self._worker_failed("scan", error),
-            name="scan",
-        )
+        """A-01: the scanning workflow lives in the controller."""
+        return self.scanning.on_reload_clicked(button, gated=gated)
 
     def reload(self):
-        """Refresh the list (CONCUR-1).
-
-        - gate free: the scan becomes its own coordinator flow;
-        - a *live* operation holds the gate: the refresh is remembered
-          and runs the moment the gate opens (finish handlers ask for a
-          refresh before their dialog — and therefore the gate — is
-          gone);
-        - only a finished operation's report is still on screen: a scan
-          shows no window and mutates nothing, so it runs outside the
-          gate instead of making the user dismiss a report first.
-        """
-        flow = self.coordinator.flow
-        if flow is None:
-            self.on_reload_clicked(self.reload_button)
-        elif flow.terminal:
-            self.on_reload_clicked(self.reload_button, gated=False)
-        else:
-            self._pending_reload = True
-
-    def scan_worker(self, flow):
-        result = scan_all()
-        # U9/S11: attach the dpkg metadata the risk policy uses. The batched
-        # query runs here, in the worker, not on the GTK thread.
-        enrich_apps_with_apt_metadata(result.apps)
-        GLib.idle_add(
-            lambda: self.populate_apps(
-                result.apps, result.source_status, flow=flow
-            )
-        )
+        """A-01: the scanning workflow lives in the controller."""
+        return self.scanning.reload()
 
     def populate_apps(self, apps, source_status=None, flow=None):
-        if flow is not None:
-            self._finish_flow(flow, "ok")
-        self._set_scanning(False)
-
-        # Keep the last per-source scan status for the UI (F6/U8).
-        self.scan_source_status = list(source_status or [])
-        present_keys = {app_key(app) for app in apps}
-        # Prune staged marks only for sources that scanned successfully:
-        # a transient snap list failure must not silently erase the user's
-        # Snap marks (F6).
-        failed_sources = {
-            source.split(" ")[0]
-            for source, status, _message in self.scan_source_status
-            if status != "ok"
-        }
-        def _manager_failed(app):
-            manager = str(getattr(app, "manager", ""))
-            if manager == "Leftover":
-                return "APT" in failed_sources
-            return manager in failed_sources
-
-        previously_marked = {
-            key: app for key, app in (
-                (app_key(app), app) for app in getattr(self, "current_apps", [])
-            ) if key in self.marked_keys
-        }
-        self.marked_keys.intersection_update(
-            present_keys
-            | {
-                key for key, app in previously_marked.items()
-                if _manager_failed(app)
-            }
-        )
-        self.save_marked_keys()
-
-        self.current_apps = apps
-        self.detect_duplicates()
-        self.rebuild_list()
-
-        self.window_title.set_subtitle(f"{len(apps)} apps detected")
-        self.reload_button.set_sensitive(True)
-        self._update_scan_banner()
-        self.filtering.refresh_manager_chip_counts()
-        if flow is not None:
-            self._release_flow(flow)
-        return False
-
-    def rebuild_list(self):
-        """Rebuild the list model without losing selection or scroll (U8).
-
-        `Gio.ListStore.splice` swaps the whole model in one step instead of
-        remove_all + append (no flicker, no empty state flash), then the
-        previously selected entries are re-selected by identity and the
-        scroll position is restored proportionally.
-        """
-        selected_keys = {app_key(item) for item in self.get_selected_items()}
-
-        scroll_fractions = {}
-        for view_name in ("column_scrolled", "grid_scrolled"):
-            view = getattr(self, view_name, None)
-            if view is None:
-                continue
-            try:
-                adjustment = view.get_vadjustment()
-                upper = adjustment.get_upper()
-                if upper > 0:
-                    scroll_fractions[view_name] = adjustment.get_value() / upper
-            except Exception:
-                continue
-
-        items = []
-        for app in self.current_apps:
-            item = AppItem(app)
-            key = app_key(app)
-
-            if key in self.marked_keys:
-                item.marked = True
-                item.marked_label = "✓"
-
-            items.append(item)
-
-        try:
-            self.list_store.splice(0, self.list_store.get_n_items(), items)
-        except (AttributeError, TypeError):
-            # Very old libadwaita stacks: fall back to the clear rebuild.
-            self.list_store.remove_all()
-            for item in items:
-                self.list_store.append(item)
-
-        self.custom_filter.changed(Gtk.FilterChange.DIFFERENT)
-
-        # Restore selection by identity: positions changed with the model.
-        if selected_keys:
-            for position in range(self.sort_model.get_n_items()):
-                item = self.sort_model.get_item(position)
-                if item is not None and app_key(item) in selected_keys:
-                    try:
-                        self.selection.select_item(position, False)
-                    except Exception:
-                        break
-
-        if scroll_fractions:
-
-            def _restore_scroll():
-                for view_name, fraction in scroll_fractions.items():
-                    view = getattr(self, view_name, None)
-                    if view is None:
-                        continue
-                    try:
-                        adjustment = view.get_vadjustment()
-                        adjustment.set_value(fraction * adjustment.get_upper())
-                    except Exception:
-                        continue
-                return False
-
-            GLib.idle_add(_restore_scroll)
-
-        self.marks.update_marked_ui()
-        self.selection_ui.update_selection_ui()
-
-    def detect_duplicates(self):
-        mark_duplicate_apps(self.current_apps)
-
-    def _update_scan_banner(self):
-        """F6/U8: surface per-source scan problems instead of a short count."""
-        banner = getattr(self, "scan_banner", None)
-        if banner is None:
-            return
-        statuses = getattr(self, "scan_source_status", [])
-        failed = [source for source, status, _m in statuses if status == "failed"]
-        missing = [source for source, status, _m in statuses
-                   if status == "tool-missing"]
-        if not failed and not missing:
-            banner.set_revealed(False)
-            return
-        parts = []
-        if failed:
-            parts.append("failed: " + ", ".join(failed))
-        if missing:
-            parts.append("not installed: " + ", ".join(missing))
-        banner.set_title(
-            "Some sources could not be scanned ("
-            + "; ".join(parts)
-            + ")."
-        )
-        banner.set_revealed(True)
-
-    def on_scan_banner_details(self, *_args):
-        statuses = getattr(self, "scan_source_status", [])
-        if not statuses:
-            return
-        lines = []
-        for source, status, message in statuses:
-            if status == "ok":
-                continue
-            label = {
-                "failed": "failed",
-                "tool-missing": "not installed",
-            }.get(status, status)
-            detail = f"\n• {source}: {label}"
-            if message:
-                detail += f"\n  {message}"
-            lines.append(detail)
-        self.show_message(
-            "Scan report",
-            "Every source reports how it went:\n" + "\n".join(lines),
-            Gtk.MessageType.WARNING,
+        """A-01: the scanning workflow lives in the controller."""
+        return self.scanning.populate_apps(
+            apps, source_status, flow=flow
         )
 
     # ------------------------------------------------------------
