@@ -687,7 +687,20 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       `actions.py` dropped from ~3260 to ~2290 lines; the shared Trash helper lives in
       `managers/shared.py`, `window.py` imports the manager modules directly, and `actions`
       keeps thin re-exports for existing callers and tests.
-- [ ] **A-04** — thin GObject `AppItem` wrapping `AppEntry`; diff-by-key store rebuild.
+- [x] **A-04** — thin GObject `AppItem` wrapping `AppEntry`; diff-by-key store rebuild.
+      `AppItem` was already the thin GObject wrapper; the rebuild half landed 2026-12-11.
+      `rebuild_list` now diffs by `app_key`: a row whose key is still present keeps its
+      AppItem and is refreshed through the new `AppItem.update_from(app)`, only a new key
+      builds a GObject, and `Gio.ListStore.splice` runs only when the key sequence really
+      changed. An unchanged rescan therefore fires no model replacement at all — selection,
+      scroll and focus survive without the restore pass doing any work. Marks are re-applied
+      from the persisted `marked_keys` on every rebuild (both directions: newly marked and
+      newly unmarked), duplicate keys keep one row each, and the selection/scroll restore
+      still runs after a real splice. Tests: `DiffByKeyRebuildTests` in
+      `tests/test_ui_lifecycle.py` — zero AppItem constructions on an unchanged rescan,
+      exactly one for an added key with the surviving rows identical (including an in-place
+      version update), and mark state tracked on a reused item.
+      **Not visually verified** (headless env; executed under Xvfb).
 - [x] **A-07** — amend ADR-0002 (window as composition root) **or** enforce with
       import-linter once extraction lands. Amended: MainWindow is the composition root and may
       import policy/_proc/residual/actions; the enforced direction is that nothing below the
