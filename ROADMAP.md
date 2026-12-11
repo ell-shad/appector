@@ -384,9 +384,9 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       mark lifecycle, the scope-filter region, the dialog builders (alerts,
       about, shortcuts, export chooser — plus the shortcut tables relocated to
       `appector/ui/shortcuts.py`), the scanning workflow, the four column-view
-      regions, the context-menu builders, the grid card view and the CONCUR-1
-      flow helpers are extracted (sixteen controller modules, two small shared
-      modules, nineteen seams).** Seam 1: the leftover-purge
+      regions, the context-menu builders, the grid card view, the CONCUR-1
+      flow helpers and the empty-state region are extracted (seventeen
+      controller modules, two small shared modules, twenty seams).** Seam 1: the leftover-purge
       workflow (preview scan → selection → simulation plan/consent → purge execution;
       nine methods) → `appector/ui/controllers/maintenance.py`
       (`MaintenanceController`; reaches the window only via `self.window`, owns its
@@ -547,7 +547,18 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       `MainWindow` entirely. The controller registers *before* the
       observe line (right after the coordinator is created) and takes
       over `InvalidTransition` (dead window import).
-      `window.py` 6,344 → **1,945 lines** (−4,399); thirty-eight
+      Seam 20: the empty-state region — `on_filter_items_changed`
+      (the filter-model observer, GLib-idle debounced),
+      `_update_count_label`, `_update_empty_state_idle`,
+      `update_empty_state` and `on_clear_filters_clicked` (five
+      methods) → `appector/ui/controllers/empty_state.py`
+      (`EmptyStateController`); the window keeps **two one-line
+      delegates** — `on_filter_items_changed` (residuals signature
+      pin + the `items-changed` connect) and `update_empty_state`
+      (the filtering and scope controllers refresh through it) — and
+      reroutes the one unpinned site, the clear-filters button
+      connect, so `on_clear_filters_clicked` leaves `MainWindow`
+      entirely. `window.py` 6,344 → **1,850 lines** (−4,494); thirty-eight
       dead imports dropped along the way (the window no longer builds any
       `TaskProgressDialog`); the Flatpak functions import from `managers.flatpak`
       directly (A-03 direction); the shared `_shorten_text` helper stays.
@@ -556,11 +567,12 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       `_install_workflow` families in `tests/test_ui_lifecycle.py` re-pointed at
       their controller modules, new GUI cases for the flatpakref app-id batch, the
       flatpak source install, the install-dialog, filtering, selection, marks,
-      scope, dialogs, scanning, column, context-menu, grid-view and flow
-      controllers (including the remaining about/shortcuts/export builders), plus
+      scope, dialogs, scanning, column, context-menu, grid-view, flow and
+      empty-state controllers (including the remaining
+      about/shortcuts/export builders), plus
       delegate/ownership cases for removal, updates and file-install.
       **Not visually verified** (headless env; executed under Xvfb). Next
-      seams: the empty-state region and the context-menu wiring
+      seams: the context-menu wiring
       (`build_context_menu_model` / `update_context_menu_state` →
       `context_menu.py`); the purge/residuals UI block and the UI-state
       module follow, then the composition-root pass (layout + signal wiring
