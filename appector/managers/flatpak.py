@@ -27,6 +27,9 @@ from urllib.parse import urlsplit
 from .. import helper_client
 from .._proc import _log_action, _run_command_stream
 from ..paths import state_dir  # noqa: F401  (kept for callers patching paths)
+# ASYNC-1: install/cleanup results are dialog-facing, so failures are
+# mapped sentences (result.py is import-cycle free).
+from ..result import describe_exit
 
 FLATPAK_PROMPT_RE = re.compile(
     r"(\[(?:y/n|Y/n|n/Y|n/y)\])|(proceed with these changes)",
@@ -311,20 +314,24 @@ def install_flatpak_app_id(app_id: str, user_install: bool = True, output_callba
 
     if success:
         _log_action(f"FLATPAK_INSTALL_SUCCESS app_id={app_id}")
-    else:
-        if (
-            "No refs found" in message
-            or "No remote refs" in message
-            or "Unable to find" in message
-        ):
-            message += (
-                "\n\nHint: The app was not found in your configured Flatpak remotes.\n"
-                "If you are installing from Flathub, add the Flathub remote first."
-            )
+        return True, message
 
-        _log_action(f"FLATPAK_INSTALL_FAILED app_id={app_id} error={message}")
+    hint = ""
+    if (
+        "No refs found" in message
+        or "No remote refs" in message
+        or "Unable to find" in message
+    ):
+        hint = (
+            "\n\nHint: The app was not found in your configured Flatpak remotes.\n"
+            "If you are installing from Flathub, add the Flathub remote first."
+        )
 
-    return success, message
+    _log_action(f"FLATPAK_INSTALL_FAILED app_id={app_id} error={message}")
+
+    # ASYNC-1: the remote hint was matched against the raw output above and
+    # the raw output is logged; the dialog gets the mapped sentence + hint.
+    return False, describe_exit(None, message, "Flatpak install") + hint
 
 
 def parse_flatpak_app_inputs(text: str):
@@ -690,10 +697,12 @@ def _install_flatpak_location(location: str, user_install: bool = True, output_c
 
     if success:
         _log_action(f"FLATPAK_INSTALL_LOCATION_SUCCESS location={location}")
-    else:
-        _log_action(f"FLATPAK_INSTALL_LOCATION_FAILED location={location} error={message}")
+        return True, message
 
-    return success, message
+    _log_action(f"FLATPAK_INSTALL_LOCATION_FAILED location={location} error={message}")
+
+    # ASYNC-1: the dialog gets the mapped sentence, not the raw stream.
+    return False, describe_exit(None, message, "Flatpak install")
 
 
 def install_flatpak_ref_file(
@@ -997,7 +1006,15 @@ def execute_flatpak_unused_cleanup(output_callback=None):
             timeout=900,
         )
         scope_name = scope.removeprefix("--")
-        results.append(f"{scope_name}: {message}")
+        # ASYNC-1: the per-scope line is dialog-facing; a failure is the
+        # mapped sentence, not the command's output.
+        if success:
+            results.append(f"{scope_name}: Cleanup finished.")
+        else:
+            results.append(
+                f"{scope_name}: "
+                + describe_exit(None, message, f"Flatpak {scope_name} cleanup")
+            )
         if not success:
             failures.append(scope_name)
 

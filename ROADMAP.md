@@ -621,39 +621,52 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       (`__init__`, `_setup_css`, `_setup_actions`, `_build_sidebar`,
       `_setup_context_menu`) out to reach ≲1,200 lines and a
       wiring-only composition root follows.*
-- [ ] **ASYNC-1** — one background primitive (single `run_in_thread(cb)` posting via
+- [x] **ASYNC-1** — one background primitive (single `run_in_thread(cb)` posting via
       `GLib.idle_add`; ban bare `threading.Thread` in UI code) + one result type
       `OpResult { status: ok|failed|cancelled|drift, message, details, exit_code }` +
       central apt exit-code/stderr → user-message mapping (dialogs never show raw stderr).
       **Do this while extracting controllers to avoid double rewrites** (R1 §4 note).
-      *Progress (2026-12-10): **core landed** — `appector/result.py` (GTK-free) provides
+      *Done 2026-12-11 (core 2026-12-10). `appector/result.py` (GTK-free) provides
       `OpResult` with the four-state vocabulary, `describe_exit(exit_code, output,
       operation)` as the single exit-code/stderr → dialog-safe sentence mapping (lock
-      markers → shared busy wording, 124/130/127 canonical, apt's own `E:` line quoted,
-      generic + exit-code fallback, 300-char cap) and `op_from_exit()` (held lock →
-      `drift`, per ADR-0003). `APT_LOCK_MARKERS`/`apt_lock_busy_message` moved out of
-      `actions.py` (public names re-exported). `ui/tasks.run_async` is adopted as the
-      one `run_in_thread(cb)` primitive — it already threads + marshals via
-      `GLib.idle_add`; no bare `threading.Thread` exists in UI code (the threads in
-      `helper.py`/`helper_client.py` are the helper protocol, not UI). Raw-stderr
-      sites migrated so far, all via `describe_exit`: at the UI boundary (leftover
-      preview, autoremove preview, Flatpak check) and at the source inside
-      `actions.py` — the APT batch-simulation failure
-      (`prepare_apt_batch_preview`), the six update-check error lists
-      (`check_available_updates`: APT/Flatpak/Snap non-zero exits → mapped error
-      lines, timeouts → canonical wording, plus the APT upgrade-simulation error
-      in `prepare_available_updates`), the single-app preview failure
-      (`prepare_apt_removal`) and the blocked-autoremove message
-      (`execute_apt_autoremove`). A lock complaint becomes the shared busy
-      wording, `E:`/`error:` lines are quoted as the reason, everything else
-      degrades — paired with the A-01 maintenance, removal and updates seams.
-      31 mapping tests across `tests/test_op_result.py`,
-      `tests/test_apt_preview.py`, `tests/test_update_check_errors.py` and
-      `tests/test_gates.py`. **Remaining:** the two success-path diagnostic tails
-      under curated headers (`prepare_apt_removal` / `prepare_apt_batch_preview`
-      "did not confirm" blocks append the *successful* `apt -s` plan as evidence —
-      decide at tick time whether they stay or get truncated) and a final audit
-      that no `execute_*` message still interpolates command output; then tick.*
+      markers → shared busy wording, 124/130/127 canonical, apt's own `E:`/`error:` line
+      quoted as the reason, generic + exit-code fallback, 300-char cap) and
+      `op_from_exit()` (held lock → `drift`, per ADR-0003).
+      `APT_LOCK_MARKERS`/`apt_lock_busy_message` live there, re-exported from
+      `actions.py`. `ui/tasks.run_async` is the one `run_in_thread(cb)` primitive — it
+      threads and marshals via `GLib.idle_add`; no bare `threading.Thread` exists in UI
+      code (the threads in `helper.py`/`helper_client.py` are the helper protocol).*
+      *Migration: the update-check error lists and the APT previews were mapped first;
+      the final tick mapped the rest at the source — `execute_available_updates`
+      (upgrade re-simulation + per-manager summary lines), `execute_removal` and
+      `execute_batch_removal` (Flatpak results, APT group simulation),
+      `execute_apt_removal`, `execute_flatpak_unused_cleanup`, the Flatpak install paths
+      (`install_flatpak_app_id`, `_install_flatpak_location`, keeping the "add Flathub"
+      hint matched against the raw output *before* mapping), the residual-purge results,
+      and the root-side handlers in `helper.py` (install, remove, purge, autoremove,
+      upgrade, Flatpak update/removal). Success is now a curated sentence ("Removed.",
+      "Updated.", …) instead of the command's stdout.*
+      *Tail decision: the two "did not confirm" blocks (`prepare_apt_removal`,
+      `prepare_apt_batch_preview`) are **truncated**, not kept. They fire on a
+      *successful* `apt -s`, so there is no exit code to map, and pasting the plan put an
+      unbounded bulk dump under a curated header — the header, the explanation and the
+      parsed package list are the whole message. The residual-purge "did not confirm" and
+      "would affect more packages" blocks follow the same rule.*
+      *Audit: no dialog-facing message interpolates command output any more. Raw output
+      still travels as a **payload** with a mapping consumer, never as the message:
+      `simulate_apt_remove_multiple` / `simulate_leftover_purge` (preview callers map),
+      `get_apt_autoremove_preview` / `get_flatpak_unused_preview` (`maintenance.py` maps),
+      `_run_command_raw` / `_run_command_stream` (the process layer), and
+      `handle_apt_update`, whose raw payload is mapped by its single consumer
+      `_refresh_apt_lists` — mapping in both places would wrap the sentence twice, and
+      mapping at the consumer keeps an older raw helper working. 50 mapping tests across
+      `test_op_result.py`, `test_apt_preview.py`, `test_update_check_errors.py`,
+      `test_gates.py` and the new `test_no_raw_output.py` (19 cases, one per migrated
+      site: the reason survives, the rest of the stream does not). Four pins updated
+      deliberately — two `test_regressions.py` notes now expect the canonical
+      "APT lists refresh failed: E: …" wording, `test_apt_preview.py` no longer expects
+      the appended plan, `test_gates.py` expects the mapped Flatpak failure. Suite:
+      584 OK / 9 skipped under Xvfb.*
 - [x] **A-03** — finish ADR-0002: callers import `appector.managers.flatpak` directly; move
       .deb review/install → `managers/deb.py`, AppImage → `managers/appimage.py`.
       `actions.py` dropped from ~3260 to ~2290 lines; the shared Trash helper lives in

@@ -462,19 +462,20 @@ def _refresh_apt_lists():
         return False, f"Refreshing the APT package lists reported a failure: {first_line}"
     if result.ok:
         return True, ""
-    first_line = next(
-        (line.strip() for line in result.message.splitlines() if line.strip()),
-        "apt-get update failed.",
-    )
     if "unknown action" in result.message.lower():
         return False, (
             "The installed Appector helper does not support refreshing the "
             "APT package lists; upgrade the Appector package to use fresh "
             "update data."
         )
-    if is_apt_lock_busy(result.message):
-        return False, apt_lock_busy_message("the APT lists lock is held")
-    return False, f"Refreshing the APT package lists reported a failure: {first_line}"
+    # ASYNC-1: handle_apt_update returns the raw run output as a payload, so
+    # the mapping lives here — a held lock becomes the shared busy wording
+    # (naming the holder), apt's E: line is quoted as the reason, and the
+    # rest of the stream never reaches the notes list. Mapping here also
+    # keeps working with an older helper that still returns raw output.
+    return False, describe_exit(
+        getattr(result, "returncode", None), result.message, "APT lists refresh"
+    )
 
 
 def check_available_updates(interactive=True):
@@ -870,7 +871,12 @@ def execute_available_updates(updates, output_callback=None, cancel=None):
                 uses_apt=True,
             )
             if sim_rc != 0:
-                failures.append(f"APT: upgrade simulation failed.\n{sim_output}")
+                # ASYNC-1: the summary is dialog-facing, so it carries the
+                # mapped sentence (same wording the preview used above),
+                # never the raw simulation output.
+                failures.append(
+                    describe_exit(sim_rc, sim_output, "APT upgrade simulation")
+                )
                 continue
             simulated_removed = _parse_apt_simulation_removed_packages(sim_output)
             upgrade_ok, upgrade_message = check_apt_upgrade_plan(simulated_removed)
@@ -923,14 +929,18 @@ def execute_available_updates(updates, output_callback=None, cancel=None):
             if result.cancelled:
                 failures.append(f"{title}: Cancelled.")
                 continue
+            # ASYNC-1: the helper maps its own failures, so its sentence is
+            # already dialog-safe and is used verbatim.
             success, output = result.ok, result.message
         else:
-            success, output = _run_command_stream(cmd, output_callback)
-            output = output if output else ""
+            success, raw_output = _run_command_stream(cmd, output_callback)
+            # This stream never went through the helper, so the mapping
+            # happens here: one sentence, no raw output in the summary.
+            output = describe_exit(None, raw_output or "", f"{title} update")
         if success:
             results.append(f"{title}: updated {len(package_ids)} item(s).")
         else:
-            failures.append(f"{title}: {output or 'Update failed.'}")
+            failures.append(output or f"{title}: Update failed.")
 
     summary = "\n".join(results + failures)
     return not failures, summary or "No selected updates could be run."
@@ -1217,9 +1227,11 @@ def execute_removal(app, cancel=None):
                 return False, "Cancelled."
             if returncode == 0:
                 _log_action(f"REMOVE_SUCCESS {key} manager=Flatpak scope=user")
-                return True, output or "Removed."
+                # ASYNC-1: the result a dialog shows is a sentence, never
+                # the command's stdout; the raw run stays in the action log.
+                return True, "Removed."
             _log_action(f"REMOVE_FAILED {key} manager=Flatpak")
-            return False, output or "Flatpak removal failed."
+            return False, describe_exit(returncode, output, "Flatpak removal")
 
         # A system installation is removed through the named helper action,
         # which re-validates the reference as root.
@@ -1554,10 +1566,13 @@ def prepare_apt_removal(app, purge=False):
     target_name = _base_package_name(package_id)
 
     if target_name not in removed_base_names:
+        # ASYNC-1: the simulation *succeeded*, so there is no exit code to
+        # map and the curated explanation is the whole message. Pasting the
+        # plan the successful `apt -s` printed would put a bulk dump in a
+        # dialog; the confirmed plan is shown separately when it confirms.
         message = (
             f"APT simulation did not confirm removal of '{package_id}'.\n\n"
-            "It may already be removed, held, or not removable by APT.\n\n"
-            f"{output}"
+            "It may already be removed, held, or not removable by APT."
         )
         return False, message, None, ""
 
@@ -1641,7 +1656,9 @@ def execute_apt_removal(app, purge=False, plan=None, cancel=None):
 
     if not sim_success:
         _log_action(f"APT_REMOVE_FAILED {key} reason=simulation-failed")
-        return False, sim_output
+        # ASYNC-1: mapped sentence (lock wording, quoted E: line); the raw
+        # simulation output is already in the action log.
+        return False, describe_exit(None, sim_output, "APT simulation")
 
     plan_ok, plan_message = check_apt_removal_plan(
         plan, [package_id], removed_packages
@@ -1805,10 +1822,13 @@ def prepare_apt_batch_preview(apps, purge=False):
     if missing:
         preview["apt_ok"] = False
 
+        # ASYNC-1: the same rule as the single-app preview — the curated
+        # header plus the package list is the message. The successful
+        # `apt -s` plan behind it is a bulk dump and stays out of the
+        # dialog (it is logged with the simulation command).
         preview["preview"] = (
             "APT simulation did not confirm removal for:\n\n"
-            f"{_format_package_list(missing)}\n\n"
-            f"{output}"
+            f"{_format_package_list(missing)}"
         )
 
         for app in valid_apps:
@@ -2078,11 +2098,13 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
             ]
             returncode, output = _run_command_raw(cmd, timeout=300)
             success = returncode == 0
+            # ASYNC-1: one sentence per result — curated on success and
+            # mapped from the exit code on failure, never the raw stream.
             results_by_key[result_key(app)] = (
                 success,
-                output if success else (
-                    output or "Flatpak removal failed."
-                ),
+                "Removed."
+                if success
+                else describe_exit(returncode, output, "Flatpak removal"),
             )
 
     # ------------------------------------------------------------
@@ -2123,11 +2145,11 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
             sim_success, sim_output, removed_packages = simulate_apt_remove_multiple(apt_ids, purge=purge)
 
             if not sim_success:
+                # ASYNC-1: the whole APT group gets the same mapped
+                # sentence; the raw simulation output stays in the log.
+                message = describe_exit(None, sim_output, "APT simulation")
                 for app in apt_valid_apps:
-                    results_by_key[result_key(app)] = (
-                        False,
-                        sim_output if sim_output else "APT simulation failed.",
-                    )
+                    results_by_key[result_key(app)] = (False, message)
 
                 apt_valid_apps = []
                 apt_ids = []
