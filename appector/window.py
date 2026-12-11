@@ -25,6 +25,7 @@ from .ui.controllers.columns import ColumnsController
 from .ui.controllers.context_menu import ContextMenuController
 from .ui.controllers.grid_view import GridViewController
 from .ui.controllers.flow import FlowController
+from .ui.controllers.empty_state import EmptyStateController
 from .ui.tasks import run_async
 from .flow import FlowCoordinator
 from . import __version__
@@ -99,6 +100,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.context_menu = ContextMenuController(self)
         # A-01 seam 18: the grid card view.
         self.grid_ui = GridViewController(self)
+        # A-01 seam 20: the empty-state region.
+        self.empty_state = EmptyStateController(self)
         # Staged removal marks survive restarts; keys that no longer match a
         # scanned app are pruned on the first scan.
         self.marked_keys = self.marks.load_marked_keys()
@@ -434,7 +437,9 @@ class MainWindow(Adw.ApplicationWindow):
         self.clear_filters_button = Gtk.Button(label="Clear filters")
         self.clear_filters_button.add_css_class("pill")
         self.clear_filters_button.set_visible(False)
-        self.clear_filters_button.connect("clicked", self.on_clear_filters_clicked)
+        self.clear_filters_button.connect(
+            "clicked", self.empty_state.on_clear_filters_clicked
+        )
         self.empty_page.set_child(self.clear_filters_button)
 
         self.main_stack.add_named(self.view_stack, "list")
@@ -700,112 +705,12 @@ class MainWindow(Adw.ApplicationWindow):
         )
 
     def on_filter_items_changed(self, *args):
-        if getattr(self, "_empty_state_pending", False):
-            return
-
-        self._empty_state_pending = True
-        GLib.idle_add(self._update_empty_state_idle)
-
-    def _update_count_label(self, visible_count):
-        """Show the on-screen item count next to the refresh button."""
-        if not hasattr(self, "count_label"):
-            return
-
-        total = len(getattr(self, "current_apps", []) or [])
-        if visible_count == total:
-            text = f"{total} item{'' if total == 1 else 's'}"
-        else:
-            text = f"{visible_count} of {total}"
-        self.count_label.set_label(text)
-
-    def _update_empty_state_idle(self):
-        self._empty_state_pending = False
-
-        try:
-            self.update_empty_state()
-        except Exception:
-            pass
-
-        return False
+        """A-01: the empty state lives in the controller."""
+        return self.empty_state.on_filter_items_changed(*args)
 
     def update_empty_state(self):
-        if not hasattr(self, "main_stack") or not hasattr(self, "empty_page"):
-            return
-
-        try:
-            visible_count = self.filter_model.get_n_items()
-        except Exception:
-            return
-
-        self._update_count_label(visible_count)
-
-        if visible_count > 0:
-            self.main_stack.set_visible_child_name("list")
-            return
-
-        title = "No apps found"
-        description = "Try changing your search or filters."
-
-        if getattr(self, "search_text", ""):
-            title = "No results"
-            # U7: the description is parsed as Pango markup, so the search
-            # text must be escaped (& or <x> produced warnings and a blank
-            # description).
-            description = (
-                f"No apps match "
-                f"“{GLib.markup_escape_text(self.search_text)}”."
-            )
-
-        elif getattr(self, "marked_only", False):
-            title = "No marked apps"
-            description = "Mark apps to see them here."
-
-        elif getattr(self, "duplicates_only", False):
-            title = "No duplicates found"
-            description = "Your installed apps do not appear to have duplicates."
-
-        elif getattr(self, "scope", "all") == "system" and not getattr(
-            self, "show_leftovers", False
-        ):
-            title = "No system items found"
-            description = (
-                "No runtimes, components, or leftover APT configurations were "
-                "detected."
-            )
-
-        elif getattr(self, "scope", "all") == "apps":
-            title = "No applications found"
-            description = "No installed applications match the current filters."
-
-        self.empty_page.set_title(title)
-        self.empty_page.set_description(description)
-
-        # Offer a way out only when a filter is actually narrowing the list.
-        can_clear = bool(
-            getattr(self, "search_text", "")
-            or getattr(self, "marked_only", False)
-            or getattr(self, "duplicates_only", False)
-            or getattr(self, "scope", "all") != "all"
-        )
-        if hasattr(self, "clear_filters_button"):
-            self.clear_filters_button.set_visible(can_clear)
-
-        self.main_stack.set_visible_child_name("empty")
-
-    def on_clear_filters_clicked(self, _button=None):
-        """Reset every active filter so the full list is visible again."""
-        self.search_text = ""
-        if hasattr(self, "search_entry"):
-            self.search_entry.set_text("")
-        self.marked_only = False
-        self.duplicates_only = False
-        if hasattr(self, "marked_only_toggle"):
-            self.marked_only_toggle.set_active(False)
-        if hasattr(self, "duplicates_only_toggle"):
-            self.duplicates_only_toggle.set_active(False)
-        self.set_scope("all")
-        self.custom_filter.changed(Gtk.FilterChange.DIFFERENT)
-        self.update_empty_state()
+        """A-01: the empty state lives in the controller."""
+        return self.empty_state.update_empty_state()
 
     def set_scope(self, scope):
         """Switch the sidebar scope selector, keeping state consistent."""

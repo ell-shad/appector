@@ -1800,6 +1800,51 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
                 f"MainWindow lost the pinned {name}",
             )
 
+    def test_empty_state_region_lives_in_its_own_controller(self):
+        # A-01 seam 20: the empty-state region is owned by
+        # EmptyStateController; the window keeps the residuals-pinned
+        # observer and the cross-module refresh entry as delegates,
+        # while the unpinned clear-filters handler reroutes away.
+        from appector.ui.controllers.empty_state import EmptyStateController
+
+        self.assertIsInstance(
+            self.window.empty_state, EmptyStateController
+        )
+        self.assertIs(self.window.empty_state.window, self.window)
+
+        # The pinned delegates forward to the controller.
+        with patch.object(
+            self.window.empty_state, "update_empty_state"
+        ) as real:
+            self.window.update_empty_state()
+            real.assert_called_once_with()
+
+        with patch.object(
+            self.window.empty_state, "on_filter_items_changed"
+        ) as real:
+            self.window.on_filter_items_changed("widget")
+            real.assert_called_once_with("widget")
+
+        # The helpers and the unpinned clear-filters handler left
+        # MainWindow (its init connect reroutes to the controller).
+        for name in (
+            "_update_count_label",
+            "_update_empty_state_idle",
+            "on_clear_filters_clicked",
+        ):
+            self.assertFalse(
+                hasattr(type(self.window), name),
+                f"MainWindow still owns {name}",
+            )
+            self.assertTrue(hasattr(self.window.empty_state, name))
+
+        # The signature-pinned / cross-module entry points stay.
+        for name in ("on_filter_items_changed", "update_empty_state"):
+            self.assertTrue(
+                hasattr(type(self.window), name),
+                f"MainWindow lost the pinned {name}",
+            )
+
     @staticmethod
     def _report(dialog):
         buffer_ = dialog._buffer
