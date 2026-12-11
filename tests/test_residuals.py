@@ -372,7 +372,6 @@ class SignalSignatureTests(unittest.TestCase):
             "on_reload_clicked": ("button",),
             "on_check_updates_clicked": ("button",),
             "on_view_mode_toggled": ("button", "mode"),
-            "on_scope_toggled": ("button", "scope"),
         }
         values = {
             "widget": object(),
@@ -399,6 +398,7 @@ class SignalSignatureTests(unittest.TestCase):
         # so the signature guarantee must hold there too.
         from appector.ui.controllers.filtering import FilteringController
         from appector.ui.controllers.install_dialog import InstallDialogController
+        from appector.ui.controllers.scope import ScopeController
         from appector.ui.controllers.selection import SelectionController
 
         controller_handlers = {
@@ -410,6 +410,9 @@ class SignalSignatureTests(unittest.TestCase):
                 "on_marked_only_toggled": ("button",),
                 "on_duplicates_only_toggled": ("button",),
                 "on_sorter_changed": ("widget", "pspec"),
+            },
+            ScopeController: {
+                "on_scope_toggled": ("button", "scope"),
             },
             SelectionController: {
                 "on_selection_changed": ("widget",),
@@ -588,7 +591,6 @@ class ScopeFilterTests(unittest.TestCase):
     def _window_stub(self):
         from types import SimpleNamespace
 
-        from appector import window as window_module
 
         stub = SimpleNamespace()
         stub.search_text = ""
@@ -605,11 +607,18 @@ class ScopeFilterTests(unittest.TestCase):
         stub.filtering = FilteringController(stub)
         stub.filter_func = stub.filtering.filter_func
         stub._is_advanced_item = stub.filtering._is_advanced_item
+        # A-01: the scope-filter helpers moved to their controller; the
+        # stub is the controller's window, so state reads still work.
+        from appector.ui.controllers.scope import ScopeController
+
+        scope_filter = ScopeController(stub)
         stub._entry_hidden_by_advanced_options = (
-            window_module.MainWindow._entry_hidden_by_advanced_options.__get__(stub)
+            ScopeController._entry_hidden_by_advanced_options.__get__(
+                scope_filter
+            )
         )
         stub._sync_legacy_scope_flags = (
-            window_module.MainWindow._sync_legacy_scope_flags.__get__(stub)
+            ScopeController._sync_legacy_scope_flags.__get__(scope_filter)
         )
         return stub
 

@@ -1471,6 +1471,30 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
         self.window.marks.unmark_items([item])
         self.assertNotIn(key, self.window.marked_keys)
 
+    def test_scope_filter_lives_in_its_own_controller(self):
+        # A-01 seam 12: the scope-filter region is owned by
+        # ScopeController; the window keeps set_scope as the state
+        # switchboard and the remove-marked delegate.
+        self.assertIs(self.window.scope_filter.window, self.window)
+        for attr in (
+            "on_scope_toggled",
+            "_sync_legacy_scope_flags",
+            "_entry_hidden_by_advanced_options",
+        ):
+            self.assertFalse(
+                hasattr(type(self.window), attr),
+                f"{attr} still sits on the window",
+            )
+        self.assertTrue(hasattr(type(self.window), "set_scope"))
+
+        # The toggle drives the window-owned scope state through it.
+        button = Mock()
+        button.get_active.return_value = True
+        self.window.scope_filter.on_scope_toggled(button, "apps")
+        self.assertEqual(self.window.scope, "apps")
+        self.assertFalse(self.window.show_advanced_apps)
+        self.assertFalse(self.window.show_leftovers)
+
     @staticmethod
     def _report(dialog):
         buffer_ = dialog._buffer
