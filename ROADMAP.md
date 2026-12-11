@@ -1,10 +1,11 @@
 # Appector — Consolidated Review Roadmap
 
 **Purpose:** Merge three independent reviews into one prioritized roadmap for further progression.
-**Repository state:** planning baseline `main` @ `6a949c3` (2026-12-04); the ticked
-items below are implemented on this branch.
-**Status:** Phase 0 and Phase 1 are complete, META-1 is wired on both sides, and
-DOC-1 is closed. Every unticked box remains open.
+**Repository state:** planning baseline `main` @ `6a949c3` (2026-12-04); every item below is
+ticked and implemented on `main` as of 2026-12-11 (`adffb91`).
+**Status:** all phases and acceptance criteria are complete. The limits that remain are the ones
+named inside individual entries (Snap scope in the VM tier, no measured icon-cache speedup, no
+visual inspection from this environment); no roadmap box is open.
 
 ## Source documents
 
@@ -854,9 +855,9 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       blocked preview used to carry one anyway, which a later batch could have run. Still not
       executed as a workflow: what the real executor classifies as failed versus cancelled and
       what a real `apt -s` run returns (both are supplied by stubs; the VM job covers only a
-      whole-operation cancel), the purge backup itself, installation, and the refresh that would
-      actually repopulate the list (the scan is stubbed, so the post-removal list state is
-      unverified).
+      whole-operation cancel), the purge backup itself, and the refresh that would actually
+      repopulate the list (the scan is stubbed, so the post-removal list state is unverified).
+      Installation is covered separately by the workflow tests below.
 - [x] Mutation-style tests for the new gates (user-Flatpak `is_blocked`, metadata gate).
       The call-site tests pin both: blocking or gating removal makes them fail, and
       `MetadataGateTests` covers the remove and autoremove call sites, not just the helper.
