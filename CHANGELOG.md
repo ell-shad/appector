@@ -10,6 +10,33 @@ published as a GitHub pre-release, which GitHub excludes from
 `/releases/latest`; Appector's in-app update check reads that endpoint and
 therefore cannot see pre-releases.
 
+## [Unreleased]
+
+### Fixed
+
+- The "Mark all" (+) and "Clear" buttons in the Selection group, and the
+  Ctrl+A / Ctrl+Shift+A shortcuts, only said "mark_all_visible is not
+  implemented yet". The `win.mark-all` and `win.clear-marks` actions looked for
+  `mark_all_visible` and `clear_all_marks` on the window, and neither method
+  existed; both now call the marks controller.
+- Purging leftover APT configuration failed with "stdout and stderr arguments
+  may not be used with capture_output". `scan_leftover_configs` passed
+  `stderr=subprocess.PIPE` next to `capture_output=True`, so Python raised a
+  `ValueError` before `dpkg-query` ran and the purge dialog never opened.
+- A Snap update failed with "Snap update failed: error: access denied (try with
+  sudo)" and no password prompt. Appector ran `snap refresh` as the user; it
+  now runs it through the privileged helper, with a new `snap-update` polkit
+  action, like APT and system Flatpak updates.
+- Closing the CSV or JSON export save dialog showed "Export failed:
+  gtk-dialog-error-quark: Dismissed by user (2)". The cancel check accepted GTK
+  codes 0 and 1 and missed 2, so a dismissal looked like a failure.
+- The Name column took all the spare width and would not keep a dragged width,
+  while the other dividers only traded space with it. Name was the expanding
+  column, and GTK gives spare width to expanding columns on every allocation.
+  No column is fixed or expanding now, so each one sizes to its content and the
+  user's drag. Saved column widths are no longer restored: the save called a
+  GTK method that does not exist, so no width was ever stored.
+
 ## [0.4.0] - 2026-12-11
 
 ### Added

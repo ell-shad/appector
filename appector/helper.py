@@ -49,6 +49,7 @@ MAX_PACKAGES = {
     "purge-residual": 100,
     "remove-snap": 100,
     "remove-flatpak-system": 100,
+    "snap-update": 100,
 }
 
 ALLOWED_ACTIONS = {
@@ -62,6 +63,7 @@ ALLOWED_ACTIONS = {
     "apt-update",
     "apt-upgrade",
     "flatpak-update-system",
+    "snap-update",
 }
 
 NONCE_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -151,7 +153,8 @@ def validate_request(request):
     }
 
     if action in {"remove-apt", "purge-residual", "remove-snap",
-                  "remove-flatpak-system", "apt-upgrade", "flatpak-update-system"}:
+                  "remove-flatpak-system", "apt-upgrade", "flatpak-update-system",
+                  "snap-update"}:
         packages = _string_list(request.get("packages"), "packages",
                                 MAX_PACKAGES.get(action, 100))
         _require(packages, "At least one package identity is required.")
@@ -163,7 +166,7 @@ def validate_request(request):
                     _is_safe_package_id(package_id),
                     f"Unsafe APT package identity: {package_id!r}",
                 )
-        elif action == "remove-snap":
+        elif action in {"remove-snap", "snap-update"}:
             for package_id in packages:
                 _require(
                     SNAP_NAME_RE.match(package_id),
@@ -881,6 +884,24 @@ def handle_remove_snap(request, stream):
     return {"ok": ok_all, "message": message}
 
 
+def handle_snap_update(request, stream):
+    """Refresh snaps as root; `snap refresh` refuses a normal user (G-06)."""
+    snap = shutil.which("snap")
+    if not snap:
+        return {"ok": False, "message": "snap is not available."}
+    command = [snap, "refresh", "--", *request["packages"]]
+    result = _run_streaming(stream, command, uses_apt=False)
+    # ASYNC-1: a sentence, never snap's raw output.
+    return {
+        "ok": result.success,
+        "message": (
+            "Updated."
+            if result.success
+            else describe_exit(result.returncode, result.output, "Snap update")
+        ),
+    }
+
+
 def handle_remove_flatpak_system(request, stream):
     flatpak = shutil.which("flatpak")
     if not flatpak:
@@ -1035,6 +1056,7 @@ HANDLERS = {
     "apt-update": handle_apt_update,
     "apt-upgrade": handle_apt_upgrade,
     "flatpak-update-system": handle_flatpak_update_system,
+    "snap-update": handle_snap_update,
 }
 
 

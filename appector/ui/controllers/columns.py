@@ -46,8 +46,6 @@ class ColumnsController:
         title: str,
         prop: str,
         expand: bool = False,
-        min_width: int = 100,
-        fixed_width: int = 160,
     ):
         factory = Gtk.SignalListItemFactory()
         factory.connect("setup", self.on_setup_cell)
@@ -65,12 +63,10 @@ class ColumnsController:
         column.set_resizable(True)
         column.set_expand(expand)
 
-        try:
-            column.set_minimum_width(min_width)
-            column.set_fixed_width(fixed_width)
-        except AttributeError:
-            pass
-
+        # No fixed width: GTK 4 has no API for an initial width other than
+        # fixing it, and a fixed width overrides the width the content
+        # asks for. The columns size to their content and the header drag
+        # sets a width from then on.
         return column
 
     def _set_installed_column_visible(self, visible):
@@ -97,12 +93,6 @@ class ColumnsController:
         column.set_sorter(sorter)
         column.set_resizable(True)
         column.set_expand(False)
-
-        try:
-            column.set_minimum_width(110)
-            column.set_fixed_width(120)
-        except AttributeError:
-            pass
 
         return column
 
@@ -206,12 +196,6 @@ class ColumnsController:
 
         column.set_sorter(sorter)
         column.set_resizable(False)
-
-        try:
-            column.set_minimum_width(46)
-            column.set_fixed_width(52)
-        except AttributeError:
-            pass
 
         return column
 
@@ -363,13 +347,11 @@ class ColumnsController:
 
         column.set_sorter(sorter)
         column.set_resizable(True)
-        column.set_expand(True)
-
-        try:
-            column.set_minimum_width(240)
-            column.set_fixed_width(340)
-        except AttributeError:
-            pass
+        # No column expands. GTK gives all spare width to expanding columns
+        # on every allocation, so a dragged width on the Name column was
+        # reset at once and resizing another column only moved space into
+        # or out of Name. Name sizes to its content and the user's drags.
+        column.set_expand(False)
 
         return column
 

@@ -666,6 +666,43 @@ class MetadataGateTests(unittest.TestCase):
         run.assert_not_called()
 
 
+class SnapUpdateHandlerTests(unittest.TestCase):
+    """G-06: a snap update runs as root in the helper, not as the user."""
+
+    def test_snap_update_refreshes_the_requested_packages(self):
+        request = {"packages": ["firefox", "code"]}
+        with (
+            patch("appector.helper.shutil.which", return_value="/usr/bin/snap"),
+            patch("appector.helper._run_streaming") as run,
+        ):
+            run.return_value = SimpleNamespace(
+                success=True, returncode=0, output=""
+            )
+            result = helper.handle_snap_update(request, None)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["message"], "Updated.")
+        self.assertEqual(
+            run.call_args.args[1],
+            ["/usr/bin/snap", "refresh", "--", "firefox", "code"],
+        )
+
+    def test_snap_update_failure_is_a_mapped_sentence(self):
+        request = {"packages": ["firefox"]}
+        with (
+            patch("appector.helper.shutil.which", return_value="/usr/bin/snap"),
+            patch("appector.helper._run_streaming") as run,
+        ):
+            run.return_value = SimpleNamespace(
+                success=False,
+                returncode=1,
+                output="error: access denied (try with sudo)\nmore output",
+            )
+            result = helper.handle_snap_update(request, None)
+        self.assertFalse(result["ok"])
+        self.assertIn("access denied", result["message"])
+        self.assertNotIn("more output", result["message"])
+
+
 class InstallSourceRestrictionTests(unittest.TestCase):
     """S-09: install-deb only accepts the invoking user's own files."""
 
