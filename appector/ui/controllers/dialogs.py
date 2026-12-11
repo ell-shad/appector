@@ -15,7 +15,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import Adw, GLib, Gtk
+from gi.repository import Adw, Gtk
 
 from ... import __version__
 from ..shortcuts import (
@@ -23,6 +23,20 @@ from ..shortcuts import (
     SHORTCUT_GROUPS,
     _SCOPE_ACTIONS,
 )
+
+
+def _chooser_was_dismissed(error) -> bool:
+    """True when a file chooser ended because the user closed it.
+
+    GTK 4 reports that as ``Gtk.DialogError.DISMISSED`` (1) or
+    ``Gtk.DialogError.CANCELLED`` (2). The export chooser used to treat
+    0/1 as cancel, so closing it showed "Export failed: ... Dismissed by
+    user (2)".
+    """
+    return (
+        getattr(error, "domain", None) == "gtk-dialog-error-quark"
+        and getattr(error, "code", None) in (1, 2)
+    )
 
 
 class DialogsController:
@@ -104,17 +118,11 @@ class DialogsController:
                     path = file.get_path() if file else None
                     if path:
                         self.window._export_installed_apps(path, file_format)
-                except GLib.Error as error:
-                    # U6: DISMISSED/CANCELLED is the user closing the
-                    # chooser — not a failure to report.
-                    if error.domain == "gtk-dialog-error-quark" and error.code in (
-                        0,  # Gtk.DialogError.DISMISSED
-                        1,  # Gtk.DialogError.CANCELLED
-                    ):
-                        return
-                    self.window.show_message("Export failed", str(error),
-                                      Gtk.MessageType.ERROR)
                 except Exception as error:
+                    # U6: closing the chooser without saving is not a
+                    # failure — no message, no file.
+                    if _chooser_was_dismissed(error):
+                        return
                     self.window.show_message(
                         "Export failed",
                         str(error),

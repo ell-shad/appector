@@ -409,7 +409,9 @@ def scan_leftover_configs() -> list[AppEntry]:
         ],
         text=True,
         errors="replace",
-        stderr=subprocess.PIPE,
+        # capture_output already provides stderr; passing it as well raises
+        # ValueError ("stdout and stderr arguments may not be used with
+        # capture_output") and made every leftover check fail.
         stdin=subprocess.DEVNULL,
         capture_output=True,
         timeout=LIST_TIMEOUT,

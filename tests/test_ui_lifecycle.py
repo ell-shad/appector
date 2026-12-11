@@ -1831,6 +1831,46 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
                 fd.new.return_value.save.call_args.args[0], self.window
             )
 
+    def test_columns_are_resizable_and_not_fixed_width(self):
+        # GTK 4: a column with a fixed width cannot be resized by the user.
+        # Every column used to be fixed (Name at 340 px), so the dividers
+        # did nothing and Name took all the width.
+        for key, column in self.window.column_widgets.items():
+            self.assertEqual(
+                column.get_fixed_width(), -1, f"{key} is fixed"
+            )
+            if key == "marked":
+                self.assertFalse(column.get_resizable(), key)
+            else:
+                self.assertTrue(column.get_resizable(), key)
+
+        # No column expands: GTK resets a dragged width on an expanding
+        # column, which is why Name could not be resized.
+        for key, column in self.window.column_widgets.items():
+            self.assertFalse(column.get_expand(), key)
+
+    def test_closing_the_export_chooser_is_not_an_error(self):
+        # U6: closing the save dialog without saving raised a GtkDialogError
+        # and the user saw "Export failed: gtk-dialog-error-quark: Dismissed
+        # by user (2)". Code 2 is CANCELLED; only 0/1 were treated as cancel.
+        for file_format in ("csv", "json"):
+            with patch(
+                "appector.ui.controllers.dialogs.Gtk.FileDialog"
+            ) as fd, patch.object(self.window, "show_message") as message:
+                self.window.dialogs._show_export_app_list_dialog(file_format)
+                on_saved = fd.new.return_value.save.call_args.args[2]
+
+                class Dismissed(Exception):
+                    domain = "gtk-dialog-error-quark"
+                    code = 2
+
+                chooser = Mock()
+                chooser.save_finish.side_effect = Dismissed(
+                    "gtk-dialog-error-quark: Dismissed by user (2)"
+                )
+                on_saved(chooser, Mock())
+            message.assert_not_called()
+
     def test_scanning_region_lives_in_its_own_controller(self):
         # A-01 seam 15: the scanning workflow — the reload entry
         # points, the scan worker, list population and the scan banner
@@ -2276,6 +2316,18 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             self.window.action_check_updates.activate(None)
             # The delegate's optional button argument defaults to None.
             check.assert_called_once_with(None)
+
+    def test_sidebar_mark_actions_reach_the_mark_controller(self):
+        # The "Mark all" (+) and "Clear" buttons in the Selection group,
+        # plus Ctrl+A / Ctrl+Shift+A, resolved "mark_all_visible" and
+        # "clear_all_marks" on the window. Neither method existed, so all
+        # of them only opened "not implemented yet".
+        with patch.object(self.window.marks, "mark_all_visible") as mark_all:
+            self.window.action_mark_all.activate(None)
+            mark_all.assert_called_once_with()
+        with patch.object(self.window.marks, "clear_all_marks") as clear:
+            self.window.action_clear_marks.activate(None)
+            clear.assert_called_once_with()
 
     def test_the_composition_root_keeps_only_delegates(self):
         # A-01 seam 26: the non-wiring residue has homes, so MainWindow is

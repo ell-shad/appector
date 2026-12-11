@@ -140,6 +140,20 @@
     </defaults>
   </action>
 
+  <action id="com.appector.appector.snap-update">
+    <description>Update snap packages</description>
+    <description xml:lang="de">Snap-Pakete aktualisieren</description>
+    <message>Appector needs root rights to update the snap packages you selected.</message>
+    <message xml:lang="de">Appector benötigt Root-Rechte, um die ausgewählten Snap-Pakete zu aktualisieren.</message>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">snap-update</annotate>
+    <defaults>
+      <allow_any>auth_admin_keep</allow_any>
+      <allow_inactive>auth_admin_keep</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+
   <action id="com.appector.appector.flatpak-update-system">
     <description>Update system Flatpak apps</description>
     <description xml:lang="de">Systemweite Flatpak-Apps aktualisieren</description>

@@ -897,16 +897,18 @@ def execute_available_updates(updates, output_callback=None, cancel=None):
                 *package_ids,
             ]
         else:
-            command = shutil.which("snap")
-            if not command:
+            # G-06: a Snap update runs as root through the helper below,
+            # so this group only needs the command to exist.
+            if not shutil.which("snap"):
                 failures.append("Snap: snap is not available.")
                 continue
-            cmd = [command, "refresh", "--", *package_ids]
 
         title = f"{manager}{f' ({scope})' if scope else ''}"
         if output_callback:
             output_callback(f"Updating {title}: {', '.join(package_ids)}")
-        if manager == "APT" or (manager == "Flatpak" and scope == "system"):
+        if manager in {"APT", "Snap"} or (
+            manager == "Flatpak" and scope == "system"
+        ):
             # S5/S6: privileged updates go through the named helper action.
             try:
                 if manager == "APT":
@@ -918,6 +920,15 @@ def execute_available_updates(updates, output_callback=None, cancel=None):
                             removed_preview=[],
                         ),
                         output_callback=output_callback,
+                    )
+                elif manager == "Snap":
+                    # G-06: `snap refresh` needs root. Running it as the user
+                    # only printed "access denied (try with sudo)" and never
+                    # asked for a password.
+                    result = helper_client.snap_update(
+                        package_ids,
+                        output_callback=output_callback,
+                        cancel=cancel,
                     )
                 else:
                     result = helper_client.flatpak_update_system(
