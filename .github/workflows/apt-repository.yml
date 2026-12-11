@@ -7,6 +7,14 @@ on:
   push:
     tags:
       - "v*"
+    # The project website (site/) is served from the same Pages deployment as
+    # the archive: one Pages site per repository, so both must ship in the
+    # same artifact. Path filters are not evaluated for tag pushes, so the
+    # release trigger above is unaffected by these two filters.
+    branches:
+      - main
+    paths:
+      - "site/**"
   schedule:
     # The published metadata carries a 30-day Valid-Until, so it has to be
     # re-signed even when no release is cut. A weekly run leaves four attempts
@@ -174,6 +182,15 @@ jobs:
           sh ./scripts/verify-apt-repo.sh apt-repo
           apt/keys/appector-archive-keyring.asc
 
+      - name: Add the project website to the published site
+        # The Pages deployment is the archive root, so the website is copied in
+        # beside it rather than replacing it: index.html and styles.css at the
+        # root, and the archive keeps dists/ and pool/ where apt expects them.
+        run: |
+          test -f site/index.html
+          cp -R site/. apt-repo/
+          ls -l apt-repo/index.html apt-repo/styles.css apt-repo/dists/stable/Release
+
       - name: Configure GitHub Pages
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d
 
@@ -188,8 +205,10 @@ jobs:
   refresh:
     # Re-signs the metadata of the already published repository, so the
     # archive never expires between releases. Tag pushes go through `publish`
-    # above; this runs weekly, and on demand to repair an expired archive.
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.refresh)
+    # above; this runs weekly, on demand to repair an expired archive, and on a
+    # push to main that changes site/ so website edits go live without a
+    # release.
+    if: github.event_name == 'schedule' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.refresh)
     runs-on: ubuntu-24.04
     # Deliberately no `environment:`. This job republishes metadata for
     # packages a reviewer already approved for publication; requiring a
@@ -277,6 +296,15 @@ jobs:
         run: >-
           sh ./scripts/verify-apt-repo.sh apt-repo
           apt/keys/appector-archive-keyring.asc
+
+      - name: Add the project website to the published site
+        # Same copy as in `publish`: the Pages artifact is the archive root, so
+        # the website ships beside dists/ and pool/ instead of replacing them.
+        if: steps.published.outputs.exists == '1'
+        run: |
+          test -f site/index.html
+          cp -R site/. apt-repo/
+          ls -l apt-repo/index.html apt-repo/styles.css apt-repo/dists/stable/Release
 
       - name: Configure GitHub Pages
         if: steps.published.outputs.exists == '1'
