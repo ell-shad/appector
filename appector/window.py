@@ -23,6 +23,7 @@ from .ui.controllers.filtering import FilteringController
 from .ui.controllers.selection import SelectionController
 from .ui.controllers.marks import MarksController
 from .ui.controllers.scope import ScopeController
+from .ui.controllers.dialogs import DialogsController
 from .ui.tasks import run_async
 from .ui.icons import IconPixbufCache
 from .flow import FlowCoordinator, InvalidTransition
@@ -181,6 +182,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.marks = MarksController(self)
         # A-01 seam 12: the scope-filter region.
         self.scope_filter = ScopeController(self)
+        # A-01 seam 13: the message-dialog builders.
+        self.dialogs = DialogsController(self)
         # Staged removal marks survive restarts; keys that no longer match a
         # scanned app are pruned on the first scan.
         self.marked_keys = self.marks.load_marked_keys()
@@ -3174,19 +3177,8 @@ class MainWindow(Adw.ApplicationWindow):
     # ------------------------------------------------------------
 
     def show_message(self, title, message, message_type=None):
-        """Show a modal message (G-09: every message dialog is an Adw alert).
-
-        ``message_type`` is still accepted so the many call sites that pass
-        ``Gtk.MessageType.*`` keep working; ``Adw.AlertDialog`` carries no
-        severity icon, so the argument is ignored — the heading and body
-        say it all.
-        """
-        dialog = Adw.AlertDialog.new(title, message)
-        dialog.add_response("close", "Close")
-        dialog.set_default_response("close")
-        dialog.set_close_response("close")
-        dialog.present(self)
-        return dialog
+        """A-01: the alert builders live in the controller."""
+        return self.dialogs.show_message(title, message, message_type)
 
     def _show_confirm_dialog(
         self,
@@ -3197,23 +3189,13 @@ class MainWindow(Adw.ApplicationWindow):
         *callback_args,
         on_decline=None,
     ):
-        # G-09: the package requires libadwaita >= 1.5 and Adw.AlertDialog
-        # is 1.5+, so the old Gtk.MessageDialog fallback is dead weight.
-        dialog = Adw.AlertDialog.new(title, message)
-        dialog.add_response("cancel", "Cancel")
-        dialog.add_response("confirm", confirm_label)
-        dialog.set_response_appearance("confirm", Adw.ResponseAppearance.DESTRUCTIVE)
-        dialog.set_default_response("cancel")
-        dialog.set_close_response("cancel")
+        """A-01: the alert builders live in the controller."""
+        return self.dialogs._show_confirm_dialog(
+            title,
+            message,
+            confirm_label,
+            on_confirm_callback,
+            *callback_args,
+            on_decline=on_decline,
+        )
 
-        def on_response(d, response):
-            if response == "confirm":
-                on_confirm_callback(*callback_args)
-            elif on_decline is not None:
-                # CONCUR-1: dismissing the consent ends the flow that
-                # waited behind it (Escape and click-away are the
-                # "cancel" response too).
-                on_decline()
-
-        dialog.connect("response", on_response)
-        dialog.present(self)
