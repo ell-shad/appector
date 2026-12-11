@@ -1970,6 +1970,56 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             hasattr(type(self.window), "on_check_appector_updates")
         )
 
+    def test_chrome_builder_region_lives_in_its_own_controller(self):
+        # A-01 seam 25: the static chrome builders (the CSS provider, the
+        # "win" action group + accelerators, the sidebar, the context-menu
+        # popovers) leave window.py, which is left as the composition root.
+        from appector.ui.controllers.chrome import ChromeController
+
+        self.assertIsInstance(self.window.chrome, ChromeController)
+
+        for name in (
+            "_setup_css",
+            "_setup_actions",
+            "_setup_context_menu",
+            "_build_sidebar",
+        ):
+            self.assertFalse(
+                hasattr(type(self.window), name),
+                f"MainWindow still builds its own chrome: {name}",
+            )
+            self.assertTrue(hasattr(self.window.chrome, name.lstrip("_")))
+
+        # The chrome itself is built exactly as before — on the window,
+        # because the rest of the UI reaches those widgets there.
+        self.assertIsNotNone(self.window.sidebar_revealer)
+        self.assertIsNotNone(self.window.context_popover)
+        self.assertIsNotNone(self.window.grid_context_popover)
+        self.assertIsNotNone(self.window.action_group)
+        for action_name in ("install", "refresh", "remove-marked"):
+            attribute = f"action_{action_name.replace('-', '_')}"
+            self.assertIsNotNone(
+                getattr(self.window, attribute), f"missing {attribute}"
+            )
+        self.assertTrue(hasattr(self.window, "search_entry"))
+        self.assertIn("all", self.window.scope_buttons)
+        self.assertIn("APT", self.window.manager_filter_buttons)
+
+        # The string-resolved callbacks must bind to the *window's*
+        # handlers — resolved against the controller they would fall back
+        # to "not implemented yet", and the action would silently do
+        # nothing useful. The callbacks were bound during construction, so
+        # the patch goes to the controller the window delegate calls.
+        with patch.object(self.window.dialogs, "show_about_dialog") as about:
+            self.window.action_about.activate(None)
+            about.assert_called_once_with()
+        with patch.object(
+            self.window.updates, "on_check_updates_clicked"
+        ) as check:
+            self.window.action_check_updates.activate(None)
+            # The delegate's optional button argument defaults to None.
+            check.assert_called_once_with(None)
+
     @staticmethod
     def _report(dialog):
         buffer_ = dialog._buffer
