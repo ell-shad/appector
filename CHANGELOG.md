@@ -33,9 +33,16 @@ therefore cannot see pre-releases.
 - The Name column took all the spare width and would not keep a dragged width,
   while the other dividers only traded space with it. Name was the expanding
   column, and GTK gives spare width to expanding columns on every allocation.
-  No column is fixed or expanding now, so each one sizes to its content and the
-  user's drag. Saved column widths are no longer restored: the save called a
-  GTK method that does not exist, so no width was ever stored.
+  Every column now sizes to its content and the user's drag; only the last
+  visible column expands, so the table reaches the window edge. Saved column
+  widths are no longer restored: the save called a GTK method that does not
+  exist, so no width was ever stored.
+- A column divider could be dragged until the column had no width at all, which
+  hid the column and its title. GTK 4 has no minimum-width property for a
+  column, so the fixed width that a drag writes is now kept at 48 px or more.
+- The table stopped at the width of its content and left an empty strip of
+  window after the last column. The last visible column now takes the remaining
+  width; the dividers of the columns before it still set their own width.
 
 ## [0.4.0] - 2026-12-11
 

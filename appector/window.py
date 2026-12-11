@@ -325,6 +325,9 @@ class MainWindow(Adw.ApplicationWindow):
             "installed": self.installed_column,
         }
 
+        # The last visible column fills the rest of the window.
+        self.columns.sync_last_column_expand()
+
         self.ui_state.restore_ui_state()
         self.connect("close-request", self.on_close_request)
         # A window of the right size should open at that size, not just hint it.
