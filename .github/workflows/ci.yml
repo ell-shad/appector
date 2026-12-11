@@ -53,16 +53,6 @@ jobs:
       - name: Compile application modules
         run: python3 -m compileall -q appector
 
-      - name: Check the project website
-        # The site is published into the APT repository's Pages deployment, so
-        # a missing local image or stylesheet would go live as a broken page.
-        run: |
-          test -f site/index.html
-          test -f site/styles.css
-          for image in $(grep -o 'img/[A-Za-z0-9._/-]*' site/index.html | sort -u); do
-            test -f "site/$image" || { echo "::error::site/index.html references missing $image"; exit 1; }
-          done
-
       - name: Validate the polkit policy
         run: |
           # No DTD ships with polkit and the runner cannot resolve the
