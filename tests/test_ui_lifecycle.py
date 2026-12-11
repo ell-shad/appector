@@ -1662,6 +1662,66 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             )
             self.assertTrue(hasattr(self.window.columns, name))
 
+    def test_context_menu_region_lives_in_its_own_controller(self):
+        # A-01 seam 17: the right-click hit-testing and the context
+        # action handlers are owned by ContextMenuController; the
+        # window keeps the externally wired names (four string-resolved
+        # add_context_action handlers + the gesture connect) as
+        # delegates, and get_selected_items stays on the window.
+        from appector.ui.controllers.context_menu import (
+            ContextMenuController,
+        )
+
+        self.assertIsInstance(
+            self.window.context_menu, ContextMenuController
+        )
+        self.assertIs(self.window.context_menu.window, self.window)
+
+        # The pinned delegates forward to the controller.
+        with patch.object(
+            self.window.context_menu, "on_action_mark_selected"
+        ) as real:
+            self.window.on_action_mark_selected("action", "param")
+            real.assert_called_once_with("action", "param")
+
+        with patch.object(
+            self.window.context_menu, "on_action_details"
+        ) as real:
+            self.window.on_action_details("action", "param")
+            real.assert_called_once_with("action", "param")
+
+        with patch.object(
+            self.window.context_menu, "on_right_click_released"
+        ) as real:
+            self.window.on_right_click_released(None, 1, 2, 3, view="v")
+            real.assert_called_once_with(None, 1, 2, 3, view="v")
+
+        # The string-pinned handlers stay on the window as delegates
+        # (add_context_action resolves them by name)…
+        for name in (
+            "on_action_unmark_selected",
+            "on_action_remove_marked",
+        ):
+            self.assertTrue(
+                hasattr(type(self.window), name),
+                f"MainWindow lost the pinned {name}",
+            )
+
+        # …while the geometry helpers left for the controller.
+        for name in (
+            "get_row_item_at_y",
+            "get_position_of_item",
+            "_grid_item_at",
+        ):
+            self.assertFalse(
+                hasattr(type(self.window), name),
+                f"MainWindow still owns {name}",
+            )
+            self.assertTrue(hasattr(self.window.context_menu, name))
+
+        # The selection entry point stays a window delegate.
+        self.assertTrue(hasattr(type(self.window), "get_selected_items"))
+
     @staticmethod
     def _report(dialog):
         buffer_ = dialog._buffer
