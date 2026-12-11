@@ -22,7 +22,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from appector.actions import CANCELLED_MESSAGE, app_key
-from appector.app_item import AppItem
 from appector.flow import InvalidTransition
 from appector.models import AppEntry
 
@@ -38,6 +37,7 @@ try:
     from appector.ui.details_window import DetailsWindow
     from appector.ui.progress_dialog import TaskProgressDialog
     from appector.ui.tasks import CancelToken
+    from appector.app_item import AppItem
     from appector.window import MainWindow
 
     # Widget construction needs an initialized GTK. Without a display
@@ -1387,7 +1387,11 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             self.assertTrue(_wait_until(lambda: "review_dialog" in captured))
 
             # Cancel, not Install: consent is withheld and the gate reopens.
+            # Headless the dialog has no mapped parent, so close() does
+            # not reliably deliver "closed"; emit it, as the ui-smoke
+            # teardown does for the cancel-on-teardown case.
             captured["review_dialog"].close()
+            captured["review_dialog"].emit("closed")
 
             self.assertTrue(
                 _wait_until(lambda: not self.window.coordinator.busy),
