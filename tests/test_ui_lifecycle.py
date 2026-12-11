@@ -22,6 +22,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from appector.actions import CANCELLED_MESSAGE, app_key
+from appector.flow import InvalidTransition
 from appector.models import AppEntry
 
 try:
@@ -2159,6 +2160,50 @@ class FlowGateAndContextMenuTests(_MainWindowHarness, unittest.TestCase):
 
         self.window._finish_flow(flow, "ok")
         self.window._release_flow(flow)
+
+    def test_a_busy_gate_means_no_second_progress_dialog(self):
+        # The acceptance rule is about real entry points, not just the
+        # coordinator: a refused begin must not leave a modal behind.
+        flow = self.window.begin_flow("removal")
+        self.assertIsNotNone(flow)
+
+        with (
+            patch(
+                "appector.ui.controllers.updates.TaskProgressDialog"
+            ) as dialog,
+            patch.object(self.window, "show_toast") as toast,
+        ):
+            self.window.updates.on_check_updates_clicked()
+
+        dialog.assert_not_called()
+        toast.assert_called_once()
+        # The refused attempt must not disturb the flow that owns the gate.
+        self.assertIs(self.window.coordinator.flow, flow)
+        self.assertIsNone(self.window.coordinator.dialog)
+
+        self.window._finish_flow(flow, "ok")
+        self.window._release_flow(flow)
+
+    def test_a_real_flow_attaches_its_one_dialog_to_the_gate(self):
+        # Every progress dialog is owned by the coordinator: it appears
+        # with the flow and disappears when the gate opens again.
+        with patch("appector.ui.controllers.updates.run_async"):
+            self.window.updates.on_check_updates_clicked()
+
+        flow = self.window.coordinator.flow
+        self.assertIsNotNone(flow)
+        dialog = self.window.coordinator.dialog
+        self.assertIsNotNone(dialog)
+        self.assertEqual(self.window.coordinator.kind, "update check")
+
+        # A second dialog for the same live flow is refused outright.
+        with self.assertRaises(InvalidTransition):
+            self.window.coordinator.attach_dialog(object())
+
+        self.window._finish_flow(flow, "ok")
+        self.window._close_flow_dialog(dialog, "ok", flow=flow)
+        self.assertIsNone(self.window.coordinator.dialog)
+        self.assertFalse(self.window.coordinator.busy)
 
     def test_a_refresh_asked_while_busy_runs_after_the_gate_opens(self):
         # Finish handlers ask for a refresh before their dialog — and the
