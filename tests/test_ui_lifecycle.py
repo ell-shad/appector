@@ -117,9 +117,6 @@ class MainWindowLifecycleTests(unittest.TestCase):
 
         self.app = _application()
         self.run_async = Mock()
-        async_patcher = patch("appector.window.run_async", self.run_async)
-        async_patcher.start()
-        self.addCleanup(async_patcher.stop)
         # A-01 seam 15: the scan flow lives in ScanningController.
         scan_patcher = patch(
             "appector.ui.controllers.scanning.run_async", self.run_async
@@ -264,9 +261,6 @@ class _MainWindowHarness:
 
         self.app = _application()
         self.run_async = Mock()
-        async_patcher = patch("appector.window.run_async", self.run_async)
-        async_patcher.start()
-        self.addCleanup(async_patcher.stop)
         # A-01 seam 15: the scan flow lives in ScanningController.
         scan_patcher = patch(
             "appector.ui.controllers.scanning.run_async", self.run_async
@@ -538,7 +532,6 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
                 on_done(work())
 
         patches = [
-            patch("appector.window.run_async", side_effect=_inline),
             patch(
                 "appector.ui.controllers.scanning.run_async",
                 side_effect=_inline,
@@ -1219,7 +1212,6 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             return dialog
 
         with (
-            patch("appector.window.run_async", side_effect=_inline),
             patch(
                 "appector.ui.controllers.scanning.run_async",
                 side_effect=_inline,
@@ -1943,6 +1935,39 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
 
         # The save entry stays on the window.
         self.assertTrue(hasattr(type(self.window), "save_ui_state"))
+
+    def test_self_update_region_lives_in_its_own_controller(self):
+        # A-01 seam 24: the Appector self-update region joins
+        # UpdatesController. Only the string-resolved action entry
+        # stays on the window; the worker/result/response trio is
+        # reached from inside the region itself.
+        from appector.ui.controllers.updates import UpdatesController
+
+        self.assertIsInstance(self.window.updates, UpdatesController)
+
+        # The string-pinned delegate forwards to the controller.
+        with patch.object(
+            self.window.updates, "on_check_appector_updates"
+        ) as real:
+            self.window.on_check_appector_updates()
+            real.assert_called_once_with()
+
+        # The three internal handlers left MainWindow.
+        for name in (
+            "_check_appector_updates_worker",
+            "_show_appector_update_result",
+            "_on_appector_update_dialog_response",
+        ):
+            self.assertFalse(
+                hasattr(type(self.window), name),
+                f"MainWindow still owns {name}",
+            )
+            self.assertTrue(hasattr(self.window.updates, name))
+
+        # The add_window_action entry point stays a window delegate.
+        self.assertTrue(
+            hasattr(type(self.window), "on_check_appector_updates")
+        )
 
     @staticmethod
     def _report(dialog):
