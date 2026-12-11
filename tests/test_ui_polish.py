@@ -9,6 +9,7 @@ from appector.models import compare_debian_versions
 
 ROOT = Path(__file__).resolve().parents[1]
 WINDOW = ROOT / "appector" / "window.py"
+SCANNING = ROOT / "appector" / "ui" / "controllers" / "scanning.py"
 APP = ROOT / "appector" / "app.py"
 
 
@@ -60,13 +61,15 @@ class TablePolishContractTests(unittest.TestCase):
         self.assertIn('"show_installed_column"', source)
 
     def test_spinner_covers_the_whole_scan(self):
+        # A-01 seam 15: the scan flow moved to ScanningController; the
+        # contract (spinner up for the whole scan) follows it there.
         self.assertIn(
             "_set_scanning(True)",
-            _method(WINDOW, "MainWindow", "on_reload_clicked"),
+            _method(SCANNING, "ScanningController", "on_reload_clicked"),
         )
         self.assertIn(
             "_set_scanning(False)",
-            _method(WINDOW, "MainWindow", "populate_apps"),
+            _method(SCANNING, "ScanningController", "populate_apps"),
         )
         self.assertIn(
             "_set_scanning(False)",

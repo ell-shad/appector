@@ -399,6 +399,7 @@ class SignalSignatureTests(unittest.TestCase):
         from appector.ui.controllers.filtering import FilteringController
         from appector.ui.controllers.install_dialog import InstallDialogController
         from appector.ui.controllers.scope import ScopeController
+        from appector.ui.controllers.scanning import ScanningController
         from appector.ui.controllers.selection import SelectionController
 
         controller_handlers = {
@@ -413,6 +414,9 @@ class SignalSignatureTests(unittest.TestCase):
             },
             ScopeController: {
                 "on_scope_toggled": ("button", "scope"),
+            },
+            ScanningController: {
+                "on_scan_banner_details": (),
             },
             SelectionController: {
                 "on_selection_changed": ("widget",),
