@@ -538,9 +538,14 @@ class MultiarchGuardTests(unittest.TestCase):
                     # Read the states through the guard's own reader, not
                     # dpkg-query's arch-qualified lookup.
                     status = residual._dpkg_status_map()
-                    self.assertEqual(
-                        status.get(f"{MULTIARCH_FIXTURE}:amd64"), "rc"
+                    # dpkg leaves a native, non-multiarch package's name
+                    # unqualified, so accept both spellings of the native
+                    # instance; the foreign arch is always qualified.
+                    native = status.get(
+                        f"{MULTIARCH_FIXTURE}:amd64",
+                        status.get(MULTIARCH_FIXTURE),
                     )
+                    self.assertEqual(native, "rc")
                     self.assertEqual(
                         status.get(f"{MULTIARCH_FIXTURE}:i386"), "ii"
                     )
