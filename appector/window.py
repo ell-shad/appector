@@ -24,8 +24,9 @@ from .ui.controllers.scanning import ScanningController
 from .ui.controllers.columns import ColumnsController
 from .ui.controllers.context_menu import ContextMenuController
 from .ui.controllers.grid_view import GridViewController
+from .ui.controllers.flow import FlowController
 from .ui.tasks import run_async
-from .flow import FlowCoordinator, InvalidTransition
+from .flow import FlowCoordinator
 from . import __version__
 from .updater import check_for_update
 from ._proc import _log_action, state_dir
@@ -107,9 +108,11 @@ class MainWindow(Adw.ApplicationWindow):
         self.removable_marked_count = 0
         # CONCUR-1: the one gate every operation starts through.
         self.coordinator = _app_coordinator(app)
+        # A-01 seam 19: the CONCUR-1 flow helpers.
+        self.flow_ui = FlowController(self)
         # The coordinator owns the operation controls: every window
         # attached to this app's gate dims them here, not per handler.
-        self.coordinator.observe(self._on_flow_changed)
+        self.coordinator.observe(self.flow_ui._on_flow_changed)
         # A-01: workflows leave window.py one controller at a time; the
         # leftover purge was the first seam (it owns its pending keys).
         self.maintenance = MaintenanceController(self)
@@ -484,7 +487,7 @@ class MainWindow(Adw.ApplicationWindow):
         # concurrent scan threads and toggled button sensitivity twice).
         # Apply the coordinator-owned sensitivity first, so a window
         # created while another flow runs starts with dark controls.
-        self._on_flow_changed()
+        self.flow_ui._on_flow_changed()
         self.scanning.on_reload_clicked(self.reload_button)
 
     def _ui_state_path(self):
@@ -665,103 +668,17 @@ class MainWindow(Adw.ApplicationWindow):
                 Gtk.MessageType.INFO,
             )
 
-    # ------------------------------------------------------------------
-    # CONCUR-1: every operation starts and ends at the coordinator.
-
     def begin_flow(self, kind):
-        """Start a coordinator-gated operation.
-
-        Returns the new flow, or None — after an inline toast — while
-        another operation still holds the gate.
-        """
-        flow = self.coordinator.begin(kind)
-        if flow is None:
-            active = self.coordinator.kind or "another operation"
-            self.show_toast(
-                f"Appector is busy with {active}; wait for it to finish."
-            )
-        return flow
-
-    def _on_flow_changed(self, _flow=None):
-        """React to the gate — the one place that dims operations (CONCUR-1).
-
-        The coordinator notifies on every transition (begin, each state
-        change, release), so this runs while a flow holds the gate and
-        again the moment it opens. Controls that *start* an operation go
-        dark while busy; when idle, the sensitivity table decides from
-        the counts. Handlers no longer toggle these themselves.
-        """
-        busy = self.coordinator.busy
-        for name in (
-            "install",
-            "cleanup_residuals",
-            "check_updates",
-            "check_appector_updates",
-            "refresh",
-        ):
-            action = getattr(self, f"action_{name}", None)
-            if action is not None:
-                action.set_enabled(not busy)
-        # The refresh button is action-linked (win.refresh): enabling the
-        # action re-syncs it, so the scan state gets the final word — a
-        # scan may be running ungated behind another flow's report.
-        if hasattr(self, "reload_button"):
-            self.reload_button.set_sensitive(
-                not busy and not self._scanning
-            )
-        # The count-driven removal controls recompute against the same
-        # gate inside update_marked_ui (table AND idle).
-        if hasattr(self, "remove_marked_button"):
-            self.marks.update_marked_ui()
+        """A-01: the flow coordinator lives in the controller."""
+        return self.flow_ui.begin_flow(kind)
 
     def _finish_flow(self, flow, outcome, completed=0):
-        """Move *flow* to its terminal state; never raises.
-
-        ``outcome`` is ``"ok"``, ``"failed"`` or ``"cancelled"``. A cancel
-        may land while the flow is still preparing (terminal at once) or
-        while it is running (CANCELLING until the worker reports); both
-        are handled. A flow another path already finished — or one no
-        longer held by the coordinator — is left alone.
-        """
-        if flow is None or flow is not self.coordinator.flow or flow.terminal:
-            return
-        try:
-            if outcome == "cancelled":
-                flow.request_cancel()
-                if not flow.terminal:
-                    flow.finish_cancelled(completed)
-            elif outcome == "ok":
-                flow.succeed()
-            else:
-                flow.fail()
-        except InvalidTransition:
-            pass
+        """A-01: the flow coordinator lives in the controller."""
+        return self.flow_ui._finish_flow(flow, outcome, completed)
 
     def _release_flow(self, expected=None):
-        """Drop the held flow once its dialog is gone; never raises.
-
-        ``expected`` names the flow this caller owns: when the gate is
-        held by a *different* flow (a late close from an operation that
-        already ended), this is a no-op — one flow's cleanup can never
-        release another flow's gate.
-        """
-        if expected is not None and self.coordinator.flow is not expected:
-            return
-        try:
-            self.coordinator.release()
-        except InvalidTransition:
-            # A live flow here means a finish path was skipped; ending it
-            # as failed reopens the gate rather than wedging every later
-            # operation behind a dialog nobody will see again.
-            flow = self.coordinator.flow
-            if flow is not None and not flow.terminal:
-                flow.fail()
-            self.coordinator.release()
-        if getattr(self, "_pending_reload", False) and not self.coordinator.busy:
-            # The gate just opened: run the refresh that was asked for
-            # while an operation still held it.
-            self._pending_reload = False
-            self.reload()
+        """A-01: the flow coordinator lives in the controller."""
+        return self.flow_ui._release_flow(expected)
 
     def _close_flow_dialog(
         self,
@@ -772,45 +689,15 @@ class MainWindow(Adw.ApplicationWindow):
         release=True,
         flow=None,
     ):
-        """Finish the dialog's UI, then close it (CONCUR-1).
-
-        ``Adw.Dialog.close()`` is refused while ``can-close`` is False —
-        the state ``TaskProgressDialog`` starts in — so a bare ``close()``
-        left the dialog on screen forever. Finishing first flips
-        can-close and records the status the user sees.
-
-        ``outcome`` is ``"ok"`` (finish_success), ``"results"``
-        (finish_results), ``"failed"`` or ``"cancelled"``.
-
-        ``release=False`` is for a phase dialog inside a longer flow (a
-        prepare dialog before its review): the gate must stay closed
-        until the flow itself ends. ``flow`` is the caller's flow, so the
-        release only ever touches the gate this dialog belongs to.
-        """
-        if dialog is None:
-            if release:
-                self._release_flow(flow)
-            return
-        try:
-            if outcome == "cancelled":
-                dialog.finish_cancelled(message or "Cancelled.", partial=partial)
-            elif outcome == "failed":
-                dialog.finish_failure(message or "Failed.")
-            elif outcome == "results":
-                dialog.finish_results(message)
-            else:
-                dialog.finish_success(message or "Done.")
-            dialog.close()
-        except Exception:
-            try:
-                dialog.force_close()
-            except Exception:
-                pass
-        if release:
-            # Closing the dialog releases the gate even if the dialog's
-            # own "closed" signal never fires (a force_close, a destroyed
-            # window).
-            self._release_flow(flow)
+        """A-01: the flow coordinator lives in the controller."""
+        return self.flow_ui._close_flow_dialog(
+            dialog,
+            outcome=outcome,
+            message=message,
+            partial=partial,
+            release=release,
+            flow=flow,
+        )
 
     def on_filter_items_changed(self, *args):
         if getattr(self, "_empty_state_pending", False):
