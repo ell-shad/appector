@@ -181,6 +181,11 @@ jobs:
         run: |
           apt-get update
           apt-get install --yes --no-install-recommends ca-certificates git gzip
+          # The polkit tier needs a running polkitd on a system bus, and the
+          # Flatpak scope tier needs a real flatpak. Snap is deliberately
+          # absent: snapd requires systemd, which this container does not run.
+          apt-get install --yes --no-install-recommends \
+            polkitd dbus policykit-1 flatpak
 
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -217,9 +222,24 @@ jobs:
           test -x /usr/lib/appector/appector-helper
           test -f /usr/share/polkit-1/actions/com.appector.appector.policy
 
+      - name: Start polkit and create the unprivileged subject
+        # No systemd in a container: the bus and polkitd are started by hand.
+        # The tests only ask polkit for a decision (pkcheck), never for an
+        # interactive prompt, so no authentication agent is needed.
+        run: |
+          set -eu
+          mkdir -p /run/dbus
+          dbus-daemon --system --fork
+          POLKITD=$(command -v polkitd || echo /usr/lib/polkit-1/polkitd)
+          "$POLKITD" --no-debug >/tmp/polkitd.log 2>&1 &
+          useradd --create-home appector-integration
+          sleep 5
+          tail -n 5 /tmp/polkitd.log || true
+
       - name: Exercise the real package, helper and apt cancellation
         env:
           APPECTOR_VM_INTEGRATION: "1"
+          APPECTOR_VM_POLKIT: "1"
           DEBIAN_FRONTEND: noninteractive
         run: |
           set +e

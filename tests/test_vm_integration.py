@@ -463,6 +463,9 @@ def _flatpak_repo(root: Path) -> Path:
     runtime = root / "runtime"
     app = root / "app"
     (runtime / "usr").mkdir(parents=True)
+    # flatpak treats a build directory as initialized only with both the
+    # metadata file and a files/ tree present.
+    (runtime / "files").mkdir()
     (runtime / "usr" / "runtime.txt").write_text("fixture runtime\n")
     (runtime / "metadata").write_text(f"[Runtime]\nname={FLATPAK_RUNTIME}\n")
     (app / "files").mkdir(parents=True)
