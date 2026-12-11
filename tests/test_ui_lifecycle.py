@@ -1749,6 +1749,57 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
         # The toggle stays on the window (signature pin).
         self.assertTrue(hasattr(type(self.window), "on_view_mode_toggled"))
 
+    def test_flow_region_lives_in_its_own_controller(self):
+        # A-01 seam 19: the CONCUR-1 flow helpers are owned by
+        # FlowController; the window keeps the four entry points the
+        # other controllers and tests reach (cross-module call sites)
+        # as delegates, and the coordinator observer reroutes to the
+        # controller.
+        from appector.ui.controllers.flow import FlowController
+
+        self.assertIsInstance(self.window.flow_ui, FlowController)
+        self.assertIs(self.window.flow_ui.window, self.window)
+
+        # The pinned delegates forward to the controller.
+        with patch.object(
+            self.window.flow_ui, "begin_flow", return_value="f"
+        ):
+            self.assertEqual(self.window.begin_flow("scan"), "f")
+
+        with patch.object(self.window.flow_ui, "_finish_flow") as real:
+            self.window._finish_flow("flow", "ok", 3)
+            real.assert_called_once_with("flow", "ok", 3)
+
+        with patch.object(self.window.flow_ui, "_release_flow") as real:
+            self.window._release_flow("flow")
+            real.assert_called_once_with("flow")
+
+        with patch.object(self.window.flow_ui, "_close_flow_dialog") as real:
+            self.window._close_flow_dialog(
+                "dialog", outcome="failed", message="m"
+            )
+            real.assert_called()
+            self.assertEqual(real.call_args.args[0], "dialog")
+            self.assertEqual(real.call_args.kwargs["outcome"], "failed")
+            self.assertEqual(real.call_args.kwargs["message"], "m")
+
+        # The observer left MainWindow (both init wiring and the
+        # restore-time call reroute to the controller).
+        self.assertFalse(hasattr(type(self.window), "_on_flow_changed"))
+        self.assertTrue(hasattr(self.window.flow_ui, "_on_flow_changed"))
+
+        # The four cross-module entry points stay window delegates.
+        for name in (
+            "begin_flow",
+            "_finish_flow",
+            "_release_flow",
+            "_close_flow_dialog",
+        ):
+            self.assertTrue(
+                hasattr(type(self.window), name),
+                f"MainWindow lost the pinned {name}",
+            )
+
     @staticmethod
     def _report(dialog):
         buffer_ = dialog._buffer
