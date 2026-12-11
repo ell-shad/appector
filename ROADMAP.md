@@ -378,11 +378,13 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       - dialog builders into `appector/ui/`;
       - MainWindow as **composition root** (layout + signal wiring only), target ≲1,200 lines.
       - Extract selection/filter/persisted-mark state into an owned state module (R2).
-      *Progress (2026-12-11): **seams 1-13 landed — maintenance, removal, updates, the
+      *Progress (2026-12-11): **seams 1-14 landed — maintenance, removal, updates, the
       whole install-files family (deb + flatpakref), flatpak installation, the
       install dialog, the list's filtering + sorting, the selection bookkeeping, the
-      mark lifecycle, the scope-filter region and the message-dialog builders are
-      extracted (eleven controller modules, thirteen seams).** Seam 1: the leftover-purge
+      mark lifecycle, the scope-filter region and the dialog builders (alerts,
+      about, shortcuts, export chooser — plus the shortcut tables relocated to
+      `appector/ui/shortcuts.py`) are extracted (eleven controller modules, one
+      data module, fourteen seams).** Seam 1: the leftover-purge
       workflow (preview scan → selection → simulation plan/consent → purge execution;
       nine methods) → `appector/ui/controllers/maintenance.py`
       (`MaintenanceController`; reaches the window only via `self.window`, owns its
@@ -473,8 +475,18 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       `patch.object(self.window, …)` them and every caller — twelve
       window-internal `show_message` calls plus nineteen controller call sites —
       goes through the window, so **zero call sites rerouted**; the only body
-      change is `dialog.present(self)` → `dialog.present(self.window)`.
-      `window.py` 6,344 → **3,201 lines** (−3,143); thirty-eight
+      change is `dialog.present(self)` → `dialog.present(self.window)`. Seam 14:
+      the remaining dialog builders — the about dialog, the shortcuts window and
+      the export file chooser + its response callback (four methods) → join
+      `DialogsController`, and the shortcut tables (`SHORTCUT_ACCELERATORS` /
+      `SHORTCUT_GROUPS` / `_SCOPE_ACTIONS`) → new `appector/ui/shortcuts.py` so
+      the controller builds the help without importing the window (window keeps
+      its two table imports for the accelerator registration); `window.py` keeps
+      `show_about_dialog` and `show_shortcuts_window` as one-line delegates
+      (both string-pinned by `add_window_action`) and reroutes the two pinned
+      export handlers straight to `self.dialogs` — `_export_installed_apps`
+      stays (pinned by `tests/test_safety.py`). `window.py` 6,344 → **3,000
+      lines** (−3,344); thirty-eight
       dead imports dropped along the way (the window no longer builds any
       `TaskProgressDialog`); the Flatpak functions import from `managers.flatpak`
       directly (A-03 direction); the shared `_shorten_text` helper stays.
@@ -483,10 +495,12 @@ follows them. Pair every extraction with tests first — one seam per change, AD
       `_install_workflow` families in `tests/test_ui_lifecycle.py` re-pointed at
       their controller modules, new GUI cases for the flatpakref app-id batch, the
       flatpak source install, the install-dialog, filtering, selection, marks,
-      scope and dialogs controllers, plus delegate/ownership cases for removal,
-      updates and file-install. **Not visually verified** (headless env;
-      executed under Xvfb). Next seams: the remaining dialog builders →
-      `appector/ui/`, then the scanning / column-view regions.*
+      scope and dialogs controllers (including the remaining about/shortcuts/
+      export builders), plus delegate/ownership cases for removal, updates and
+      file-install. **Not visually verified** (headless env;
+      executed under Xvfb). Next seams: the scanning / column-view regions, then
+      the context-menu builders; the composition-root pass (layout + signal
+      wiring only, ≲1,200 lines) follows.*
 - [ ] **ASYNC-1** — one background primitive (single `run_in_thread(cb)` posting via
       `GLib.idle_add`; ban bare `threading.Thread` in UI code) + one result type
       `OpResult { status: ok|failed|cancelled|drift, message, details, exit_code }` +

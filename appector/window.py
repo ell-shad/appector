@@ -44,71 +44,7 @@ from .residual import (
     prune_old_purge_backups,
 )
 from .residual import RESIDUAL_PURGE_BACKUP_KEEP, backup_root_dir
-
-
-# Single source of truth for keyboard shortcuts. The accelerators registered
-# with the application and the shortcuts window are both generated from this
-# table, so the help can never drift from the real bindings.
-SHORTCUT_ACCELERATORS = (
-    # (action name, accelerators)
-    ("win.toggle-search", ["<Ctrl>f"]),
-    ("win.refresh", ["<Ctrl>r"]),
-    ("win.install", ["<Ctrl>o"]),
-    ("win.cleanup-residuals", ["<Ctrl><Shift>k"]),
-    ("win.show-log", ["<Ctrl>l"]),
-    ("win.check-updates", ["<Ctrl>u"]),
-    ("win.check-appector-updates", ["<Ctrl><Shift>u"]),
-    ("win.export-app-list", ["<Ctrl><Shift>e"]),
-    ("win.export-app-list-json", ["<Ctrl><Shift>j"]),
-    ("win.shortcuts", ["<Ctrl>question"]),
-    ("win.mark-all", ["<Ctrl>a"]),
-    ("win.clear-marks", ["<Ctrl><Shift>a"]),
-    # U5: a bare Delete hijacked the Delete key inside text entries, and
-    # <Ctrl>a overrode select-all. Ctrl+Delete cannot clash, and the two
-    # handlers additionally refuse to run while an editable has focus.
-    ("win.remove-marked", ["<Ctrl>Delete"]),
-)
-
-# Grouped for the shortcuts window, in the order the groups are shown.
-SHORTCUT_GROUPS = (
-    (
-        "General",
-        (
-            ("Search apps", "win.toggle-search"),
-            ("Refresh installed app list", "win.refresh"),
-            ("Install apps", "win.install"),
-            ("Cleanup and residuals", "win.cleanup-residuals"),
-            ("Activity Log", "win.show-log"),
-            ("Check for installed app updates", "win.check-updates"),
-            ("Check for Appector updates", "win.check-appector-updates"),
-            ("Export installed app list as CSV", "win.export-app-list"),
-            ("Export installed app list as JSON", "win.export-app-list-json"),
-            ("Keyboard shortcuts", "win.shortcuts"),
-        ),
-    ),
-    (
-        "Sidebar scope",
-        (
-            ("All items", "win.scope-all"),
-            ("Applications only", "win.scope-apps"),
-            ("System items only", "win.scope-system"),
-        ),
-    ),
-    (
-        "Selection",
-        (
-            ("Mark all visible", "win.mark-all"),
-            ("Clear marks", "win.clear-marks"),
-            ("Remove marked", "win.remove-marked"),
-        ),
-    ),
-)
-
-_SCOPE_ACTIONS = {
-    "all": ("scope-all", "<Ctrl>1"),
-    "apps": ("scope-apps", "<Ctrl>2"),
-    "system": ("scope-system", "<Ctrl>3"),
-}
+from .ui.shortcuts import SHORTCUT_ACCELERATORS, _SCOPE_ACTIONS
 
 
 def _set_accessible_label(widget, label):
@@ -1087,68 +1023,10 @@ class MainWindow(Adw.ApplicationWindow):
         self.updates.on_check_updates_clicked(button)
 
     def on_export_app_list_clicked(self, button=None):
-        self._show_export_app_list_dialog("csv")
+        self.dialogs._show_export_app_list_dialog("csv")
 
     def on_export_app_list_json_clicked(self, button=None):
-        self._show_export_app_list_dialog("json")
-
-    def _show_export_app_list_dialog(self, file_format):
-        initial_name = f"installed-apps.{file_format}"
-        if hasattr(Gtk, "FileDialog"):
-            file_dialog = Gtk.FileDialog.new()
-            file_dialog.set_title(
-                f"Export installed app list as {file_format.upper()}"
-            )
-            file_dialog.set_initial_name(initial_name)
-
-            def on_saved(dialog, result):
-                try:
-                    file = dialog.save_finish(result)
-                    path = file.get_path() if file else None
-                    if path:
-                        self._export_installed_apps(path, file_format)
-                except GLib.Error as error:
-                    # U6: DISMISSED/CANCELLED is the user closing the
-                    # chooser — not a failure to report.
-                    if error.domain == "gtk-dialog-error-quark" and error.code in (
-                        0,  # Gtk.DialogError.DISMISSED
-                        1,  # Gtk.DialogError.CANCELLED
-                    ):
-                        return
-                    self.show_message("Export failed", str(error),
-                                      Gtk.MessageType.ERROR)
-                except Exception as error:
-                    self.show_message(
-                        "Export failed",
-                        str(error),
-                        Gtk.MessageType.ERROR,
-                    )
-
-            file_dialog.save(self, None, on_saved)
-            return
-
-        chooser = Gtk.FileChooserNative.new(
-            f"Export installed app list as {file_format.upper()}",
-            self,
-            Gtk.FileChooserAction.SAVE,
-            "Export",
-            "Cancel",
-        )
-        chooser.set_current_name(initial_name)
-        chooser.connect(
-            "response",
-            self.on_export_app_list_chooser_response,
-            file_format,
-        )
-        chooser.show()
-
-    def on_export_app_list_chooser_response(self, chooser, response, file_format):
-        if response == Gtk.ResponseType.ACCEPT:
-            file = chooser.get_file()
-            path = file.get_path() if file else None
-            if path:
-                self._export_installed_apps(path, file_format)
-        chooser.destroy()
+        self.dialogs._show_export_app_list_dialog("json")
 
     def _export_installed_apps(self, path, file_format="csv"):
         """Export the installed app list via the shared exporter (S10).
@@ -1464,30 +1342,8 @@ class MainWindow(Adw.ApplicationWindow):
 
 
     def show_about_dialog(self):
-        if hasattr(Adw, "AboutWindow"):
-            about = Adw.AboutWindow(
-                transient_for=self,
-                application_name="Appector",
-                version=__version__,
-                developer_name="Elshad Guliyev",
-                copyright="© 2026 Elshad Guliyev",
-                application_icon="com.appector.appector",
-                website="https://github.com/ell-shad/appector",
-            )
-            about.set_license_type(Gtk.License.GPL_3_0)
-            about.present()
-        else:
-            about = Gtk.AboutDialog(
-                transient_for=self,
-                modal=True,
-            )
-            about.set_program_name("Appector")
-            about.set_version(__version__)
-            about.set_comments("Unified installed app inventory")
-            about.set_website("https://github.com/ell-shad/appector")
-            about.set_logo_icon_name("com.appector.appector")
-            about.set_license_type(Gtk.License.GPL_3_0)
-            about.present()
+        """A-01: the about builder lives in the controller."""
+        return self.dialogs.show_about_dialog()
 
     def on_check_appector_updates(self):
         # CONCUR-1: the check is a flow like any other; the button goes
@@ -1584,65 +1440,8 @@ class MainWindow(Adw.ApplicationWindow):
         return False
 
     def show_shortcuts_window(self):
-        """Build the shortcuts window from the shared shortcut table.
-
-        Generating this from SHORTCUT_GROUPS keeps the help in step with the
-        accelerators actually registered with the application.
-        """
-        accels = dict(SHORTCUT_ACCELERATORS)
-        for _scope, (action_name, accelerator) in _SCOPE_ACTIONS.items():
-            accels[f"win.{action_name}"] = [accelerator]
-
-        def escape(text):
-            return (
-                text.replace("&", "&amp;")
-                .replace("<", "&lt;")
-                .replace(">", "&gt;")
-            )
-
-        groups = []
-        for group_title, entries in SHORTCUT_GROUPS:
-            children = []
-            for label, action_name in entries:
-                accelerator = " ".join(accels.get(action_name, []))
-                children.append(
-                    "      <child>\n"
-                    '        <object class="GtkShortcutsShortcut">\n'
-                    f'          <property name="title">{escape(label)}</property>\n'
-                    f'          <property name="accelerator">'
-                    f"{escape(accelerator)}</property>\n"
-                    "        </object>\n"
-                    "      </child>\n"
-                )
-            groups.append(
-                "    <child>\n"
-                '      <object class="GtkShortcutsGroup">\n'
-                f'        <property name="title">{escape(group_title)}</property>\n'
-                + "".join(children)
-                + "      </object>\n"
-                "    </child>\n"
-            )
-
-        ui = (
-            "<interface>\n"
-            '  <object class="GtkShortcutsWindow" id="shortcuts">\n'
-            '    <property name="modal">1</property>\n'
-            "    <child>\n"
-            '      <object class="GtkShortcutsSection">\n'
-            '        <property name="section-name">shortcuts</property>\n'
-            + "".join(groups)
-            + "      </object>\n"
-            "    </child>\n"
-            "  </object>\n"
-            "</interface>\n"
-        )
-
-        builder = Gtk.Builder.new_from_string(ui, -1)
-        win = builder.get_object("shortcuts")
-
-        if win:
-            win.set_transient_for(self)
-            win.present()
+        """A-01: the shortcuts builder lives in the controller."""
+        return self.dialogs.show_shortcuts_window()
 
     def _build_sidebar(self):
         sidebar_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
