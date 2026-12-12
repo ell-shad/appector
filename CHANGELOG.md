@@ -10,7 +10,7 @@ published as a GitHub pre-release, which GitHub excludes from
 `/releases/latest`; Appector's in-app update check reads that endpoint and
 therefore cannot see pre-releases.
 
-## [Unreleased]
+## [0.4.2] - 2026-12-12
 
 ### Fixed
 
