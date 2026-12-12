@@ -17,7 +17,7 @@ installed-application lists.
 ## Supported versions
 
 Appector publishes full releases only; the newest published release is
-**v0.4.1**. Security fixes target that latest release, and older releases are
+**v0.4.2**. Security fixes target that latest release, and older releases are
 not maintained. Upgrade through the APT repository (or install the newest
 `.deb`) and re-check the problem there before reporting an issue that may
 already be fixed.
