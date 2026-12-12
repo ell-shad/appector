@@ -108,6 +108,71 @@ class ValidationTests(unittest.TestCase):
         with self.assertRaises(RequestError):
             validate_request(request)
 
+    def test_client_autoremove_plan_passes_helper_validation(self):
+        """Regression (0.4.2): the client's real autoremove plan must validate.
+
+        `get_apt_autoremove_preview()` builds ``Plan(action="autoremove")``
+        while `validate_request()` demanded "apt-autoremove", so every
+        autoremove through the helper was refused with "Plan action does not
+        match autoremove." before anything ran. This test builds the plan with
+        the client's own preview function and serialises it with the client's
+        own payload builder, then sends it through the real validator.
+        """
+        from appector import actions
+
+        simulation = (
+            "Reading package lists...\n"
+            "The following packages will be REMOVED:\n"
+            "  leaf-a leaf-b\n"
+            "Remv leaf-a [1.0-1]\n"
+            "Remv leaf-b [2.0-1]\n"
+            "0 upgraded, 0 newly installed, 2 to remove\n"
+        )
+        with patch.object(
+            actions, "_run_command_raw", return_value=(0, simulation)
+        ):
+            success, packages, _space, _raw, plan = (
+                actions.get_apt_autoremove_preview()
+            )
+        self.assertTrue(success)
+        self.assertEqual(packages, ["leaf-a", "leaf-b"])
+        self.assertEqual(plan.action, "autoremove")
+
+        # Exactly what helper_client.run_helper() puts on the wire.
+        request = {
+            "version": 1,
+            "action": "apt-autoremove",
+            "nonce": _nonce(),
+            "plan": helper_client._plan_payload(plan),
+            "plan_hash": plan.plan_hash,
+        }
+        normalized = validate_request(request)
+        self.assertEqual(normalized["action"], "apt-autoremove")
+        self.assertEqual(normalized["plan"].action, "autoremove")
+        self.assertEqual(
+            normalized["plan"].removed_preview, ["leaf-a", "leaf-b"]
+        )
+
+    def test_autoremove_plan_accepts_only_the_transaction_kind_name(self):
+        """One name everywhere: the helper action id is not a plan action."""
+        plan = _plan(action="autoremove", package_ids=(), removed=("leaf-a",))
+        request = {
+            "version": 1,
+            "action": "apt-autoremove",
+            "nonce": _nonce(),
+            "plan": helper_client._plan_payload(plan),
+            "plan_hash": plan.plan_hash,
+        }
+        validate_request(request)
+
+        mismatched = Plan(
+            action="apt-autoremove", package_ids=[], removed_preview=["leaf-a"]
+        )
+        request["plan"] = helper_client._plan_payload(mismatched)
+        request["plan_hash"] = mismatched.plan_hash
+        with self.assertRaises(RequestError):
+            validate_request(request)
+
     def test_purge_flag_must_be_bool(self):
         normalized = validate_request(_request(purge=True))
         self.assertTrue(normalized["purge"])

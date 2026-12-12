@@ -177,13 +177,21 @@ jobs:
       - name: Configure GitHub Pages
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d
 
+      # A re-run of this job uploads a second artifact under the same name,
+      # and deploy-pages refuses to pick between duplicates — that is exactly
+      # how the refresh failed in issue #86. Naming the artifact after the
+      # attempt gives every attempt exactly one artifact to deploy; the Pages
+      # API only ever receives the resolved artifact id, never the name.
       - name: Upload the repository as a Pages artifact
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9
         with:
           path: apt-repo
+          name: github-pages-${{ github.run_attempt }}
 
       - name: Publish to GitHub Pages
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
 
   refresh:
     # Re-signs the metadata of the already published repository, so the
@@ -282,15 +290,21 @@ jobs:
         if: steps.published.outputs.exists == '1'
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d
 
+      # Same attempt-scoped naming as the publish job: a re-run after this
+      # upload would otherwise leave two artifacts called "github-pages" in
+      # one run and deploy-pages would refuse to choose (issue #86).
       - name: Upload the repository as a Pages artifact
         if: steps.published.outputs.exists == '1'
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9
         with:
           path: apt-repo
+          name: github-pages-${{ github.run_attempt }}
 
       - name: Publish to GitHub Pages
         if: steps.published.outputs.exists == '1'
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
 
       - name: Report a failed refresh
         # Nothing else would tell anyone: a red run in the Actions tab is not
