@@ -10,6 +10,23 @@ published as a GitHub pre-release, which GitHub excludes from
 `/releases/latest`; Appector's in-app update check reads that endpoint and
 therefore cannot see pre-releases.
 
+## [Unreleased]
+
+### Fixed
+
+- Autoremove always failed with "Plan action does not match autoremove." when run
+  through the privileged helper. The preview built the plan as
+  `Plan(action="autoremove")` while `validate_request` demanded the helper action
+  id `apt-autoremove`, so every autoremove request was refused before it could
+  run. The helper now checks the transaction kind — the name the plan checks on
+  both sides of the protocol already use — and a regression test sends the
+  client's real preview plan through the real validation.
+- The scheduled APT repository refresh failed when its job was re-run: the first
+  attempt's `github-pages` artifact was still attached to the run, so
+  `deploy-pages` refused to choose between the two and the rebuilt metadata never
+  reached GitHub Pages (issue #86). The Pages artifact is now named after the run
+  attempt, which gives every attempt exactly one artifact to deploy.
+
 ## [0.4.1] - 2026-12-11
 
 ### Fixed

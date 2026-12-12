@@ -228,8 +228,14 @@ def validate_request(request):
         )
 
     if action == "apt-autoremove":
+        # The plan names the transaction *kind* — "autoremove", in the same
+        # family as "remove", "purge" and "batch-remove" — while
+        # "apt-autoremove" is the helper action that runs it. Both
+        # plans.check_apt_removal_plan (client and root side) key on the
+        # transaction kind, so demanding the helper action name here made
+        # every autoremove request fail validation before it could run.
         _require(
-            normalized["plan"].action == "apt-autoremove",
+            normalized["plan"].action == "autoremove",
             "Plan action does not match autoremove.",
         )
 
