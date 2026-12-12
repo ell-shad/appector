@@ -10,6 +10,16 @@ published as a GitHub pre-release, which GitHub excludes from
 `/releases/latest`; Appector's in-app update check reads that endpoint and
 therefore cannot see pre-releases.
 
+## [Unreleased]
+
+### Fixed
+
+- The APT repository publish job could race the release workflow on a tag push
+  and fail with HTTP 404 while downloading the release assets — the first
+  v0.4.2 publish attempt gave up 37 seconds before the assets appeared. The
+  download now waits for the release's `.deb` and `SHA256SUMS` (bounded at 10
+  minutes) before the checksum verification decides whether to publish.
+
 ## [0.4.2] - 2026-12-12
 
 ### Fixed

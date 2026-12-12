@@ -121,9 +121,31 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
+          # The tag push starts this workflow and the release workflow at the
+          # same moment, and the assets only exist once that build's publish
+          # job has run. Downloading earlier fails with a 404 — the failure
+          # that stopped the first v0.4.2 publish attempt, which gave up 37
+          # seconds before the assets appeared. Wait for them instead: bounded,
+          # so a release that never appears fails the run rather than hanging
+          # it, and the checksum check below still decides whether what arrived
+          # is fit to publish.
           mkdir -p dist
-          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --pattern '*.deb' --pattern 'SHA256SUMS' --dir dist
+          attempt=1
+          while :; do
+            rm -f dist/*.deb dist/SHA256SUMS
+            gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --pattern '*.deb' --pattern 'SHA256SUMS' --dir dist || true
+            if [ -f dist/SHA256SUMS ] && ls dist/*.deb >/dev/null 2>&1; then
+              break
+            fi
+            if [ "$attempt" -ge 60 ]; then
+              echo "::error::Assets for release $GITHUB_REF_NAME were not available after 10 minutes; nothing was published."
+              exit 1
+            fi
+            echo "Release assets not complete yet (attempt $attempt/60); retrying in 10s."
+            attempt=$((attempt + 1))
+            sleep 10
+          done
           # The downloaded asset carries its own checksum manifest from the
           # release job; verify the artifact before publishing it further.
           ( cd dist && sha256sum --check SHA256SUMS )
