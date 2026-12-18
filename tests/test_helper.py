@@ -510,7 +510,7 @@ class ProcessRequestTests(unittest.TestCase):
                 with (
                     patch("appector.helper.shutil.which",
                           return_value="/usr/bin/apt-get"),
-                    patch("appector.helper._simulate_apt") as simulate,
+                    patch("appector.helper._simulate_apt"),
                     patch("appector.helper._run_streaming") as run,
                     patch("appector.residual._backup_residual_conffiles") as backup,
                 ):
