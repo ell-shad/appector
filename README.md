@@ -296,7 +296,20 @@ live in **Settings…** in the main menu and can be changed at any time:
 - **Check for installed app updates** runs the same availability check as
   **Check for installed app updates…** — silently, and never prompting for
   authentication. The result is shown as a banner you open when you choose
-  to; nothing is updated without your confirmation.
+  to; nothing is updated without your confirmation. Details:
+  - the first check runs only after the first scan has finished, at most
+    once per interval, with a small random delay, never on a metered
+    connection, and never while another operation is running;
+  - the banner offers **Review**, which re-runs the interactive check so
+    the report you act on is always fresh, and rows found to have an
+    update are badged with **Update available** — the **Has updates**
+    filter chip narrows the list to them;
+  - if one package source fails, the remaining results are still shown
+    and marked partial with the time of the last successful check;
+  - AppImage and manually installed apps are **not** covered by this
+    check — update them from their own source;
+  - **Refresh package sources…** (same menu) is a separate action: it is
+    the only step that can ask for authentication.
 - **Check for Appector updates** requests the same GitHub release metadata as
   the manual action and offers the newer version in the app.
 

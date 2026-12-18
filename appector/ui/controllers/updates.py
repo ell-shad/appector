@@ -20,7 +20,11 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Adw, Gio, GLib, Gtk
 
-from ...actions import check_available_updates, execute_available_updates
+from ...actions import (
+    _refresh_apt_lists,
+    check_available_updates,
+    execute_available_updates,
+)
 from ...updater import check_for_update
 from ... import __version__
 from ..progress_dialog import TaskProgressDialog
@@ -35,6 +39,87 @@ class UpdatesController:
         # The running update installation's cancel token: a fresh one is
         # created each time the user confirms the results dialog.
         self._updates_cancel = None
+
+    # -- background check presentation (phase 2) ------------------------
+
+    def show_updates_banner(self, count, sources=()):
+        """Surface a background check's result without hijacking the UI.
+
+        The banner is informational only: Review re-runs the interactive
+        check, so the report the user acts on is always fresh and always
+        consented to (R1 §7.3 step 3). ``sources`` is the structured
+        per-source list from the report; it only names the managers in
+        the title.
+        """
+        banner = getattr(self.window, "updates_banner", None)
+        if banner is None:
+            return
+        if not count:
+            banner.set_revealed(False)
+            return
+        managers = sorted({
+            str(item.get("source", "")).split(" ")[0]
+            for item in sources
+            if isinstance(item, dict) and item.get("count") and item.get("source")
+        })
+        suffix = f" ({', '.join(managers)})" if managers else ""
+        banner.set_title(
+            f"{count} update{'s' if count != 1 else ''} available{suffix}."
+        )
+        banner.set_button_label("Review")
+        banner.set_revealed(True)
+
+    def on_updates_banner_clicked(self, *_args):
+        """Review = re-run the interactive check (freshness + consent)."""
+        self.on_check_updates_clicked()
+
+    def on_refresh_package_sources(self, button=None):
+        """Refresh the APT package lists as its own action (R4 §5.1 step 7).
+
+        Separate from the check on purpose: this is the one privileged,
+        explicitly consented step — the polkit prompt names ``apt-update``
+        — while the check itself never asks for root.
+        """
+        flow = self.window.begin_flow("package list refresh")
+        if flow is None:
+            return
+        dialog = TaskProgressDialog(self.window, "Refreshing package sources")
+        self.window.coordinator.attach_dialog(dialog)
+        dialog.present(self.window)
+        dialog.set_status("Refreshing the APT package lists…")
+        run_async(
+            lambda: self._refresh_sources_worker(flow, dialog),
+            on_error=lambda error: self.window._worker_failed(
+                "package list refresh", error
+            ),
+            name="refresh-package-sources",
+        )
+
+    def _refresh_sources_worker(self, flow, dialog):
+        refreshed, note = _refresh_apt_lists()
+        GLib.idle_add(
+            self._refresh_sources_finished, flow, dialog, refreshed, note
+        )
+
+    def _refresh_sources_finished(self, flow, dialog, refreshed, note):
+        self.window._finish_flow(flow, "ok" if refreshed else "failed")
+        self.window._close_flow_dialog(
+            dialog, "ok" if refreshed else "failed", flow=flow
+        )
+        self.window._release_flow(flow)
+        if refreshed:
+            self.window.show_toast("Package sources refreshed.")
+        else:
+            self.window.show_message(
+                "Package sources not refreshed",
+                note
+                or (
+                    "The APT package lists could not be refreshed. "
+                    "Check your network connection and try again."
+                ),
+                Gtk.MessageType.WARNING,
+            )
+        return GLib.SOURCE_REMOVE
 
 
     def on_check_updates_clicked(self, button=None):
@@ -68,6 +153,10 @@ class UpdatesController:
         self.window._finish_flow(flow, "ok" if success else "failed")
         self.window._close_flow_dialog(dialog, "ok" if success else "failed", flow=flow)
         self.window._release_flow(flow)
+        # Phase 2: an interactive check is a fresh check too — the count,
+        # the status model and the background banner follow the report the
+        # user is about to read (no toast: the dialog already says it).
+        self.window.auto_updates.apply_report(success, message)
         update_items = message.get("updates", [])
         dialog = Gtk.Dialog(
             transient_for=self.window,
@@ -181,6 +270,17 @@ class UpdatesController:
             error_label.set_wrap(True)
             error_label.add_css_class("error")
             results_box.append(error_label)
+
+        # Phase 2 (R4 §5.1 step 8): say what the check does *not* cover.
+        # AppImage and manually installed apps have no package-manager
+        # update channel, so silence from them must not read as "current".
+        notes = message.setdefault("notes", [])
+        honesty = (
+            "AppImage and manually installed apps are not covered by "
+            "this check; update them from their own source."
+        )
+        if honesty not in notes:
+            notes.append(honesty)
 
         for note in message.get("notes", []):
             note_label = Gtk.Label(label=note)

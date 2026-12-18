@@ -34,6 +34,20 @@ SETTINGS_FILE_NAME = "settings.json"
 # than falling back to the defaults this build knows how to honour.
 SCHEMA = 1
 
+# The background check's lifecycle, persisted so the badge and the
+# "last checked" line survive a restart (roadmap phase 2, R4 §5.1 step 4).
+UPDATE_STATUSES = (
+    "not_checked",  # no background check has run yet
+    "checking",  # a run is in flight
+    "up_to_date",  # last run succeeded with no updates
+    "updates_available",  # last run succeeded and found updates
+    "partial",  # some sources answered, some failed or were skipped
+    "failed",  # no source answered
+)
+
+# Per-source statuses inside ``app_update_sources``.
+SOURCE_STATUSES = ("ok", "error", "skipped", "missing")
+
 DEFAULTS = {
     "schema": SCHEMA,
     "auto_check_app_updates": False,  # installed apps, silent (opt-in)
@@ -44,6 +58,12 @@ DEFAULTS = {
     "last_self_update_check": 0.0,
     "available_self_update": None,  # {"version": ..., "url": ...} cache
     "pending_app_updates": 0,  # count shown in the subtitle
+    # Background-check status model (phase 2).
+    "app_update_status": "not_checked",
+    "app_update_last_checked_at": 0.0,
+    "app_update_last_success_at": 0.0,
+    "app_update_ids": [],  # last seen "manager:id" set (change detection)
+    "app_update_sources": [],  # [{"source", "count", "status"}, …]
 }
 
 
@@ -72,6 +92,33 @@ def _is_count(value):
     return type(value) is int and 0 <= value <= 10**6
 
 
+def _is_status(value):
+    return type(value) is str and value in UPDATE_STATUSES
+
+
+def _is_id_list(value):
+    """The last seen update ids: bounded, all strings, JSON-safe."""
+    if type(value) is not list or len(value) > 5000:
+        return False
+    return all(type(item) is str and len(item) <= 512 for item in value)
+
+
+def _is_source_results(value):
+    """Per-source results: bounded, exact shape, known statuses."""
+    if type(value) is not list or len(value) > 32:
+        return False
+    for item in value:
+        if type(item) is not dict or set(item) != {"source", "count", "status"}:
+            return False
+        if type(item["source"]) is not str or len(item["source"]) > 100:
+            return False
+        if type(item["count"]) is not int or not 0 <= item["count"] <= 10**6:
+            return False
+        if item["status"] not in SOURCE_STATUSES:
+            return False
+    return True
+
+
 # Which values each setting may take. Anything else is dropped with the
 # default kept (or, for an unrecognised schema, the whole file is ignored).
 _VALIDATORS = {
@@ -84,6 +131,11 @@ _VALIDATORS = {
     "last_self_update_check": _is_timestamp,
     "available_self_update": _is_update_cache,
     "pending_app_updates": _is_count,
+    "app_update_status": _is_status,
+    "app_update_last_checked_at": _is_timestamp,
+    "app_update_last_success_at": _is_timestamp,
+    "app_update_ids": _is_id_list,
+    "app_update_sources": _is_source_results,
 }
 
 

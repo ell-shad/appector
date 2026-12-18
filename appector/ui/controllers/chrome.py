@@ -53,6 +53,13 @@ class ChromeController:
         .manager-appimage { background-color: rgba(38, 162, 105, 0.15); }
         .manager-manual { background-color: rgba(145, 65, 172, 0.15); }
         .manager-leftover { background-color: rgba(119, 118, 123, 0.15); }
+        .update-badge {
+            font-size: 0.8em;
+            font-weight: bold;
+            border-radius: 6px;
+            padding: 1px 6px;
+            background-color: rgba(52, 120, 246, 0.18);
+        }
         .app-grid-card {
             border-radius: 12px;
             padding: 2px;
@@ -160,6 +167,7 @@ class ChromeController:
 
         add_window_action("show-log", "on_show_log_clicked")
         add_window_action("refresh", "on_reload_clicked")
+        add_window_action("refresh-apt-lists", "on_refresh_package_sources")
 
         add_window_action("mark-all", "mark_all_visible")
         add_window_action("clear-marks", "clear_all_marks")
@@ -273,6 +281,20 @@ class ChromeController:
         )
         self.window.duplicates_only_toggle.connect("toggled", self.window.filtering.on_duplicates_only_toggled)
         filter_box.append(self.window.duplicates_only_toggle)
+
+        # Phase 2 (R2 step 5): "Has updates" narrows the list to what the
+        # last update check flagged. It is insensitive until a check has
+        # produced update ids, so an empty selection can never be a
+        # confusing dead end on first run.
+        self.window.updates_only_toggle = Gtk.ToggleButton(label="Has updates")
+        self.window.updates_only_toggle.set_tooltip_text(
+            "Show only apps whose last update check found an update"
+        )
+        self.window.updates_only_toggle.set_sensitive(False)
+        self.window.updates_only_toggle.connect(
+            "toggled", self.window.filtering.on_updates_only_toggled
+        )
+        filter_box.append(self.window.updates_only_toggle)
 
         # One scope selector replaces the previous pair of independent
         # "Show system items" / "System items only" toggles, which could be

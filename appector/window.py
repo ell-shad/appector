@@ -27,6 +27,7 @@ from .ui.controllers.grid_view import GridViewController
 from .ui.controllers.flow import FlowController
 from .ui.controllers.empty_state import EmptyStateController
 from .ui.controllers.chrome import ChromeController
+from .ui.controllers.auto_updates import AutoUpdateController
 from .flow import FlowCoordinator
 from ._proc import state_dir
 from .ui.a11y import _set_accessible_label
@@ -70,6 +71,10 @@ class MainWindow(Adw.ApplicationWindow):
         self.search_text = ""
         self.marked_only = False
         self.duplicates_only = False
+        # Phase 2 (R2 step 5): "Has updates" filter + the id set from the
+        # last check, published by AutoUpdateController.apply_report.
+        self.updates_only = False
+        self.update_ids = set()
         self.scope = "all"
         self.show_installed_column = False
         # Scope-derived visibility flags, kept in sync by
@@ -238,6 +243,9 @@ class MainWindow(Adw.ApplicationWindow):
         updates_section = Gio.Menu()
         updates_section.append("Installed app updates…", "win.check-updates")
         updates_section.append("Appector updates…", "win.check-appector-updates")
+        updates_section.append(
+            "Refresh package sources…", "win.refresh-apt-lists"
+        )
         primary_menu_model.append_section("Updates", updates_section)
 
         # Export: CSV and JSON share a parent instead of two loose items.
@@ -484,9 +492,23 @@ class MainWindow(Adw.ApplicationWindow):
             "button-clicked", self.scanning.on_scan_banner_details
         )
 
+        # Phase 2: the background update check's result sits below the
+        # scan banner, so a scan problem never hides an update offer.
+        # The controller is built with the banner it drives, and restores
+        # the persisted count from the previous run (badge survives a
+        # restart, R4 §5.1 step 8).
+        self.updates_banner = Adw.Banner()
+        self.updates_banner.set_button_label("Review")
+        self.updates_banner.connect(
+            "button-clicked", self.updates.on_updates_banner_clicked
+        )
+        self.auto_updates = AutoUpdateController(self)
+        self.auto_updates.restore()
+
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         outer.append(header)
         outer.append(self.scan_banner)
+        outer.append(self.updates_banner)
         outer.append(content)
         outer.set_hexpand(True)
         outer.set_vexpand(True)
@@ -658,12 +680,15 @@ class MainWindow(Adw.ApplicationWindow):
         """Refresh whatever derives from the settings after a write.
 
         The dialog has already persisted the new values, so this is only
-        about the UI: phase 2 parks the background-schedule re-arm here
-        (a check interval or a toggle changed, so the pending timeout is
-        recomputed) together with the update banner refresh. Nothing reads
-        the settings yet, so today there is nothing to refresh.
+        about the UI: an interval or toggle change re-arms the background
+        check now instead of waiting for the next scan (phase 2), and the
+        banner refresh rides on the same hook.
         """
-        return None
+        self.auto_updates.schedule()
+
+    def on_refresh_package_sources(self):
+        """A-01/phase 2: the privileged list refresh lives in updates."""
+        return self.updates.on_refresh_package_sources()
 
     def check_update_opt_in(self):
         """The one-time first-run prompt for the auto-check toggles (§9.1).

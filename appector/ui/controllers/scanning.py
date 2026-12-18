@@ -138,6 +138,10 @@ class ScanningController:
         self.window.reload_button.set_sensitive(True)
         self._update_scan_banner()
         self.window.filtering.refresh_manager_chip_counts()
+        # Phase 2: the first completed scan is what arms the background
+        # update check — never at startup-block, and later scans must not
+        # postpone a check that is already due (the controller decides).
+        self.window.auto_updates.on_scan_complete()
         if flow is not None:
             self.window._release_flow(flow)
         return False

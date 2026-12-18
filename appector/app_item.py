@@ -18,6 +18,12 @@ class AppItem(GObject.Object):
     marked = GObject.Property(type=bool, default=False)
     marked_label = GObject.Property(type=str, default="")
 
+    # Phase 2 (R2 step 5): the last background/interactive update check
+    # found an update for this (manager, package_id). A GObject property
+    # — not a plain attribute — so the row badges re-render the moment
+    # the id set changes, without rebinding the whole list.
+    has_update = GObject.Property(type=bool, default=False)
+
     icon = GObject.Property(type=str, default="")
     is_gui_app = GObject.Property(type=bool, default=True)
     exec_name = GObject.Property(type=str, default="")
