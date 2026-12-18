@@ -241,6 +241,10 @@ class MainWindowLifecycleTests(unittest.TestCase):
         self.assertEqual(self._ui_state()["view_mode"], "grid")
 
     def test_closing_saves_the_ui_state_and_allows_the_close(self):
+        # The startup scan holds the gate as a flow, so a close is
+        # intercepted (P2/R4 §3.4); finish it first — an idle window must
+        # still save state and close.
+        self.window.populate_apps([], [], flow=self.window.coordinator.flow)
         self.window.grid_view_button.set_active(True)
 
         self.assertFalse(self.window.on_close_request())

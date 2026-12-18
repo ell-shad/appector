@@ -29,6 +29,7 @@ from .ui.controllers.chrome import ChromeController
 from .flow import FlowCoordinator
 from ._proc import state_dir
 from .ui.a11y import _set_accessible_label
+from .ui.shutdown import ShutdownCoordinator
 from .ui.ui_state import UiState
 
 
@@ -111,6 +112,8 @@ class MainWindow(Adw.ApplicationWindow):
         # The coordinator owns the operation controls: every window
         # attached to this app's gate dims them here, not per handler.
         self.coordinator.observe(self.flow_ui._on_flow_changed)
+        # P2/R4 §3.4: one place decides close/quit while a flow runs.
+        self.shutdown = ShutdownCoordinator(self)
         # A-01: workflows leave window.py one controller at a time; the
         # leftover purge was the first seam (it owns its pending keys).
         self.maintenance = MaintenanceController(self)
@@ -508,6 +511,11 @@ class MainWindow(Adw.ApplicationWindow):
         return self.ui_state.apply_window_size_on_map()
 
     def on_close_request(self, *args):
+        # P2/R4 §3.4: while an operation holds the gate, the shutdown
+        # coordinator owns the decision (keep open / cancel and exit) and
+        # the close is blocked until it finishes the shutdown itself.
+        if self.shutdown.handle_close_request():
+            return True
         self.save_ui_state()
         return False
 

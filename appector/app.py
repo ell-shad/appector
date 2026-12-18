@@ -23,6 +23,18 @@ class AppectorApp(Adw.Application):
         self.add_action(quit_action)
 
     def _on_quit(self, *_args):
+        # P2/R4 §3.4: while an operation runs, the window's shutdown
+        # coordinator owns the decision (keep open / cancel and exit) and
+        # quits itself once the cancellation reached a terminal state.
+        window = self.window
+        if window is not None:
+            shutdown = getattr(window, "shutdown", None)
+            if shutdown is not None and shutdown.handle_quit() is True:
+                return
+            try:
+                window.save_ui_state()
+            except Exception:
+                pass
         self.quit()
 
     def hold_files_to_open(self, paths):
