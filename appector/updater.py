@@ -2,6 +2,7 @@ import json
 import logging
 import re
 import subprocess
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
@@ -15,6 +16,99 @@ RELEASE_REPOSITORY = "ell-shad/appector"
 LATEST_RELEASE_URL = (
     f"https://api.github.com/repos/{RELEASE_REPOSITORY}/releases/latest"
 )
+
+# The archive public key shipped inside the package (roadmap 5.1a), in
+# the binary format gpgv reads. It is the same key that signs the APT
+# repository metadata and (since 5.1a) SHA256SUMS on the release page,
+# so one rotation covers all three.
+ARCHIVE_KEYRING = "/usr/share/keyrings/appector-archive-keyring.gpg"
+
+# Outcomes of verify_checksum_signature.
+VERIFY_OK = "ok"  # signature valid under the shipped keyring
+VERIFY_FAILED = "failed"  # gpgv ran and the signature did not verify
+VERIFY_UNAVAILABLE = "unavailable"  # no gpgv / no keyring: manual fallback
+
+_RELEASE_PAGE_HINT = (
+    "Verify SHA256SUMS.asc manually on the release page instead: "
+    f"https://github.com/{RELEASE_REPOSITORY}/releases"
+)
+
+
+def verify_checksum_signature(sums_path, signature_path, keyring=ARCHIVE_KEYRING):
+    """Verify the detached signature over a checksum manifest with gpgv.
+
+    Returns ``(status, message)`` where status is one of the
+    ``VERIFY_*`` constants:
+
+    - ``VERIFY_OK``: gpgv confirmed the signature under the shipped
+      archive keyring.
+    - ``VERIFY_FAILED``: gpgv ran and the signature did **not** verify
+      (or verification itself broke) — fail closed, never install.
+    - ``VERIFY_UNAVAILABLE``: gpgv or the keyring is missing (a source
+      checkout, a stripped-down system). The caller falls back to the
+      release-page instructions in the message rather than pretending
+      the payload was verified (R2 §4.3 step 3, R1 SC-1).
+    """
+    if not Path(keyring).is_file():
+        return (
+            VERIFY_UNAVAILABLE,
+            "The Appector archive keyring is not installed, so the "
+            "checksum manifest cannot be verified automatically. "
+            + _RELEASE_PAGE_HINT,
+        )
+    try:
+        # Fixed argv; gpgv is resolved from PATH like every other tool
+        # the suite shells out to.
+        result = subprocess.run(
+            [
+                "gpgv",
+                "--keyring",
+                str(keyring),
+                str(signature_path),
+                str(sums_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except FileNotFoundError:
+        return (
+            VERIFY_UNAVAILABLE,
+            "gpgv is not installed, so the checksum manifest cannot be "
+            "verified automatically. " + _RELEASE_PAGE_HINT,
+        )
+    except subprocess.TimeoutExpired:
+        return (
+            VERIFY_FAILED,
+            "Verifying the checksum manifest's signature timed out; "
+            "nothing will be installed without a valid signature.",
+        )
+    except OSError as error:
+        return (
+            VERIFY_FAILED,
+            f"Could not run gpgv to verify the checksum manifest: {error}. "
+            "Nothing will be installed without a valid signature.",
+        )
+    if result.returncode != 0:
+        detail = next(
+            (
+                line.strip()
+                for line in (result.stderr or "").splitlines()
+                if line.strip()
+            ),
+            f"gpgv exited with status {result.returncode}",
+        )
+        return (
+            VERIFY_FAILED,
+            "The checksum manifest's signature did not verify: "
+            f"{detail}. Nothing will be installed without a valid signature.",
+        )
+    return (
+        VERIFY_OK,
+        "The checksum manifest's signature verified against the shipped "
+        "Appector archive keyring.",
+    )
 
 
 def _debian_version(version):

@@ -29,10 +29,34 @@ Releases are downloads, not a configured package source.
 
 ## Release integrity
 
-The release workflow attaches Debian packages and SHA-256 checksums to GitHub
-Releases and generates GitHub build-provenance attestations for the package.
-Attestations are not available until a release workflow succeeds. The
-checksums are not separately signed. Users can verify package provenance with
+The release workflow attaches Debian packages, `SHA256SUMS` and a detached
+signature `SHA256SUMS.asc` to GitHub Releases, and generates GitHub
+build-provenance attestations for the package. Attestations are not available
+until a release workflow succeeds.
+
+`SHA256SUMS.asc` is signed with the same archive key that signs the APT
+repository metadata (see below), inside the `public-release` environment —
+the signing key is only used after a reviewer approves the release, and a
+release whose checksums cannot be signed is not published. The package ships
+the matching public key at
+`/usr/share/keyrings/appector-archive-keyring.gpg`: `verify_checksum_signature()`
+in `appector/updater.py` checks the manifest with `gpgv` against that keyring
+before a downloaded update may be installed, and falls back to the
+release-page instructions when `gpgv` is unavailable rather than pretending a
+payload was verified. (The download-and-install flow that calls it lands with
+the rest of the self-update feature.)
+
+To verify manually:
+
+```sh
+gpgv --keyring /usr/share/keyrings/appector-archive-keyring.gpg \
+  SHA256SUMS.asc SHA256SUMS
+sha256sum --check SHA256SUMS --ignore-missing
+```
+
+(or `gpg --import apt/keys/appector-archive-keyring.asc && gpg --verify
+SHA256SUMS.asc SHA256SUMS` from a source checkout). Users can additionally
+verify package provenance with
 `gh attestation verify ./appector_<version>_all.deb --repo ell-shad/appector`.
 The in-app checker only opens a release page; it does not download or install
 package files.
@@ -53,7 +77,10 @@ and the signing secret.
 2. Commit the new public key to `apt/keys/appector-archive-keyring.asc`
    **alongside** the old one, and ship *both* in the published
    `appector-archive-keyring.asc` for at least one release cycle, so
-   existing users can roll forward without manual steps.
+   existing users can roll forward without manual steps. The packaged
+   `/usr/share/keyrings/appector-archive-keyring.gpg` is dearmored from
+   that same file at build time, so it follows automatically — as does
+   every `SHA256SUMS.asc`, which is signed with this key.
 3. Update the `APPECTOR_GPG_KEY`, `APPECTOR_GPG_KEY_ID` and
    `APPECTOR_GPG_PASSPHRASE` secrets.
 4. Publish the next release; verify the published metadata verifies under

@@ -338,7 +338,18 @@ full release. Only full releases appear on `/releases/latest`, so a version
 meant to be offered by the in-app update check must not be marked
 `Prerelease`.
 
-Release checksums are not signed. The release workflow is configured to
+Release checksums are signed: each release carries `SHA256SUMS.asc`, a
+detached signature over `SHA256SUMS` made with the archive key (the same
+key that signs the APT repository; see SECURITY.md for rotation and
+compromise handling). The package ships the matching public key at
+`/usr/share/keyrings/appector-archive-keyring.gpg`. Verify manually with:
+
+```sh
+gpgv --keyring /usr/share/keyrings/appector-archive-keyring.gpg \
+  SHA256SUMS.asc SHA256SUMS
+```
+
+The release workflow is configured to
 generate GitHub build-provenance attestations for the `.deb`; an attestation
 will be available only after a release workflow succeeds. To verify a
 downloaded package with GitHub CLI, run:

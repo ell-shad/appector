@@ -47,6 +47,7 @@ mkdir -p \
     "$STAGING/usr/share/doc/appector" \
     "$STAGING/usr/share/applications" \
     "$STAGING/usr/share/icons" \
+    "$STAGING/usr/share/keyrings" \
     "$STAGING/usr/share/metainfo" \
     "$STAGING/usr/share/polkit-1/actions" \
     "$STAGING/usr/share/man/man1"
@@ -93,6 +94,22 @@ install -m 0755 "$ROOT/helper/appector-helper" \
     "$STAGING/usr/lib/appector/appector-helper"
 install -m 0644 "$ROOT/helper/com.appector.appector.policy" \
     "$STAGING/usr/share/polkit-1/actions/com.appector.appector.policy"
+
+# Release-integrity keyring (roadmap 5.1a): the public archive key the
+# app uses to gpgv-verify SHA256SUMS.asc before installing an update.
+# Dearmored from the committed .asc at build time so the reviewable
+# armored key stays the single source of truth.
+command -v gpg >/dev/null 2>&1 || {
+    echo "gpg is required to dearmor apt/keys/appector-archive-keyring.asc" >&2
+    exit 1
+}
+gpg --batch --dearmor \
+    < "$ROOT/apt/keys/appector-archive-keyring.asc" \
+    > "$STAGING/usr/share/keyrings/appector-archive-keyring.gpg"
+test -s "$STAGING/usr/share/keyrings/appector-archive-keyring.gpg" || {
+    echo "Dearmoring the archive keyring produced no output" >&2
+    exit 1
+}
 
 install -m 0644 "$ROOT/assets/metainfo/com.appector.appector.metainfo.xml" \
     "$STAGING/usr/share/metainfo/com.appector.appector.metainfo.xml"
