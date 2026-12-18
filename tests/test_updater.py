@@ -105,6 +105,145 @@ class ReleaseCheckTests(unittest.TestCase):
                 check_for_update("0.1.0")
 
 
+class _HeaderResponse(_Response):
+    """A fake response carrying HTTP headers, like urllib's does."""
+
+    def __init__(self, payload, headers=None):
+        super().__init__(payload)
+        self.headers = headers or {}
+
+
+class UpdateCheckHardeningTests(unittest.TestCase):
+    """Roadmap 5.1b: bounded reads, conditional requests, strict assets."""
+
+    def _payload(self, **overrides):
+        payload = {
+            "tag_name": "v0.5.0",
+            "html_url": (
+                "https://github.com/ell-shad/appector/releases/tag/v0.5.0"
+            ),
+            "assets": [],
+        }
+        payload.update(overrides)
+        return payload
+
+    def _check(self, payload, etag=None, headers=None):
+        with patch("appector.updater.urlopen") as urlopen:
+            urlopen.return_value = _HeaderResponse(
+                json.dumps(payload).encode("utf-8"), headers
+            )
+            result = check_for_update("0.1.0", etag=etag)
+        return result, urlopen
+
+    def test_an_oversized_content_length_is_refused_before_reading(self):
+        with patch("appector.updater.urlopen") as urlopen:
+            urlopen.return_value = _HeaderResponse(
+                b"{}",
+                {"Content-Length": str(2 * 1024 * 1024)},
+            )
+            with self.assertRaisesRegex(RuntimeError, "oversized"):
+                check_for_update("0.1.0")
+
+    def test_a_body_larger_than_the_bound_is_refused(self):
+        # No (or lying) Content-Length: the bounded read is the authority.
+        with patch("appector.updater.urlopen") as urlopen:
+            urlopen.return_value = _HeaderResponse(
+                b'{"tag_name": "' + b"x" * (1024 * 1024 + 64) + b'"}',
+                {},
+            )
+            with self.assertRaisesRegex(RuntimeError, "oversized"):
+                check_for_update("0.1.0")
+
+    def test_a_conditional_request_sends_the_etag(self):
+        _result, urlopen = self._check(
+            self._payload(), etag='"abc123"'
+        )
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.get_header("If-none-match"), '"abc123"')
+
+    def test_a_304_answer_keeps_the_cached_metadata(self):
+        error = HTTPError(
+            "https://api.github.com/releases/latest",
+            304,
+            "Not Modified",
+            {},
+            None,
+        )
+        with patch("appector.updater.urlopen", side_effect=error):
+            result = check_for_update("0.1.0", etag='"abc123"')
+
+        self.assertTrue(result["not_modified"])
+        self.assertEqual(result["etag"], '"abc123"')
+
+    def test_the_response_etag_is_returned_for_the_next_check(self):
+        result, _urlopen = self._check(
+            self._payload(), headers={"ETag": '"xyz789"'}
+        )
+        self.assertEqual(result["etag"], '"xyz789"')
+        self.assertFalse(result["not_modified"])
+
+    def test_an_untagged_response_returns_a_null_etag(self):
+        result, _urlopen = self._check(self._payload())
+        self.assertIsNone(result["etag"])
+
+    def test_a_pre_release_from_the_stable_endpoint_is_refused(self):
+        for flag in ("prerelease", "draft"):
+            with self.subTest(flag=flag):
+                with patch("appector.updater.urlopen") as urlopen:
+                    urlopen.return_value = _HeaderResponse(
+                        json.dumps(self._payload(**{flag: True})).encode(),
+                        {},
+                    )
+                    with self.assertRaisesRegex(RuntimeError, "pre-release"):
+                        check_for_update("0.1.0")
+
+    def test_assets_are_validated_against_the_exact_download_path(self):
+        good = {
+            "name": "appector_0.5.0_all.deb",
+            "browser_download_url": (
+                "https://github.com/ell-shad/appector/releases/download/"
+                "v0.5.0/appector_0.5.0_all.deb"
+            ),
+            "size": 123,
+            "digest": "sha256-deadbeef",
+        }
+        attacks = [
+            # http, off-host, credentials, query, fragment
+            dict(good, browser_download_url=good["browser_download_url"].replace("https://", "http://")),
+            dict(good, browser_download_url="https://evil.example/" + good["browser_download_url"].rsplit("/", 1)[-1]),
+            dict(good, browser_download_url="https://user:pass@github.com/ell-shad/appector/releases/download/v0.5.0/appector_0.5.0_all.deb"),
+            dict(good, browser_download_url=good["browser_download_url"] + "?x=1"),
+            dict(good, browser_download_url=good["browser_download_url"] + "#x"),
+            # wrong repo, wrong tag, traversal, renamed asset
+            dict(good, browser_download_url="https://github.com/other/repo/releases/download/v0.5.0/appector_0.5.0_all.deb"),
+            dict(good, browser_download_url="https://github.com/ell-shad/appector/releases/download/v9.9.9/appector_0.5.0_all.deb"),
+            dict(good, name="appector_0.5.0_all.deb/../evil"),
+            dict(good, name="totally-unrelated.zip"),
+            # auto-generated source archives must never look downloadable
+            {"name": "appector-v0.5.0.tar.gz",
+             "browser_download_url": "https://github.com/ell-shad/appector/archive/refs/tags/v0.5.0.tar.gz"},
+        ]
+        for attack in attacks:
+            with self.subTest(asset=attack):
+                result, _urlopen = self._check(self._payload(assets=[attack]))
+                self.assertEqual(result["assets"], [])
+
+        result, _urlopen = self._check(self._payload(assets=[good]))
+        self.assertEqual(len(result["assets"]), 1)
+        asset = result["assets"][0]
+        self.assertEqual(asset["name"], "appector_0.5.0_all.deb")
+        self.assertEqual(asset["size"], 123)
+        self.assertEqual(asset["digest"], "sha256-deadbeef")
+
+    def test_a_non_list_assets_field_is_rejected(self):
+        with patch("appector.updater.urlopen") as urlopen:
+            urlopen.return_value = _HeaderResponse(
+                json.dumps(self._payload(assets="nope")).encode(), {}
+            )
+            with self.assertRaisesRegex(RuntimeError, "invalid release"):
+                check_for_update("0.1.0")
+
+
 class VerifyChecksumSignatureTests(unittest.TestCase):
     """gpgv-verify SHA256SUMS.asc (roadmap 5.1a): fail closed, never bluff."""
 
