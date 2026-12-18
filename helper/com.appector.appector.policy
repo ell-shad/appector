@@ -5,6 +5,15 @@
   One action per privileged operation so the authorization prompt names
   exactly what will run. The helper itself re-validates every request as
   root; these actions gate who may ask at all.
+
+  Authorization defaults (ADR-0003 amendment, S-1 / roadmap phase 0.5):
+  - allow_any is "no": a remote session never authorizes these actions.
+  - allow_inactive is "auth_admin": a local but inactive session must
+    authenticate every time, with no caching.
+  - allow_active is "auth_admin" for every operation that changes the
+    installed package set, and "auth_admin_keep" only for the four
+    low-risk update actions — one authentication then covers a
+    check-and-update pass without ever caching a removal or an install.
 -->
 <!DOCTYPE policyconfig PUBLIC
  "-//freedesktop//DTD PolicyKit Policy configuration 1.0//EN"
@@ -22,9 +31,9 @@
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">install-deb</annotate>
     <defaults>
-      <allow_any>auth_admin_keep</allow_any>
-      <allow_inactive>auth_admin_keep</allow_inactive>
-      <allow_active>auth_admin_keep</allow_active>
+      <allow_any>no</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
 
@@ -36,9 +45,9 @@
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">remove-apt</annotate>
     <defaults>
-      <allow_any>auth_admin_keep</allow_any>
-      <allow_inactive>auth_admin_keep</allow_inactive>
-      <allow_active>auth_admin_keep</allow_active>
+      <allow_any>no</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
 
@@ -50,9 +59,9 @@
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">purge-residual</annotate>
     <defaults>
-      <allow_any>auth_admin_keep</allow_any>
-      <allow_inactive>auth_admin_keep</allow_inactive>
-      <allow_active>auth_admin_keep</allow_active>
+      <allow_any>no</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
 
@@ -64,9 +73,9 @@
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">remove-snap</annotate>
     <defaults>
-      <allow_any>auth_admin_keep</allow_any>
-      <allow_inactive>auth_admin_keep</allow_inactive>
-      <allow_active>auth_admin_keep</allow_active>
+      <allow_any>no</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
 
@@ -78,9 +87,9 @@
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">remove-flatpak-system</annotate>
     <defaults>
-      <allow_any>auth_admin_keep</allow_any>
-      <allow_inactive>auth_admin_keep</allow_inactive>
-      <allow_active>auth_admin_keep</allow_active>
+      <allow_any>no</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
 
@@ -92,9 +101,9 @@
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">apt-autoremove</annotate>
     <defaults>
-      <allow_any>auth_admin_keep</allow_any>
-      <allow_inactive>auth_admin_keep</allow_inactive>
-      <allow_active>auth_admin_keep</allow_active>
+      <allow_any>no</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
 
@@ -106,8 +115,8 @@
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">apt-update</annotate>
     <defaults>
-      <allow_any>auth_admin_keep</allow_any>
-      <allow_inactive>auth_admin_keep</allow_inactive>
+      <allow_any>no</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
       <allow_active>auth_admin_keep</allow_active>
     </defaults>
   </action>
@@ -120,8 +129,8 @@
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">apt-upgrade</annotate>
     <defaults>
-      <allow_any>auth_admin_keep</allow_any>
-      <allow_inactive>auth_admin_keep</allow_inactive>
+      <allow_any>no</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
       <allow_active>auth_admin_keep</allow_active>
     </defaults>
   </action>
@@ -134,9 +143,9 @@
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">install-flatpak-ref</annotate>
     <defaults>
-      <allow_any>auth_admin_keep</allow_any>
-      <allow_inactive>auth_admin_keep</allow_inactive>
-      <allow_active>auth_admin_keep</allow_active>
+      <allow_any>no</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
     </defaults>
   </action>
 
@@ -148,8 +157,8 @@
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">snap-update</annotate>
     <defaults>
-      <allow_any>auth_admin_keep</allow_any>
-      <allow_inactive>auth_admin_keep</allow_inactive>
+      <allow_any>no</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
       <allow_active>auth_admin_keep</allow_active>
     </defaults>
   </action>
@@ -162,8 +171,8 @@
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">flatpak-update-system</annotate>
     <defaults>
-      <allow_any>auth_admin_keep</allow_any>
-      <allow_inactive>auth_admin_keep</allow_inactive>
+      <allow_any>no</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
       <allow_active>auth_admin_keep</allow_active>
     </defaults>
   </action>
