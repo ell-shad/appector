@@ -920,6 +920,9 @@ def execute_available_updates(updates, output_callback=None, cancel=None):
                             removed_preview=[],
                         ),
                         output_callback=output_callback,
+                        # P1-B: the cancel token must reach the active
+                        # group, not just the groups that have not started.
+                        cancel=cancel,
                     )
                 elif manager == "Snap":
                     # G-06: `snap refresh` needs root. Running it as the user
@@ -932,7 +935,11 @@ def execute_available_updates(updates, output_callback=None, cancel=None):
                     )
                 else:
                     result = helper_client.flatpak_update_system(
-                        package_ids, output_callback=output_callback
+                        package_ids,
+                        output_callback=output_callback,
+                        # P1-B: system Flatpak updates are as cancellable as
+                        # the Snap group already is.
+                        cancel=cancel,
                     )
             except (HelperUnavailable, OSError) as error:
                 failures.append(f"{title}: {error}")
@@ -944,7 +951,11 @@ def execute_available_updates(updates, output_callback=None, cancel=None):
             # already dialog-safe and is used verbatim.
             success, output = result.ok, result.message
         else:
-            success, raw_output = _run_command_stream(cmd, output_callback)
+            # P1-B: the user-scope Flatpak path runs unprivileged, but it is
+            # still an active manager operation the Cancel button must stop.
+            success, raw_output = _run_command_stream(
+                cmd, output_callback, cancel=cancel
+            )
             # This stream never went through the helper, so the mapping
             # happens here: one sentence, no raw output in the summary.
             output = describe_exit(None, raw_output or "", f"{title} update")
@@ -1901,8 +1912,12 @@ def prepare_apt_batch_preview(apps, purge=False):
 
     # Only a simulation that survived every check may become a plan: a
     # blocked batch must not carry an executable plan it could run later.
+    # P1-A: the batch plan names the operation it confirmed — "batch-purge"
+    # for a purge batch, "batch-remove" otherwise — so the root side can
+    # bind the purge flag to the confirmed plan instead of trusting a
+    # permissive set of removal-ish action names.
     preview["plan"] = Plan(
-        action="batch-remove",
+        action="batch-purge" if purge else "batch-remove",
         package_ids=list(apt_ids),
         removed_preview=list(removed_packages),
     )
@@ -2350,6 +2365,16 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
             # bind to the preview the user actually confirmed (S4). The
             # gate above usually catches this earlier.
             fail_group(apt_valid_apps, "A confirmed removal plan is required.")
+        elif apt_ids and apt_plan.action not in (
+            {"batch-purge"} if purge else {"batch-remove"}
+        ):
+            # P1-A: a plan confirmed for the other operation must not be
+            # executed with this purge flag (the helper refuses it too).
+            fail_group(
+                apt_valid_apps,
+                "The confirmed plan does not match the requested "
+                "remove/purge operation; preview the removal again.",
+            )
         elif apt_ids:
             try:
                 result = helper_client.remove_apt(

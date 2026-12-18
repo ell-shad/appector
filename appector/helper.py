@@ -31,7 +31,12 @@ import threading
 from pathlib import Path
 
 from ._proc import APT_NONINTERACTIVE_OPTIONS, _run_command_raw
-from .plans import Plan, check_apt_removal_plan, check_apt_upgrade_plan
+from .plans import (
+    Plan,
+    check_apt_removal_plan,
+    check_apt_upgrade_plan,
+    removal_grew,
+)
 # ASYNC-1: the helper's `message` is what a dialog renders, so every
 # handler maps failures through the shared exit-code/stderr mapper
 # instead of handing back the command's raw output.
@@ -39,6 +44,7 @@ from .result import describe_exit
 from .policy import (
     APT_MAX_REMOVALS,
     _is_safe_package_id,
+    _parse_apt_simulation_install_set,
     _parse_apt_simulation_removed_packages,
 )
 
@@ -179,13 +185,15 @@ def validate_request(request):
                     f"Unsafe Flatpak ref: {package_id!r}",
                 )
 
-    if action in {"remove-apt", "purge-residual", "apt-autoremove", "apt-upgrade"}:
+    if action in {"remove-apt", "purge-residual", "apt-autoremove",
+                  "apt-upgrade", "install-deb"}:
         # The plan binds execution to the previewed transaction (S4).
         plan_payload = request.get("plan")
         _require(isinstance(plan_payload, dict), "A confirmed plan is required.")
         plan_keys = set(plan_payload)
         _require(
-            plan_keys <= {"action", "package_ids", "removed_preview", "text", "plan_hash"},
+            plan_keys <= {"action", "package_ids", "removed_preview", "text",
+                          "plan_hash", "effects"},
             f"Unknown plan fields: {', '.join(sorted(plan_keys))}.",
         )
         plan = Plan(
@@ -197,6 +205,9 @@ def validate_request(request):
                 plan_payload.get("removed_preview", []), "plan.removed_preview", 5000
             ),
             text="",
+            effects=_string_list(
+                plan_payload.get("effects", []), "plan.effects", 5000
+            ),
         )
         normalized["plan"] = plan
         normalized["plan_hash"] = request.get("plan_hash")
@@ -211,10 +222,23 @@ def validate_request(request):
         )
 
     if action == "remove-apt":
-        normalized["purge"] = bool(request.get("purge", False))
+        # P1-A: coercion is not validation — the non-empty string "false"
+        # is truthy, so the flag must be a real JSON boolean before it may
+        # choose between `apt-get remove` and the destructive
+        # `apt-get purge` (which also deletes configuration files).
+        purge = request.get("purge", False)
+        _require(type(purge) is bool, "Field 'purge' must be a JSON boolean.")
+        normalized["purge"] = purge
+        # The flag and the confirmed plan must describe the same operation:
+        # a purge may only execute against a purge plan, a remove only
+        # against a remove plan — including the explicit batch variants.
+        expected = (
+            {"purge", "batch-purge"} if purge else {"remove", "batch-remove"}
+        )
         _require(
-            normalized["plan"].action in {"remove", "purge", "batch-remove"},
-            "Plan action does not match a removal.",
+            normalized["plan"].action in expected,
+            "Plan action does not match the requested remove/purge "
+            "operation; preview the operation again.",
         )
 
     if action == "apt-upgrade":
@@ -225,6 +249,19 @@ def validate_request(request):
         _require(
             not normalized["plan"].removed_preview,
             "An upgrade plan must not preview any removals.",
+        )
+
+    if action == "install-deb":
+        # P1-C: the install executes only against the plan its review
+        # confirmed — reviewed identities plus the reviewed simulation's
+        # install/upgrade and removal sets.
+        _require(
+            normalized["plan"].action == "install-deb",
+            "Plan action does not match a package install.",
+        )
+        _require(
+            normalized["plan"].package_ids,
+            "An install plan must name the reviewed packages.",
         )
 
     if action == "apt-autoremove":
@@ -291,12 +328,35 @@ def validate_request(request):
             normalized_files.append({"path": path, "sha256": sha256})
         normalized["files"] = normalized_files
 
-    if action == "purge-residual":
-        normalized["skip_unreadable_backup"] = bool(
-            (request.get("options") or {}).get("skip_unreadable_backup", False)
-        )
+    # P1-A: `options` is a strict, per-action surface. Unknown options are
+    # rejected instead of silently ignored, and every value's type is
+    # checked — a truthy string must never flip a behavioural switch.
+    options = request.get("options")
+    if action != "purge-residual":
         _require(
-            normalized["plan"].action in {"purge", "batch-remove"},
+            options is None or options == {},
+            "Field 'options' is not accepted for this action.",
+        )
+
+    if action == "purge-residual":
+        if options is None:
+            options = {}
+        _require(isinstance(options, dict), "Field 'options' must be a JSON object.")
+        unknown_options = set(options) - {"skip_unreadable_backup"}
+        _require(
+            not unknown_options,
+            f"Unknown options: {', '.join(sorted(unknown_options))}.",
+        )
+        skip = options.get("skip_unreadable_backup", False)
+        _require(
+            type(skip) is bool,
+            "Option 'skip_unreadable_backup' must be a JSON boolean.",
+        )
+        normalized["skip_unreadable_backup"] = skip
+        # The residual purge always runs `apt-get purge`; only the matching
+        # purge plan may authorise it.
+        _require(
+            normalized["plan"].action == "purge",
             "Plan action does not match a residual purge.",
         )
 
@@ -522,6 +582,22 @@ def handle_install_deb(request, stream):
     apt_get = shutil.which("apt-get")
     if not apt_get:
         return {"ok": False, "message": "apt-get is not available."}
+    dpkg_deb = shutil.which("dpkg-deb")
+    if not dpkg_deb:
+        return {"ok": False, "message": "dpkg-deb is not available."}
+
+    plan = request.get("plan")
+    # P1-C: the confirmed install plan is the contract this handler must
+    # satisfy; validation already demands it, but the handler is the last
+    # authority before anything runs as root.
+    if plan is None or getattr(plan, "action", None) != "install-deb":
+        return {
+            "ok": False,
+            "message": (
+                "A confirmed install plan from a package review is "
+                "required; review the packages again."
+            ),
+        }
 
     try:
         HELPER_STAGING_ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -535,6 +611,94 @@ def handle_install_deb(request, stream):
             staged = _stage_deb_sources(request["files"], staging_dir)
         except RequestError as error:
             return {"ok": False, "message": str(error)}
+
+        # P1-C: identity binding — the staged, hash-verified root copies
+        # must be exactly the packages the review confirmed. The digests
+        # prove the bytes; this proves the packages inside them.
+        staged_names = []
+        for path in staged:
+            status, output = _run_command_raw(
+                [dpkg_deb, "--field", str(path), "Package"],
+                timeout=60,
+                env_overrides={"LC_ALL": "C"},
+            )
+            name = (
+                output.strip().splitlines()[0].strip()
+                if status == 0 and output.strip()
+                else ""
+            )
+            if status != 0 or not name:
+                return {
+                    "ok": False,
+                    "message": (
+                        f"Could not read the package name from {path.name}; "
+                        "nothing was installed."
+                    ),
+                }
+            staged_names.append(name)
+        if set(staged_names) != set(plan.package_ids):
+            return {
+                "ok": False,
+                "message": (
+                    "The staged packages do not match the confirmed plan "
+                    f"(plan: {', '.join(sorted(plan.package_ids))}; "
+                    f"staged: {', '.join(sorted(set(staged_names)))}). "
+                    "Nothing was installed; review the packages again."
+                ),
+            }
+
+        # P1-C: re-simulate against the root-owned copies immediately
+        # before installing, and refuse on any drift from the reviewed
+        # transaction — dependency or repository state may have changed
+        # since the user confirmed the preview.
+        returncode, sim_output, simulated_removed = _simulate_apt(
+            apt_get, ["install"], [str(path) for path in staged]
+        )
+        if returncode != 0:
+            # ASYNC-1: a mapped sentence, not the raw simulation output.
+            return {
+                "ok": False,
+                "message": describe_exit(
+                    returncode, sim_output, "APT simulation"
+                ),
+            }
+
+        extra_removed = removal_grew(plan.removed_preview, simulated_removed)
+        if extra_removed:
+            return {
+                "ok": False,
+                "message": (
+                    "The APT transaction changed since it was reviewed — "
+                    "the re-simulation would now also remove:\n\n"
+                    + "\n".join(f"• {name}" for name in extra_removed)
+                    + "\n\nNothing was installed; review the packages again."
+                ),
+            }
+
+        actual_install = set(_parse_apt_simulation_install_set(sim_output))
+        planned_install = set(plan.effects)
+        if actual_install != planned_install:
+            added = sorted(actual_install - planned_install)
+            gone = sorted(planned_install - actual_install)
+            details = []
+            if added:
+                details.append(
+                    "now also installs/upgrades:\n"
+                    + "\n".join(f"• {name}" for name in added)
+                )
+            if gone:
+                details.append(
+                    "no longer installs/upgrades:\n"
+                    + "\n".join(f"• {name}" for name in gone)
+                )
+            return {
+                "ok": False,
+                "message": (
+                    "The APT transaction changed since it was reviewed — it "
+                    + " and it ".join(details)
+                    + "\n\nNothing was installed; review the packages again."
+                ),
+            }
 
         command = _apt_command(
             apt_get,
@@ -642,8 +806,25 @@ def handle_remove_apt(request, stream):
         return {"ok": False, "message": "apt-get is not available."}
 
     packages = request["packages"]
-    plan = request["plan"]
-    action = "purge" if request.get("purge") else "remove"
+    plan = request.get("plan")
+    # P1-A: validate_request() already binds the flag to the plan; re-check
+    # here because *this* function chooses between `remove` and `purge`.
+    # A contradictory request must refuse before any simulation or command.
+    purge = request.get("purge", False)
+    if not isinstance(purge, bool):
+        return {"ok": False, "message": "Field 'purge' must be a JSON boolean."}
+    expected = (
+        {"purge", "batch-purge"} if purge else {"remove", "batch-remove"}
+    )
+    if plan is not None and getattr(plan, "action", None) not in expected:
+        return {
+            "ok": False,
+            "message": (
+                "Plan action does not match the requested remove/purge "
+                "operation; preview the operation again."
+            ),
+        }
+    action = "purge" if purge else "remove"
 
     returncode, output, actual_removed = _simulate_apt(apt_get, [action], packages)
     if returncode != 0:
@@ -663,7 +844,7 @@ def handle_remove_apt(request, stream):
         return {"ok": False, "message": message}
 
     backup_note = ""
-    if request.get("purge"):
+    if purge:
         # S-01: the confirmation dialog promises that configuration files
         # are backed up as root before a purge, so make that true instead of
         # running apt-get purge with no copy.

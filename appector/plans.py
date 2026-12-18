@@ -27,6 +27,12 @@ class Plan:
     removed_preview: list[str] = field(default_factory=list)
     text: str = ""
     plan_hash: str = ""
+    # P1-C: for an install plan, the full set of packages the reviewed
+    # simulation installs or upgrades (the reviewed debs *and* their
+    # dependencies). The root side re-simulates against the root-owned
+    # copies and refuses on any drift. Empty for removal/upgrade plans,
+    # which bind their effects through removed_preview instead.
+    effects: list[str] = field(default_factory=list)
 
     def __post_init__(self):
         if not self.plan_hash:
@@ -38,6 +44,7 @@ class Plan:
                 "action": self.action,
                 "package_ids": sorted(self.package_ids),
                 "removed_preview": sorted(self.removed_preview),
+                "effects": sorted(self.effects),
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -81,7 +88,9 @@ def check_apt_removal_plan(
             "again and confirm the plan before executing it."
         )
 
-    if plan.action not in {"remove", "purge", "autoremove", "batch-remove"}:
+    if plan.action not in {
+        "remove", "purge", "autoremove", "batch-remove", "batch-purge"
+    }:
         return False, f"Plan action {plan.action!r} does not match this operation."
 
     extra = removal_grew(plan.removed_preview, actual_removed)

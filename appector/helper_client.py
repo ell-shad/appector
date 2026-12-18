@@ -200,6 +200,7 @@ def _plan_payload(plan: Plan | None) -> dict | None:
         "removed_preview": list(plan.removed_preview),
         "text": "",
         "plan_hash": plan.plan_hash,
+        "effects": list(plan.effects),
     }
 
 
@@ -489,11 +490,18 @@ def install_flatpak_ref(path, sha256, output_callback=None) -> HelperResult:
     )
 
 
-def install_deb(files, output_callback=None) -> HelperResult:
-    """files: list of {"path": absolute path, "sha256": reviewed digest}."""
+def install_deb(files, plan=None, output_callback=None) -> HelperResult:
+    """files: list of {"path": absolute path, "sha256": reviewed digest}.
+
+    P1-C: ``plan`` is the confirmed install plan (reviewed package
+    identities + the reviewed simulation's install/upgrade and removal
+    sets); the helper re-simulates against the root-owned copies and
+    refuses on drift, so consent is bound to the executed transaction.
+    """
     return run_helper(
         "install-deb",
         files=files,
+        plan=plan,
         output_callback=output_callback,
     )
 

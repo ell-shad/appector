@@ -55,6 +55,56 @@ def _request(**overrides):
     return request
 
 
+def _request_with_plan(plan, **overrides):
+    """A remove-apt request bound to an explicit plan (P1-A tests)."""
+    request = _request()
+    request["plan"] = {
+        "action": plan.action,
+        "package_ids": plan.package_ids,
+        "removed_preview": plan.removed_preview,
+        "text": "",
+        "plan_hash": plan.plan_hash,
+    }
+    request["plan_hash"] = plan.plan_hash
+    request.update(overrides)
+    return request
+
+
+def _install_deb_request(files, package_ids=("demo-pkg",), effects=(),
+                         removed=()):
+    """A complete install-deb request: reviewed files + confirmed plan.
+
+    P1-C: install-deb requires a plan naming the reviewed packages and the
+    reviewed simulation's install/upgrade and removal sets.
+    """
+    plan = Plan(
+        action="install-deb",
+        package_ids=list(package_ids),
+        removed_preview=list(removed),
+        effects=list(effects),
+    )
+    return {
+        "version": 1,
+        "action": "install-deb",
+        "nonce": _nonce(),
+        "files": files,
+        "plan": helper_client._plan_payload(plan),
+        "plan_hash": plan.plan_hash,
+    }
+
+
+def _fake_root_apt(package_name="demo-pkg",
+                   simulation="0 upgraded, 0 newly installed, "
+                              "0 to remove and 0 not upgraded.\n",
+                   returncode=0):
+    """Stand-in for the root side's dpkg-deb field read + apt simulation."""
+    def fake(command, **_kwargs):
+        if "--field" in command:
+            return 0, f"{package_name}\n"
+        return returncode, simulation
+    return fake
+
+
 class ValidationTests(unittest.TestCase):
     def test_valid_remove_apt_request_passes(self):
         normalized = validate_request(_request())
@@ -173,9 +223,131 @@ class ValidationTests(unittest.TestCase):
         with self.assertRaises(RequestError):
             validate_request(request)
 
-    def test_purge_flag_must_be_bool(self):
-        normalized = validate_request(_request(purge=True))
-        self.assertTrue(normalized["purge"])
+    def test_purge_flag_accepts_only_json_booleans(self):
+        """P1-A: coercion is not validation — "false" must not become True."""
+        purge_request = _request_with_plan(_plan(action="purge"), purge=True)
+        self.assertIs(validate_request(purge_request)["purge"], True)
+        self.assertIs(validate_request(_request(purge=False))["purge"], False)
+        # A missing flag defaults to False (a plain remove).
+        request = _request()
+        del request["purge"]
+        self.assertIs(validate_request(request)["purge"], False)
+        for bad in ("false", "true", 0, 1, None, [], {}, 1.0):
+            with self.subTest(purge=bad):
+                with self.assertRaises(RequestError):
+                    validate_request(_request(purge=bad))
+
+    def test_purge_flag_must_match_the_confirmed_plan(self):
+        """P1-A: a purge flag may only execute a purge plan and vice versa."""
+        # purge=False with the default "remove" plan: fine.
+        validate_request(_request(purge=False))
+
+        # purge=True with the default "remove" plan: refused.
+        with self.assertRaises(RequestError):
+            validate_request(_request(purge=True))
+
+        # purge=False with an explicit "purge" plan: refused.
+        with self.assertRaises(RequestError):
+            validate_request(
+                _request_with_plan(_plan(action="purge"), purge=False)
+            )
+
+        # purge=True with an explicit "purge" plan: fine.
+        validate_request(
+            _request_with_plan(_plan(action="purge"), purge=True)
+        )
+
+    def test_batch_plan_actions_are_explicit(self):
+        """P1-A: batch plans name the operation, not a permissive family."""
+        batch_remove = _request_with_plan(_plan(action="batch-remove"))
+        batch_purge = _request_with_plan(
+            _plan(action="batch-remove"), purge=True
+        )
+        # A batch-remove plan executed as a purge is the dangerous
+        # direction: refused.
+        with self.assertRaises(RequestError):
+            validate_request(batch_purge)
+
+        # The matching combinations validate.
+        validate_request(batch_remove)
+        validate_request(
+            _request_with_plan(_plan(action="batch-purge"), purge=True)
+        )
+        with self.assertRaises(RequestError):
+            validate_request(
+                _request_with_plan(_plan(action="batch-purge"))
+            )
+
+    def test_residual_purge_requires_a_purge_plan(self):
+        request = _request(action="purge-residual")
+        request["packages"] = ["demo-pkg"]
+        request.pop("purge", None)
+        request["options"] = {"skip_unreadable_backup": True}
+        request["plan"] = {
+            "action": "purge",
+            "package_ids": ["demo-pkg"],
+            "removed_preview": ["demo-pkg"],
+            "text": "",
+            "plan_hash": _plan(action="purge").plan_hash,
+        }
+        request["plan_hash"] = _plan(action="purge").plan_hash
+        normalized = validate_request(request)
+        self.assertTrue(normalized["skip_unreadable_backup"])
+
+        # A remove plan must never authorise the residual purge.
+        request["plan"] = {
+            "action": "remove",
+            "package_ids": ["demo-pkg"],
+            "removed_preview": ["demo-pkg"],
+            "text": "",
+            "plan_hash": _plan(action="remove").plan_hash,
+        }
+        request["plan_hash"] = _plan(action="remove").plan_hash
+        with self.assertRaises(RequestError):
+            validate_request(request)
+
+    def test_options_are_a_strict_surface(self):
+        """P1-A: unknown options and non-boolean values are rejected."""
+        def residual_with_options(options):
+            request = _request(action="purge-residual")
+            request["packages"] = ["demo-pkg"]
+            request.pop("purge", None)
+            request["options"] = options
+            plan = _plan(action="purge")
+            request["plan"] = {
+                "action": plan.action,
+                "package_ids": plan.package_ids,
+                "removed_preview": plan.removed_preview,
+                "text": "",
+                "plan_hash": plan.plan_hash,
+            }
+            request["plan_hash"] = plan.plan_hash
+            return request
+
+        for bad_options in (
+            {"skip_unreadable_backup": "false"},
+            {"skip_unreadable_backup": 1},
+            {"skip_unreadable_backup": None},
+            {"skip_unreadable_backup": []},
+            {"unknown_option": True},
+            "not-a-dict",
+            42,
+        ):
+            with self.subTest(options=bad_options):
+                with self.assertRaises(RequestError):
+                    validate_request(residual_with_options(bad_options))
+
+        # A well-formed options payload validates.
+        normalized = validate_request(
+            residual_with_options({"skip_unreadable_backup": False})
+        )
+        self.assertFalse(normalized["skip_unreadable_backup"])
+
+        # options are not accepted for actions that do not use them.
+        request = _request()
+        request["options"] = {"skip_unreadable_backup": True}
+        with self.assertRaises(RequestError):
+            validate_request(request)
 
     def test_snap_names_use_their_own_grammar(self):
         request = _request(action="remove-snap")
@@ -200,15 +372,10 @@ class ValidationTests(unittest.TestCase):
             validate_request(request)
 
     def test_install_deb_file_entries_are_strict(self):
-        def deb_request(files):
-            request = _request(action="install-deb")
-            for key in ("packages", "plan", "plan_hash", "purge"):
-                request.pop(key, None)
-            request["files"] = files
-            return request
-
         good = [{"path": "/home/u/x.deb", "sha256": "c" * 64}]
-        self.assertEqual(validate_request(deb_request(good))["files"], good)
+        self.assertEqual(
+            validate_request(_install_deb_request(good))["files"], good
+        )
         for bad in (
             [{"path": "relative.deb", "sha256": "c" * 64}],
             [{"path": "/tmp/x.txt", "sha256": "c" * 64}],
@@ -220,7 +387,45 @@ class ValidationTests(unittest.TestCase):
         ):
             with self.subTest(bad=bad):
                 with self.assertRaises(RequestError):
-                    validate_request(deb_request(bad))
+                    validate_request(_install_deb_request(bad))
+
+    def test_install_deb_requires_a_matching_install_plan(self):
+        """P1-C: no plan, or a plan for another operation, is refused."""
+        files = [{"path": "/home/u/x.deb", "sha256": "c" * 64}]
+
+        no_plan = _install_deb_request(files)
+        del no_plan["plan"]
+        del no_plan["plan_hash"]
+        with self.assertRaises(RequestError):
+            validate_request(no_plan)
+
+        wrong_action = _install_deb_request(files)
+        other = _plan(action="remove")
+        wrong_action["plan"] = helper_client._plan_payload(other)
+        wrong_action["plan_hash"] = other.plan_hash
+        with self.assertRaises(RequestError):
+            validate_request(wrong_action)
+
+        empty_ids = _install_deb_request(files, package_ids=())
+        with self.assertRaises(RequestError):
+            validate_request(empty_ids)
+
+        # The well-formed plan validates and carries its effects.
+        normalized = validate_request(
+            _install_deb_request(files, effects=("demo-pkg", "libdep"))
+        )
+        self.assertEqual(normalized["plan"].action, "install-deb")
+        self.assertEqual(normalized["plan"].effects, ["demo-pkg", "libdep"])
+
+    def test_install_plan_effects_are_hash_bound(self):
+        """P1-C: tampering with the effects list breaks the plan hash."""
+        request = _install_deb_request(
+            [{"path": "/home/u/x.deb", "sha256": "c" * 64}],
+            effects=("demo-pkg",),
+        )
+        request["plan"]["effects"] = ["demo-pkg", "surprise-dependency"]
+        with self.assertRaises(RequestError):
+            validate_request(request)
 
     def test_newlines_anywhere_are_rejected(self):
         with self.assertRaises(RequestError):
@@ -290,6 +495,32 @@ class ProcessRequestTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIn("surprise-pkg", result["message"])
 
+    def test_contradictory_purge_request_never_runs_apt(self):
+        """P1-A handler-level: a purge flag on a remove plan executes nothing."""
+        for purge_value, plan_action in (
+            (True, "remove"),        # purge requested, remove confirmed
+            (False, "purge"),        # remove requested, purge confirmed
+            ("false", "remove"),     # truthy string must not become a purge
+            (True, "batch-remove"),  # batch confirmed for the other operation
+        ):
+            with self.subTest(purge=purge_value, plan=plan_action):
+                request = _request_with_plan(
+                    _plan(action=plan_action), purge=purge_value
+                )
+                with (
+                    patch("appector.helper.shutil.which",
+                          return_value="/usr/bin/apt-get"),
+                    patch("appector.helper._simulate_apt") as simulate,
+                    patch("appector.helper._run_streaming") as run,
+                    patch("appector.residual._backup_residual_conffiles") as backup,
+                ):
+                    result, events = self._run(request)
+                self.assertFalse(result["ok"])
+                run.assert_not_called()
+                backup.assert_not_called()
+                self.assertEqual([e["type"] for e in events], ["result"])
+                self.assertNotIn("start", [e["type"] for e in events])
+
 
 class AutoremoveNonInteractiveTests(unittest.TestCase):
     """S-05: autoremove inherits the non-interactive dpkg options."""
@@ -331,7 +562,14 @@ class RemovePurgeBackupTests(unittest.TestCase):
             commands.append(command)
             return SimpleNamespace(success=True, output="", returncode=0)
 
-        request = {"packages": ["demo-pkg"], "plan": _plan(), "purge": purge}
+        # P1-A: the plan must name the operation the purge flag requests —
+        # the handler refuses a contradictory pair before touching apt.
+        plan = _plan(action="purge" if purge else "remove")
+        request = {
+            "packages": ["demo-pkg"],
+            "plan": plan,
+            "purge": purge,
+        }
         backup_kwargs = (
             {"return_value": backup_result}
             if backup_error is None
@@ -409,14 +647,9 @@ class InstallDebSwapTests(unittest.TestCase):
             ):
                 stream = io.StringIO()
                 result = helper.process_request(
-                    {
-                        "version": 1,
-                        "action": "install-deb",
-                        "nonce": _nonce(),
-                        "files": [
-                            {"path": str(original), "sha256": reviewed_hash}
-                        ],
-                    },
+                    _install_deb_request(
+                        [{"path": str(original), "sha256": reviewed_hash}]
+                    ),
                     stream=stream,
                 )
             self.assertFalse(result["ok"])
@@ -432,6 +665,8 @@ class InstallDebSwapTests(unittest.TestCase):
                 patch("appector.helper.shutil.which", return_value="/usr/bin/apt-get"),
                 patch("appector.helper.HELPER_STAGING_ROOT",
                       Path(temporary) / "staging"),
+                patch("appector.helper._run_command_raw",
+                      side_effect=_fake_root_apt()),
                 patch("appector.helper._run_streaming") as run,
                 patch.dict(os.environ, {"PKEXEC_UID": "", "SUDO_UID": ""}),
             ):
@@ -441,12 +676,9 @@ class InstallDebSwapTests(unittest.TestCase):
                 run.return_value = run_result
                 stream = io.StringIO()
                 result = helper.process_request(
-                    {
-                        "version": 1,
-                        "action": "install-deb",
-                        "nonce": _nonce(),
-                        "files": [{"path": str(source), "sha256": reviewed_hash}],
-                    },
+                    _install_deb_request(
+                        [{"path": str(source), "sha256": reviewed_hash}]
+                    ),
                     stream=stream,
                 )
             self.assertTrue(result["ok"])
@@ -459,6 +691,99 @@ class InstallDebSwapTests(unittest.TestCase):
                     str(Path(temporary) / "staging")
                 )
             )
+
+
+class InstallDebPlanBindingTests(unittest.TestCase):
+    """P1-C: the helper re-simulates against the root-owned copies.
+
+    Consent is bound to the reviewed transaction: identity drift,
+    unexpected removals and install-set drift all refuse *before* any
+    privileged install command runs.
+    """
+
+    def _run(self, plan_kwargs, simulation, package_name="demo-pkg",
+             returncode=0):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "demo.deb"
+            source.write_bytes(b"reviewed-bytes")
+            digest = hashlib.sha256(b"reviewed-bytes").hexdigest()
+            request = _install_deb_request(
+                [{"path": str(source), "sha256": digest}], **plan_kwargs
+            )
+            with (
+                patch("appector.helper.shutil.which",
+                      return_value="/usr/bin/apt-get"),
+                patch("appector.helper.HELPER_STAGING_ROOT",
+                      Path(temporary) / "staging"),
+                patch(
+                    "appector.helper._run_command_raw",
+                    side_effect=_fake_root_apt(
+                        package_name=package_name,
+                        simulation=simulation,
+                        returncode=returncode,
+                    ),
+                ),
+                patch("appector.helper._run_streaming") as run,
+                patch.dict(os.environ, {"PKEXEC_UID": "", "SUDO_UID": ""}),
+            ):
+                result = helper.process_request(
+                    request, stream=io.StringIO()
+                )
+            return result, run
+
+    def test_staged_identity_must_match_the_plan(self):
+        result, run = self._run(
+            {"package_ids": ("demo-pkg",)},
+            simulation="0 upgraded, 0 newly installed, 0 to remove.\n",
+            package_name="other-pkg",
+        )
+        run.assert_not_called()
+        self.assertFalse(result["ok"])
+        self.assertIn("do not match the confirmed plan", result["message"])
+        self.assertIn("other-pkg", result["message"])
+
+    def test_unreviewed_removals_refuse_the_install(self):
+        simulation = (
+            "The following packages will be REMOVED:\n"
+            "  innocent-bystander\n"
+            "Remv innocent-bystander [1.0-1]\n"
+            "0 upgraded, 0 newly installed, 1 to remove.\n"
+        )
+        result, run = self._run(
+            {"package_ids": ("demo-pkg",)}, simulation=simulation
+        )
+        run.assert_not_called()
+        self.assertFalse(result["ok"])
+        self.assertIn("would now also remove", result["message"])
+        self.assertIn("innocent-bystander", result["message"])
+
+    def test_install_set_drift_refuses_the_install(self):
+        simulation = (
+            "The following NEW packages will be installed:\n"
+            "  demo-pkg surprise-dependency\n"
+            "Inst demo-pkg (1.0)\n"
+            "Inst surprise-dependency (2.0)\n"
+        )
+        # The review saw only demo-pkg; the root side now sees an extra
+        # dependency the user never confirmed.
+        result, run = self._run(
+            {"package_ids": ("demo-pkg",), "effects": ("demo-pkg",)},
+            simulation=simulation,
+        )
+        run.assert_not_called()
+        self.assertFalse(result["ok"])
+        self.assertIn("changed since it was reviewed", result["message"])
+        self.assertIn("surprise-dependency", result["message"])
+
+    def test_failed_root_simulation_refuses_the_install(self):
+        result, run = self._run(
+            {"package_ids": ("demo-pkg",)},
+            simulation="E: Unable to locate package demo-pkg\n",
+            returncode=100,
+        )
+        run.assert_not_called()
+        self.assertFalse(result["ok"])
+        self.assertIn("APT simulation", result["message"])
 
 
 class AptUpdateHelperTests(unittest.TestCase):
@@ -773,15 +1098,10 @@ class InstallSourceRestrictionTests(unittest.TestCase):
 
     def _install(self, source):
         result = helper.process_request(
-            {
-                "version": 1,
-                "action": "install-deb",
-                "nonce": _nonce(),
-                "files": [{
-                    "path": str(source),
-                    "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
-                }],
-            },
+            _install_deb_request([{
+                "path": str(source),
+                "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+            }]),
             stream=io.StringIO(),
         )
         return result

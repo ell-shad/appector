@@ -348,6 +348,59 @@ def _parse_apt_simulation_removed_packages(output: str):
     return unique_removed
 
 
+def _parse_apt_simulation_install_set(output: str):
+    """Extract the packages an apt simulation installs *or* upgrades.
+
+    P1-C: the root side re-simulates a reviewed .deb install against the
+    root-owned copies and compares the resulting transaction with the
+    confirmed plan; this is the parse that makes the comparison possible.
+
+    Two sources are unioned so either apt output style works:
+
+    * the per-package ``Inst`` trace lines — the same family as the
+      ``Remv``/``Purg`` lines the removal parser reads (an upgrade also
+      prints ``Inst``);
+    * the human-readable ``The following NEW packages will be
+      installed:`` / ``The following packages will be upgraded:``
+      sections and their two-space-indented continuation lines.
+
+    Architecture qualifiers (``pkg:i386``) are kept verbatim, exactly like
+    the removal parser.
+    """
+    names = []
+
+    for line in output.splitlines():
+        if line.startswith("Inst "):
+            parts = line.split()
+            if len(parts) >= 2:
+                names.append(parts[1])
+
+    section_headers = (
+        "The following NEW packages will be installed:",
+        "The following packages will be upgraded:",
+    )
+    collecting = False
+    for line in output.splitlines():
+        stripped = line.strip()
+        if stripped in section_headers:
+            collecting = True
+            continue
+        if collecting:
+            if line.startswith("  ") and stripped:
+                names.extend(stripped.split())
+            elif stripped:
+                collecting = False
+
+    seen = set()
+    unique_names = []
+    for package_name in names:
+        if package_name not in seen:
+            seen.add(package_name)
+            unique_names.append(package_name)
+
+    return unique_names
+
+
 def _format_package_list(packages, limit=50):
     lines = [f"• {name}" for name in packages[:limit]]
     if len(packages) > limit:
