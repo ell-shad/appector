@@ -58,6 +58,10 @@ class AppectorApp(Adw.Application):
             self.window = MainWindow(self)
 
         self.window.present()
+        # Roadmap §9.1: the auto-check toggles are opt-in, so the first
+        # launch offers them once. The window is mapped by now, which is
+        # what the dialog presents on.
+        self.window.check_update_opt_in()
         self._flush_pending_open_paths()
 
     def do_open(self, files, _n_files, _hint):

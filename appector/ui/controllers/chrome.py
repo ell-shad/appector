@@ -167,6 +167,7 @@ class ChromeController:
         add_window_action("toggle-search", "_focus_search")
         add_window_action("shortcuts", "show_shortcuts_window")
         add_window_action("about", "show_about_dialog")
+        add_window_action("settings", "open_settings")
 
         # Scope shortcuts need a distinct action per scope, because an
         # accelerator is bound to an action rather than to a parameter.

@@ -1,0 +1,200 @@
+"""App-level settings (auto-check toggles), persisted privately like ``ui.json``.
+
+Owns ``~/.local/state/appector/settings.json``: the path, the defaults, the
+tolerant load and the single writer. It deliberately lives in the state
+directory rather than in ``ui.json`` — preferences are not transient window
+state, and the backup (roadmap phase 4) restores settings on its own — and
+it has no GSettings dependency, consistent with the rest of the file-based
+state (roadmap §3).
+
+Both auto-check toggles default to **off** (roadmap §9.1): the README
+promises no background update check, so the feature is opt-in through a
+one-time prompt on first run rather than a silent default.
+
+The load is defensive in the same way ``UiState.load_ui_state`` is: a
+missing, corrupt, symlinked or hand-edited file falls back to ``DEFAULTS``
+instead of failing, and values that do not match the schema are dropped one
+key at a time so a typo cannot send the scheduler a nonsense delay.
+"""
+
+import json
+import logging
+import os
+import stat
+
+from . import paths
+from ._proc import _log_action
+
+logger = logging.getLogger(__name__)
+
+SETTINGS_FILE_NAME = "settings.json"
+
+# The schema version this build writes. A file carrying any other schema is
+# ignored wholesale: applying a future version's keys by halves is worse
+# than falling back to the defaults this build knows how to honour.
+SCHEMA = 1
+
+DEFAULTS = {
+    "schema": SCHEMA,
+    "auto_check_app_updates": False,  # installed apps, silent (opt-in)
+    "auto_check_self_updates": False,  # Appector itself (opt-in)
+    "auto_check_opt_in_shown": False,  # one-time opt-in prompt was shown
+    "auto_check_interval_hours": 24,  # minimum gap between checks
+    "last_app_update_check": 0.0,  # unix timestamps
+    "last_self_update_check": 0.0,
+    "available_self_update": None,  # {"version": ..., "url": ...} cache
+    "pending_app_updates": 0,  # count shown in the subtitle
+}
+
+
+def _is_bool(value):
+    return type(value) is bool
+
+
+def _is_interval(value):
+    # type(x) is int, not isinstance: a stored ``true`` must not pass as 1.
+    return type(value) is int and 1 <= value <= 24 * 30
+
+
+def _is_timestamp(value):
+    return type(value) in (int, float) and value >= 0
+
+
+def _is_update_cache(value):
+    if value is None:
+        return True
+    if type(value) is not dict or set(value) - {"version", "url"}:
+        return False
+    return all(type(item) is str for item in value.values())
+
+
+def _is_count(value):
+    return type(value) is int and 0 <= value <= 10**6
+
+
+# Which values each setting may take. Anything else is dropped with the
+# default kept (or, for an unrecognised schema, the whole file is ignored).
+_VALIDATORS = {
+    "schema": lambda value: type(value) is int and value == SCHEMA,
+    "auto_check_app_updates": _is_bool,
+    "auto_check_self_updates": _is_bool,
+    "auto_check_opt_in_shown": _is_bool,
+    "auto_check_interval_hours": _is_interval,
+    "last_app_update_check": _is_timestamp,
+    "last_self_update_check": _is_timestamp,
+    "available_self_update": _is_update_cache,
+    "pending_app_updates": _is_count,
+}
+
+
+def settings_path():
+    """Where the settings live: the XDG state directory, not ``ui.json``."""
+    return paths.state_dir() / SETTINGS_FILE_NAME
+
+
+def load():
+    """The settings, merged over ``DEFAULTS``; never raises on a bad file."""
+    merged = dict(DEFAULTS)
+    try:
+        path = settings_path()
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            # S-08: refuse to read through a planted symlink.
+            flags |= os.O_NOFOLLOW
+        descriptor = os.open(path, flags)
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                # A directory or a device node at the path is not settings.
+                logger.warning("%s is not a regular file; using defaults", path)
+                return merged
+            with os.fdopen(descriptor, "rb") as handle:
+                descriptor = None  # ownership transferred to the file object
+                # S-11: a settings file is tiny; cap the read so a hostile
+                # or accidental huge file cannot exhaust memory.
+                raw = handle.read(1 << 20)
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+    except FileNotFoundError:
+        return merged
+    except OSError as error:
+        logger.warning("settings.json unreadable (%s); using defaults", error)
+        return merged
+
+    try:
+        stored = json.loads(raw)
+    except ValueError as error:
+        logger.warning("settings.json is not valid JSON (%s); using defaults", error)
+        return merged
+
+    if not isinstance(stored, dict):
+        logger.warning("settings.json is not an object; using defaults")
+        return merged
+    if stored.get("schema") != SCHEMA:
+        logger.warning(
+            "settings.json has schema %r, expected %r; using defaults",
+            stored.get("schema"),
+            SCHEMA,
+        )
+        return merged
+
+    for key, value in stored.items():
+        if key not in DEFAULTS:
+            logger.warning("settings.json: dropping unknown key %r", key)
+            continue
+        if not _VALIDATORS[key](value):
+            logger.warning("settings.json: dropping invalid %r (value %r)", key, value)
+            continue
+        merged[key] = value
+    return merged
+
+
+def save(settings):
+    """Persist *settings*, keeping only known keys with valid values."""
+    clean = {}
+    for key, default in DEFAULTS.items():
+        value = settings.get(key, default) if isinstance(settings, dict) else default
+        if not _VALIDATORS[key](value):
+            logger.warning("settings: refusing to store invalid %r (value %r)", key, value)
+            value = default
+        clean[key] = value
+    paths.write_private_json(settings_path(), clean)
+
+
+# The process-wide settings: the window, the Settings dialog, the app's
+# first-run prompt and (phase 2) the background scheduler must all read and
+# write the same dict, so it is loaded once and shared.
+_current = None
+
+
+def current():
+    """The process-wide settings, loaded on first use."""
+    global _current
+    if _current is None:
+        _current = load()
+    return _current
+
+
+def update(**values):
+    """Apply *values* to the process-wide settings and persist them.
+
+    A failed write is logged instead of raised: the callers are UI
+    callbacks (a toggle in the dialog, the first-run prompt) where an
+    exception would interrupt the interaction, and the in-memory values
+    are already current for the rest of the session. This mirrors how
+    ``UiState.save_ui_state`` reports a failure — an audit line, never a
+    traceback in the user's face.
+    """
+    store = current()
+    store.update(values)
+    try:
+        save(store)
+    except OSError as error:
+        _log_action(f"SETTINGS_SAVE_FAILED error={error}")
+    return store
+
+
+def reset():
+    """Drop the cached settings so the next ``current()`` re-reads the file."""
+    global _current
+    _current = None

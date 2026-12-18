@@ -287,7 +287,24 @@ itself.
 Install a downloaded package with `apt install ./file.deb` after reviewing the
 release and package.
 
-There is no background update check and no telemetry or analytics. Package
+### Background update checks (opt-in)
+
+Background checks are **off by default**. On first launch Appector offers to
+enable them once; the two toggles and the check interval (Daily or Weekly)
+live in **Settings…** in the main menu and can be changed at any time:
+
+- **Check for installed app updates** runs the same availability check as
+  **Check for installed app updates…** — silently, and never prompting for
+  authentication. The result is shown as a banner you open when you choose
+  to; nothing is updated without your confirmation.
+- **Check for Appector updates** requests the same GitHub release metadata as
+  the manual action and offers the newer version in the app.
+
+With both toggles off — the default — Appector makes no background network
+requests of its own. Declining the first-run prompt changes nothing about
+this: it only stops the prompt from reappearing.
+
+There is no telemetry or analytics. Package
 installation and update actions use the locally configured APT, Snap, or
 Flatpak services and their configured software sources; installing from
 Flathub may contact `https://dl.flathub.org/repo/flathub.flatpakrepo`.

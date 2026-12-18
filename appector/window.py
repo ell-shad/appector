@@ -7,6 +7,7 @@ gi.require_version("GdkPixbuf", "2.0")
 
 from gi.repository import Gtk, Adw, Gio, GLib
 
+from . import settings
 from .app_item import AppItem
 from .ui.controllers.maintenance import MaintenanceController
 from .ui.controllers.removal import RemovalController
@@ -29,6 +30,7 @@ from .ui.controllers.chrome import ChromeController
 from .flow import FlowCoordinator
 from ._proc import state_dir
 from .ui.a11y import _set_accessible_label
+from .ui.settings_dialog import SettingsDialog
 from .ui.shutdown import ShutdownCoordinator
 from .ui.ui_state import UiState
 
@@ -256,6 +258,9 @@ class MainWindow(Adw.ApplicationWindow):
         tools_section.append("Activity Log", "win.show-log")
         tools_section.append("Keyboard Shortcuts", "win.shortcuts")
         primary_menu_model.append_section("Tools", tools_section)
+
+        # Settings before About: it edits the app, About only describes it.
+        primary_menu_model.append("Settings…", "win.settings")
 
         # About last, unlabelled so it renders as a plain trailing item.
         primary_menu_model.append("About Appector", "win.about")
@@ -640,6 +645,70 @@ class MainWindow(Adw.ApplicationWindow):
     def show_about_dialog(self):
         """A-01: the about builder lives in the controller."""
         return self.dialogs.show_about_dialog()
+
+    # ------------------------------------------------------------
+    # Settings (roadmap phase 1)
+    # ------------------------------------------------------------
+
+    def open_settings(self):
+        """Show the Settings dialog (auto-check toggles and interval)."""
+        SettingsDialog(on_change=self._on_settings_changed).present(self)
+
+    def _on_settings_changed(self):
+        """Refresh whatever derives from the settings after a write.
+
+        The dialog has already persisted the new values, so this is only
+        about the UI: phase 2 parks the background-schedule re-arm here
+        (a check interval or a toggle changed, so the pending timeout is
+        recomputed) together with the update banner refresh. Nothing reads
+        the settings yet, so today there is nothing to refresh.
+        """
+        return None
+
+    def check_update_opt_in(self):
+        """The one-time first-run prompt for the auto-check toggles (§9.1).
+
+        Both toggles default off, so the first launch offers to turn them
+        on instead of assuming consent (R2 §4.2, R3 §6.3). The prompt is
+        recorded as shown *before* it is presented: declining — or closing
+        the window — is a decision, not a reset, and the user can still
+        opt in later from Settings…. Called from ``do_activate`` rather
+        than the map handler so it runs once per launch with a mapped
+        window to present on, and never from the tests' direct window
+        construction.
+        """
+        values = settings.current()
+        if values.get("auto_check_opt_in_shown"):
+            return
+        settings.update(auto_check_opt_in_shown=True)
+
+        alert = Adw.AlertDialog.new(
+            "Check for updates in the background?",
+            "Appector can periodically check whether updates are available "
+            "for your installed apps and for Appector itself. Nothing is "
+            "downloaded or installed without you, and with this off no "
+            "background check ever runs.\n\n"
+            "You can change this at any time in Settings…",
+        )
+        alert.add_response("not-now", "Not now")
+        alert.add_response("settings", "Settings…")
+        alert.add_response("enable", "Enable checks")
+        alert.set_response_appearance("enable", Adw.ResponseAppearance.SUGGESTED)
+        # The safe answer owns the keyboard default: a reflexive Enter must
+        # not turn background checks on, only a deliberate click may.
+        alert.set_default_response("not-now")
+        alert.set_close_response("not-now")
+        alert.connect("response", self._on_update_opt_in_response)
+        alert.present(self)
+
+    def _on_update_opt_in_response(self, _alert, response):
+        if response == "enable":
+            settings.update(
+                auto_check_app_updates=True,
+                auto_check_self_updates=True,
+            )
+        elif response == "settings":
+            self.open_settings()
 
     def on_check_appector_updates(self):
         """A-01: the self-update workflow lives in the controller."""
