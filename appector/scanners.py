@@ -24,6 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from ._proc import _run_command_raw
 from .models import AppEntry
 from .paths import appimage_dir, legacy_appimage_dir
 from .policy import SNAP_SKIP_NAMES, _base_package_name
@@ -340,33 +341,27 @@ def get_package_owners(paths) -> dict[str, str]:
         return {}
 
     try:
-        # stderr=DEVNULL is redundant with capture_output and would raise
-        # ValueError ("stdout and stderr arguments may not be used with
-        # capture_output") on every call; stdout/stderr come from
-        # capture_output instead.
-        #
         # dpkg-query -S treats its arguments as glob patterns, so
         # metacharacters in file names ([...] in a user launcher, say)
         # must be escaped for a literal match (F11).
-        result = subprocess.run(
+        returncode, output = _run_command_raw(
             [
                 "dpkg-query",
                 "-S",
                 "--",
                 *(_escape_dpkg_glob(p) for p in unique_paths),
             ],
-            text=True,
-            errors="replace",
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
             timeout=SCAN_TIMEOUT,
-            env=_dpkg_env(),
+            uses_apt=True,
         )
     except (OSError, subprocess.TimeoutExpired):
         return {}
 
+    if returncode != 0:
+        return {}
+
     owners: dict[str, str] = {}
-    for line in result.stdout.splitlines():
+    for line in output.splitlines():
         # dpkg-query -S prints "package[, local: ...]: /absolute/path".
         # The path follows the LAST colon on the line: package names can
         # contain colons (name:arch), paths cannot (they are absolute).
@@ -401,29 +396,20 @@ def scan_leftover_configs() -> list[AppEntry]:
     ``apt-get purge libfoo`` resolve to the native architecture and purge an
     installed instance of another architecture.
     """
-    result = subprocess.run(
+    returncode, output = _run_command_raw(
         [
             "dpkg-query",
             "-W",
             "-f=${db:Status-Abbrev}\t${binary:Package}\n",
         ],
-        text=True,
-        errors="replace",
-        # capture_output already provides stderr; passing it as well raises
-        # ValueError ("stdout and stderr arguments may not be used with
-        # capture_output") and made every leftover check fail.
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
         timeout=LIST_TIMEOUT,
-        env=_dpkg_env(),
+        uses_apt=True,
     )
-    if result.returncode != 0:
-        raise OSError(
-            result.stderr.strip() or "Could not list residual configurations."
-        )
+    if returncode != 0:
+        raise OSError("Could not list residual configurations.")
 
     apps: list[AppEntry] = []
-    for line in result.stdout.splitlines():
+    for line in output.splitlines():
         parts = line.split("\t", 1)
         if len(parts) < 2:
             continue
@@ -832,22 +818,19 @@ def scan_apt() -> list[AppEntry]:
     versions: dict[str, str] = {}
 
     try:
-        out = subprocess.check_output(
+        returncode, out = _run_command_raw(
             [
                 "dpkg-query",
                 "-W",
                 "-f=${binary:Package}\t${db:Status-Abbrev}\t${Version}\n",
             ],
-            text=True,
-            errors="replace",
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
             timeout=SCAN_TIMEOUT,
-            env=_dpkg_env(),
+            uses_apt=True,
         )
-    except FileNotFoundError:
-        # The tool is missing: scan_all reports this separately as
-        # "tool-missing", and direct callers get an empty source.
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return []
+
+    if returncode != 0:
         return []
 
     for line in out.splitlines():

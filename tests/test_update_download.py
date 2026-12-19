@@ -775,25 +775,23 @@ class VerificationTests(VerificationTestCase):
 class InstalledVersionTests(unittest.TestCase):
     def test_a_missing_dpkg_query_means_not_installed(self):
         with patch(
-            "appector.updater.subprocess.run", side_effect=FileNotFoundError
+            "appector.updater._run_command_raw", side_effect=FileNotFoundError
         ):
             self.assertIsNone(installed_deb_version())
 
     def test_a_dpkg_query_error_means_not_installed(self):
         with patch(
-            "appector.updater.subprocess.run",
-            side_effect=subprocess.TimeoutExpired(["dpkg-query"], 10),
+            "appector.updater._run_command_raw", return_value=(124, "timeout")
         ):
             self.assertIsNone(installed_deb_version())
 
     def test_an_installed_version_is_returned(self):
-        completed = subprocess.CompletedProcess([], 0, "0.4.2\n", "")
-        with patch("appector.updater.subprocess.run", return_value=completed):
+        with patch("appector.updater._run_command_raw", return_value=(0, "0.4.2\n")):
+            self.assertEqual(installed_deb_version(), "0.4.2")
             self.assertEqual(installed_deb_version(), "0.4.2")
 
     def test_a_package_that_is_not_appector_means_not_installed(self):
-        completed = subprocess.CompletedProcess([], 1, "", "no packages found")
-        with patch("appector.updater.subprocess.run", return_value=completed):
+        with patch("appector.updater._run_command_raw", return_value=(1, "no packages found")):
             self.assertIsNone(installed_deb_version())
 
 

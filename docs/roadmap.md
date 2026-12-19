@@ -243,8 +243,9 @@ Ongoing (not scheduled): incremental decomposition of `actions.py` (extract `man
 | 5.13 | Test-environment fix | ✅ | `test_pkexec_argv_carries_env_for_older_runner` patches `os.geteuid` |
 | 5.5 | Error-logging hygiene | ✅ | `ui_state.load_ui_state` `except (OSError, ValueError)` + log; `flow.py` two `InvalidTransition` catches → log instead of silent `pass` |
 | 5.4 | Shared confirm dialog helper | ✅ | `appector/ui/dialogs.py:confirm_flow()` — consolidated 4 duplicate consent/flow bookkeeping patterns in `removal.py`, `install_files.py`, `maintenance.py`, `details_window.py` |
+| 5.6 | Extract root-side backup helper | ✅ | `residual.py:_backup_user_conffiles()` wraps `_backup_residual_conffiles` + user lookup + chown; `_chown_tree()` moved here; both `handle_remove_apt` purge path and `handle_purge_residual` now use the single shared function |
 
-Not done (larger scope): 5.1 (parallel update checks), 5.2 (incremental scan display), 5.3 (scan cache), 5.6 (root-side backup helper), 5.7 (stray subprocess → `_proc.run`), 5.8 (shared update grouping). These remain for a later pass.
+Not done (larger scope): 5.1 (parallel update checks), 5.2 (incremental scan display), 5.3 (scan cache), 5.7 (stray subprocess → `_proc.run`), 5.8 (shared update grouping). These remain for a later pass.
 
 ---
 

@@ -22,6 +22,7 @@ from urllib.request import (
 )
 
 from . import paths
+from ._proc import _run_command_raw
 from .models import compare_debian_versions
 
 
@@ -146,12 +147,10 @@ def _debian_version(version):
     if not re.fullmatch(r"[0-9][A-Za-z0-9.+:~\-]*", version):
         raise ValueError("GitHub release version is not a valid Debian package version.")
     try:
-        result = subprocess.run(
+        returncode, output = _run_command_raw(
             ["dpkg", "--validate-version", version],
-            capture_output=True,
-            text=True,
             timeout=5,
-            check=False,
+            uses_apt=True,
         )
     except FileNotFoundError:
         # dpkg is the authority when it exists, but update checks must still
@@ -163,7 +162,7 @@ def _debian_version(version):
         return version
     except (OSError, subprocess.TimeoutExpired) as error:
         raise RuntimeError(f"Could not validate the release version: {error}") from error
-    if result.returncode != 0:
+    if returncode != 0:
         raise ValueError("GitHub release version is not a valid Debian package version.")
     return version
 
@@ -172,12 +171,10 @@ def _is_newer(latest, current):
     latest_version = _debian_version(latest)
     current_version = _debian_version(current)
     try:
-        result = subprocess.run(
+        returncode, output = _run_command_raw(
             ["dpkg", "--compare-versions", latest_version, "gt", current_version],
-            capture_output=True,
-            text=True,
             timeout=5,
-            check=False,
+            uses_apt=True,
         )
     except FileNotFoundError:
         # The in-tree comparator follows dpkg's algorithm, so a missing dpkg
@@ -189,9 +186,9 @@ def _is_newer(latest, current):
         return compare_debian_versions(latest_version, current_version) > 0
     except (OSError, subprocess.TimeoutExpired) as error:
         raise RuntimeError(f"Could not compare Debian package versions: {error}") from error
-    if result.returncode not in (0, 1):
+    if returncode not in (0, 1):
         raise RuntimeError("dpkg could not compare the application versions.")
-    return result.returncode == 0
+    return returncode == 0
 
 
 # The release metadata is parsed before anything is decided from it, so
@@ -509,19 +506,16 @@ def detect_apt_self_update():
     if not _apt_source_configured():
         return None
     try:
-        result = subprocess.run(
+        returncode, output = _run_command_raw(
             ["apt-cache", "policy", "appector"],
-            capture_output=True,
-            text=True,
             timeout=15,
-            check=False,
-            env=dict(os.environ, LC_ALL="C"),
+            uses_apt=True,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if result.returncode != 0:
+    if returncode != 0:
         return None
-    parsed = _parse_apt_policy(result.stdout)
+    parsed = _parse_apt_policy(output)
     installed = parsed["installed"]
     candidate = parsed["candidate"]
     if installed is None:
@@ -1047,27 +1041,23 @@ def _deb_control_fields(path):
             "be inspected — nothing will be installed unverified."
         )
     try:
-        result = subprocess.run(
+        returncode, output = _run_command_raw(
             ["dpkg-deb", "--field", str(path)],
-            capture_output=True,
-            text=True,
             timeout=60,
-            check=False,
-            env=dict(os.environ, LC_ALL="C"),
+            uses_apt=True,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise UpdateVerificationError(
             f"Could not read the package metadata: {error}"
         ) from error
-    if result.returncode != 0:
-        detail = (result.stderr or "").strip() or (
-            f"dpkg-deb exited with status {result.returncode}"
-        )
+    if returncode != 0:
+        # _run_command_raw returns combined stdout+stderr in output
+        detail = output.strip() or f"dpkg-deb exited with status {returncode}"
         raise UpdateVerificationError(
             "The downloaded file is not a readable Debian package: "
             f"{detail}"
         )
-    return Parser().parsestr(result.stdout)
+    return Parser().parsestr(output)
 
 
 def _versions_equal(first, second):
@@ -1079,16 +1069,14 @@ def _versions_equal(first, second):
     if first == second:
         return True
     try:
-        result = subprocess.run(
+        returncode, output = _run_command_raw(
             ["dpkg", "--compare-versions", first, "eq", second],
-            capture_output=True,
-            text=True,
             timeout=5,
-            check=False,
+            uses_apt=True,
         )
     except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
         return False
-    return result.returncode == 0
+    return returncode == 0
 
 
 def installed_deb_version():
@@ -1099,18 +1087,15 @@ def installed_deb_version():
     newer-than-installed comparison instead of guessing.
     """
     try:
-        result = subprocess.run(
+        returncode, output = _run_command_raw(
             ["dpkg-query", "-W", "-f=${Version}", "appector"],
-            capture_output=True,
-            text=True,
             timeout=10,
-            check=False,
-            env=dict(os.environ, LC_ALL="C"),
+            uses_apt=True,
         )
     except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
         return None
-    version = (result.stdout or "").strip()
-    return version if result.returncode == 0 and version else None
+    version = output.strip()
+    return version if returncode == 0 and version else None
 
 
 def verify_release_update(download, version, *, installed_version=None,
