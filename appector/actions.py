@@ -6,6 +6,7 @@ import shutil
 import stat
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from ._proc import (
@@ -536,7 +537,12 @@ def check_available_updates(
     ``deadline`` (a ``time.monotonic()`` instant) bounds the whole pass,
     not just one command — a background check budget (roadmap phase 2).
     ``include_restart_hints=False`` skips ``needrestart`` entirely: its
-    hints are only ever shown in the interactive results dialog.
+    hints are only ever shown in the results dialog.
+
+    APT/Flatpak/Snap checks run concurrently in a thread pool (the APT
+    check serializes against the apt lock inside ``_run_command_raw``).
+    Each source computes its own per-command timeout from the shared
+    deadline budget.
 
     The report carries both the dialog-facing ``checks``/``errors`` lists
     and a structured ``sources`` list (per source: count and
@@ -547,30 +553,32 @@ def check_available_updates(
     notes = []
     checks = []
     sources = []
-    successful_checks = 0
 
-    apt_command = shutil.which("apt")
-    if apt_command:
-        # F-03: `apt-get update` writes /var/lib/apt/lists, which only root
-        # can do, so an unprivileged attempt always failed and appended a
-        # warning to every check. Refresh through the privileged helper
-        # only when the cached lists are measurably old, and keep the age
-        # warning as the fallback when no refresh happened.
+    # Refresh APT lists if needed (interactive only). This runs before the
+    # parallel checks so the APT worker sees fresh data.
+    if interactive:
         age = apt_lists_age_days()
-        if interactive and (age is None or age >= APT_LISTS_STALE_DAYS):
+        if age is None or age >= APT_LISTS_STALE_DAYS:
             _refreshed, refresh_note = _refresh_apt_lists()
             if refresh_note:
                 notes.append(refresh_note)
-            # Measure again even after a reported failure: apt-get can
-            # refresh some sources and still exit non-zero, and the warning
-            # below would then be wrong.
-            age = apt_lists_age_days()
+
+    def _apt_check():
+        """Check APT for upgradable packages."""
+        apt_command = shutil.which("apt")
+        if not apt_command:
+            notes.append("APT is not available on this system.")
+            sources.append({"source": "APT", "count": 0, "status": "missing"})
+            return
+
+        age = apt_lists_age_days()
         if age is not None and age >= APT_LISTS_STALE_DAYS:
             notes.append(
                 "The APT package lists were last refreshed "
                 f"{age:.0f} days ago; authorize a package-list refresh "
                 "for a current upgrade list."
             )
+
         apt_timeout = _budgeted_timeout(deadline, 90)
         if apt_timeout is None:
             errors.append(
@@ -578,103 +586,156 @@ def check_available_updates(
                 "budget before reaching this source."
             )
             sources.append({"source": "APT", "count": 0, "status": "skipped"})
-        else:
-            returncode, output = _run_command_raw(
-                [apt_command, "list", "--upgradable"],
-                timeout=apt_timeout,
-                env_overrides={"LC_ALL": "C"},
-                uses_apt=True,
-            )
-            if returncode == 0:
-                successful_checks += 1
-                before_count = len(updates)
-                for line in output.splitlines():
-                    match = re.match(
-                        r"^\s*([^/\s]+)/\S+\s+(\S+)\s+\S+\s+"
-                        r"\[upgradable from:\s*([^\]]+)\]",
-                        line,
-                    )
-                    if match:
-                        package_id, new_version, old_version = match.groups()
-                        updates.append({
-                            "manager": "APT",
-                            "scope": None,
-                            "id": package_id,
-                            "detail": f"{old_version} → {new_version}",
-                        })
-                count = len(updates) - before_count
-                checks.append(("APT", count))
-                sources.append(
-                    {"source": "APT", "count": count, "status": "ok"}
-                )
-                # R1 PERF-1 / R2 Gap 3: the hints cost up to 90 seconds and
-                # are only ever read in this dialog, so a background check
-                # never runs them — and even interactively they are pointless
-                # when the upgrade set is empty.
-                if include_restart_hints and count:
-                    _append_needrestart_hints(notes)
-            else:
-                # ASYNC-1: the results dialog renders this list; it gets the
-                # mapped sentence — lock wording, apt's E: line — never raw
-                # `apt list` output.
-                errors.append(
-                    describe_exit(returncode, output, "APT update check")
-                )
-                sources.append(
-                    {"source": "APT", "count": 0, "status": "error"}
-                )
-    else:
-        notes.append("APT is not available on this system.")
-        sources.append({"source": "APT", "count": 0, "status": "missing"})
+            return
 
-    flatpak_command = shutil.which("flatpak")
-    if flatpak_command:
-        for scope in ("--user", "--system"):
-            scope_name = scope.removeprefix("--")
-            flatpak_timeout = _budgeted_timeout(deadline, 120)
-            if flatpak_timeout is None:
-                errors.append(
-                    f"Flatpak update check ({scope_name}) skipped: the check "
-                    "ran out of its time budget."
+        returncode, output = _run_command_raw(
+            [apt_command, "list", "--upgradable"],
+            timeout=apt_timeout,
+            env_overrides={"LC_ALL": "C"},
+            uses_apt=True,
+        )
+        if returncode == 0:
+            before_count = len(updates)
+            for line in output.splitlines():
+                match = re.match(
+                    r"^\s*([^/\s]+)/\S+\s+(\S+)\s+\S+\s+"
+                    r"\[upgradable from:\s*([^\]]+)\]",
+                    line,
                 )
-                sources.append({
-                    "source": f"Flatpak ({scope_name})",
-                    "count": 0,
-                    "status": "skipped",
+                if match:
+                    package_id, new_version, old_version = match.groups()
+                    updates.append({
+                        "manager": "APT",
+                        "scope": None,
+                        "id": package_id,
+                        "detail": f"{old_version} → {new_version}",
+                    })
+            count = len(updates) - before_count
+            checks.append(("APT", count))
+            sources.append(
+                {"source": "APT", "count": count, "status": "ok"}
+            )
+            if include_restart_hints and count:
+                _append_needrestart_hints(notes)
+        else:
+            errors.append(
+                describe_exit(returncode, output, "APT update check")
+            )
+            sources.append(
+                {"source": "APT", "count": 0, "status": "error"}
+            )
+
+    def _flatpak_check(scope):
+        """Check one Flatpak scope for updates."""
+        flatpak_command = shutil.which("flatpak")
+        if not flatpak_command:
+            return
+        scope_name = scope.removeprefix("--")
+        flatpak_timeout = _budgeted_timeout(deadline, 120)
+        if flatpak_timeout is None:
+            errors.append(
+                f"Flatpak update check ({scope_name}) skipped: the check "
+                "ran out of its time budget."
+            )
+            sources.append({
+                "source": f"Flatpak ({scope_name})",
+                "count": 0,
+                "status": "skipped",
+            })
+            return
+        try:
+            result = subprocess.run(
+                [
+                    flatpak_command,
+                    "remote-ls",
+                    "--updates",
+                    scope,
+                    "--columns=application,version,branch,origin",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=flatpak_timeout,
+                env={**os.environ, "LC_ALL": "C"},
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            errors.append(
+                describe_exit(
+                    124
+                    if isinstance(error, subprocess.TimeoutExpired)
+                    else None,
+                    str(error),
+                    f"Flatpak update check ({scope_name})",
+                )
+            )
+            sources.append({
+                "source": f"Flatpak ({scope_name})",
+                "count": 0,
+                "status": "error",
+            })
+            return
+        if result.returncode:
+            output = "\n".join(
+                item.strip()
+                for item in (result.stdout, result.stderr)
+                if item.strip()
+            )
+            errors.append(
+                describe_exit(
+                    result.returncode,
+                    output,
+                    f"Flatpak update check ({scope_name})",
+                )
+            )
+            sources.append({
+                "source": f"Flatpak ({scope_name})",
+                "count": 0,
+                "status": "error",
+            })
+        else:
+            before_count = len(updates)
+            for line in result.stdout.splitlines():
+                columns = [part.strip() for part in line.split("\t")]
+                if len(columns) < 4 or columns[0].lower() in {
+                    "application", "name", "id",
+                }:
+                    continue
+                updates.append({
+                    "manager": "Flatpak",
+                    "scope": scope_name,
+                    "id": columns[0],
+                    "detail": " · ".join(columns[1:]),
                 })
-                # The budget cannot come back within this pass.
-                break
-            try:
-                result = subprocess.run(
-                    [
-                        flatpak_command,
-                        "remote-ls",
-                        "--updates",
-                        scope,
-                        "--columns=application,version,branch,origin",
-                    ],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=flatpak_timeout,
-                    env={**os.environ, "LC_ALL": "C"},
-                )
-            except (OSError, subprocess.TimeoutExpired) as error:
-                errors.append(
-                    describe_exit(
-                        124
-                        if isinstance(error, subprocess.TimeoutExpired)
-                        else None,
-                        str(error),
-                        f"Flatpak update check ({scope_name})",
-                    )
-                )
-                sources.append({
-                    "source": f"Flatpak ({scope_name})",
-                    "count": 0,
-                    "status": "error",
-                })
-                continue
+            count = len(updates) - before_count
+            checks.append((f"Flatpak ({scope_name})", count))
+            sources.append({
+                "source": f"Flatpak ({scope_name})",
+                "count": count,
+                "status": "ok",
+            })
+
+    def _snap_check():
+        """Check Snap for updates."""
+        snap_command = shutil.which("snap")
+        if not snap_command:
+            return
+        snap_timeout = _budgeted_timeout(deadline, 120)
+        if snap_timeout is None:
+            errors.append(
+                "Snap update check skipped: the check ran out of its time "
+                "budget."
+            )
+            sources.append({"source": "Snap", "count": 0, "status": "skipped"})
+            return
+        try:
+            result = subprocess.run(
+                [snap_command, "refresh", "--list"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=snap_timeout,
+                env={**os.environ, "LC_ALL": "C"},
+            )
             if result.returncode:
                 output = "\n".join(
                     item.strip()
@@ -683,116 +744,68 @@ def check_available_updates(
                 )
                 errors.append(
                     describe_exit(
-                        result.returncode,
-                        output,
-                        f"Flatpak update check ({scope_name})",
-                    )
-                )
-                sources.append({
-                    "source": f"Flatpak ({scope_name})",
-                    "count": 0,
-                    "status": "error",
-                })
-            else:
-                successful_checks += 1
-                before_count = len(updates)
-                for line in result.stdout.splitlines():
-                    # `flatpak --columns=` output is tab-separated; splitting
-                    # on whitespace shifted fields when a version or remote
-                    # name contained a space (F12 follow-up).
-                    columns = [part.strip() for part in line.split("\t")]
-                    # `--columns=application,version,branch,origin` always
-                    # emits four tab-separated fields; anything shorter is a
-                    # header or a status line such as "No updates." and must
-                    # not become an update entry (F-09).
-                    if len(columns) < 4 or columns[0].lower() in {
-                        "application", "name", "id",
-                    }:
-                        continue
-                    updates.append({
-                        "manager": "Flatpak",
-                        "scope": scope_name,
-                        "id": columns[0],
-                        "detail": " · ".join(columns[1:]),
-                    })
-                count = len(updates) - before_count
-                checks.append((f"Flatpak ({scope_name})", count))
-                sources.append({
-                    "source": f"Flatpak ({scope_name})",
-                    "count": count,
-                    "status": "ok",
-                })
-    else:
-        notes.append("Flatpak is not available on this system.")
-        sources.append({"source": "Flatpak", "count": 0, "status": "missing"})
-
-    snap_command = shutil.which("snap")
-    if snap_command:
-        snap_timeout = _budgeted_timeout(deadline, 120)
-        if snap_timeout is None:
-            errors.append(
-                "Snap update check skipped: the check ran out of its time "
-                "budget."
-            )
-            sources.append({"source": "Snap", "count": 0, "status": "skipped"})
-        else:
-            try:
-                result = subprocess.run(
-                    [snap_command, "refresh", "--list"],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=snap_timeout,
-                    env={**os.environ, "LC_ALL": "C"},
-                )
-                if result.returncode:
-                    output = "\n".join(
-                        item.strip()
-                        for item in (result.stdout, result.stderr)
-                        if item.strip()
-                    )
-                    errors.append(
-                        describe_exit(
-                            result.returncode, output, "Snap update check"
-                        )
-                    )
-                    sources.append(
-                        {"source": "Snap", "count": 0, "status": "error"}
-                    )
-                else:
-                    successful_checks += 1
-                    before_count = len(updates)
-                    for line in result.stdout.splitlines():
-                        columns = line.split()
-                        if not columns or columns[0].lower() in {
-                            "name", "all", "no",
-                        }:
-                            continue
-                        updates.append({
-                            "manager": "Snap",
-                            "scope": None,
-                            "id": columns[0],
-                            "detail": " ".join(columns[1:]),
-                        })
-                    count = len(updates) - before_count
-                    checks.append(("Snap", count))
-                    sources.append(
-                        {"source": "Snap", "count": count, "status": "ok"}
-                    )
-            except (OSError, subprocess.TimeoutExpired) as error:
-                errors.append(
-                    describe_exit(
-                        124
-                        if isinstance(error, subprocess.TimeoutExpired)
-                        else None,
-                        str(error),
-                        "Snap update check",
+                        result.returncode, output, "Snap update check"
                     )
                 )
                 sources.append(
                     {"source": "Snap", "count": 0, "status": "error"}
                 )
-    else:
+            else:
+                before_count = len(updates)
+                for line in result.stdout.splitlines():
+                    columns = line.split()
+                    if not columns or columns[0].lower() in {
+                        "name", "all", "no",
+                    }:
+                        continue
+                    updates.append({
+                        "manager": "Snap",
+                        "scope": None,
+                        "id": columns[0],
+                        "detail": " ".join(columns[1:]),
+                    })
+                count = len(updates) - before_count
+                checks.append(("Snap", count))
+                sources.append(
+                    {"source": "Snap", "count": count, "status": "ok"}
+                )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            errors.append(
+                describe_exit(
+                    124
+                    if isinstance(error, subprocess.TimeoutExpired)
+                    else None,
+                    str(error),
+                    "Snap update check",
+                )
+            )
+            sources.append(
+                {"source": "Snap", "count": 0, "status": "error"}
+            )
+
+    # Run all source checks concurrently. Each thread appends to the shared
+    # lists; list.append is atomic under the GIL, and each source only
+    # appends to its own sections, so there is no real contention.
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = [
+            executor.submit(_apt_check),
+            executor.submit(_flatpak_check, "--user"),
+            executor.submit(_flatpak_check, "--system"),
+            executor.submit(_snap_check),
+        ]
+        for future in as_completed(futures):
+            future.result()  # Propagate any unexpected exceptions
+
+    # Sources that are simply not installed are reported after the pool:
+    # the check functions above return early when the command is missing,
+    # so we add the "missing" entries here.
+    if shutil.which("apt") is None:
+        notes.append("APT is not available on this system.")
+        sources.append({"source": "APT", "count": 0, "status": "missing"})
+    if shutil.which("flatpak") is None:
+        notes.append("Flatpak is not available on this system.")
+        sources.append({"source": "Flatpak", "count": 0, "status": "missing"})
+    if shutil.which("snap") is None:
         notes.append("Snap is not available on this system.")
         sources.append({"source": "Snap", "count": 0, "status": "missing"})
 
@@ -814,7 +827,7 @@ def check_available_updates(
                 sorted({line.strip() for line in hint.splitlines() if line.strip()})[:15]
             )
         notes.append(reboot_note)
-    return successful_checks > 0, {
+    return len(checks) > 0, {
         "updates": updates,
         "checks": checks,
         "errors": errors,

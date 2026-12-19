@@ -130,9 +130,9 @@ class FlatpakUpdateCheckErrorTests(unittest.TestCase):
             present=("apt", "flatpak"), flatpak_error=error
         )
 
-        self.assertEqual(
-            errors[0],
+        self.assertIn(
             "The Flatpak update check (user) timed out and was stopped.",
+            errors,
         )
 
 
