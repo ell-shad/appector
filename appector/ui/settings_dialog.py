@@ -17,6 +17,8 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
+from datetime import datetime
+
 from gi.repository import Adw, Gtk
 
 from .. import settings as settings_store
@@ -89,7 +91,34 @@ class SettingsDialog(Adw.Dialog):
         updates.add(self.interval_row)
         page.add(updates)
 
+        # Informational: when the last inventory backup was written
+        # (roadmap §6.2). Creating one lives in the main menu's Backup
+        # section, so this row reports rather than triggers.
+        backup = Adw.PreferencesGroup()
+        backup.set_title("Backup")
+        backup.set_description(
+            "Create a portable snapshot of your app list, settings and "
+            "marks from Create backup… in the main menu."
+        )
+        self.backup_row = Adw.ActionRow()
+        self.backup_row.set_title("Last backup")
+        self.backup_row.set_subtitle(
+            self._last_backup_subtitle(values["last_backup"])
+        )
+        backup.add(self.backup_row)
+        page.add(backup)
+
         self.set_child(page)
+
+    @staticmethod
+    def _last_backup_subtitle(timestamp):
+        if not timestamp:
+            return "Never"
+        try:
+            when = datetime.fromtimestamp(timestamp).astimezone()
+        except (OSError, OverflowError, ValueError):
+            return "Unknown"
+        return when.strftime("%Y-%m-%d %H:%M")
 
     def _on_app_updates_toggled(self, row, *_args):
         settings_store.update(auto_check_app_updates=row.get_active())

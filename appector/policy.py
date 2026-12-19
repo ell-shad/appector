@@ -249,6 +249,19 @@ APT_MAX_REMOVALS = 100
 # as shell syntax rather than a name. Single definition (F15).
 SAFE_PACKAGE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+:-]*$")
 
+# The Snap and Flatpak rules sit next to the APT rule so the root-side
+# helper and the client cannot drift apart — the backup loader (roadmap
+# §6.1) re-validates a file that never reaches root, but with these same
+# objects.
+SNAP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+FLATPAK_REF_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9._-]+)*$")
+# A Flatpak *app id* is narrower than a ref: reverse-DNS with at least two
+# components. A request may legitimately name a branch-qualified ref, so the
+# helper keeps FLATPAK_REF_RE; stored inventory entries are app ids, so the
+# backup loader demands the dotted shape and refuses anything snap-shaped
+# ("firefox") or single-segment.
+FLATPAK_APP_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+)+$")
+
 
 def _normalize_package_id(name: str) -> str:
     return str(name or "").strip().split(":")[0].lower()

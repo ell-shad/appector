@@ -164,6 +164,7 @@ class ChromeController:
         add_window_action("check-appector-updates", "on_check_appector_updates")
         add_window_action("export-app-list", "on_export_app_list_clicked")
         add_window_action("export-app-list-json", "on_export_app_list_json_clicked")
+        add_window_action("create-backup", "on_create_backup_clicked")
 
         add_window_action("show-log", "on_show_log_clicked")
         add_window_action("refresh", "on_reload_clicked")

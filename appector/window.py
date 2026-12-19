@@ -20,6 +20,7 @@ from .ui.controllers.selection import SelectionController
 from .ui.controllers.marks import MarksController
 from .ui.controllers.scope import ScopeController
 from .ui.controllers.dialogs import DialogsController
+from .ui.controllers.backup import BackupController
 from .ui.controllers.scanning import ScanningController
 from .ui.controllers.columns import ColumnsController
 from .ui.controllers.context_menu import ContextMenuController
@@ -130,6 +131,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.updates = UpdatesController(self)
         # A-01 seam 5: the deb/flatpakref/AppImage file-install batch.
         self.install_files = InstallFilesController(self)
+        self.backup = BackupController(self)
         # A-01 seam 7: flatpak source install + Add-Flathub remote.
         self.flatpak_install = FlatpakInstallController(self)
         # A-01 seam 8: the install dialog's wiring + handlers.
@@ -253,6 +255,12 @@ class MainWindow(Adw.ApplicationWindow):
         export_section.append("Export as CSV…", "win.export-app-list")
         export_section.append("Export as JSON…", "win.export-app-list-json")
         primary_menu_model.append_section("Export", export_section)
+
+        # Backup: the portable counterpart of Export — a versioned manifest
+        # of the app list, settings and marks (roadmap §6).
+        backup_section = Gio.Menu()
+        backup_section.append("Create backup…", "win.create-backup")
+        primary_menu_model.append_section("Backup", backup_section)
 
         view_section = Gio.Menu()
         view_section.append(
@@ -624,6 +632,10 @@ class MainWindow(Adw.ApplicationWindow):
 
     def on_export_app_list_json_clicked(self, button=None):
         self.dialogs._show_export_app_list_dialog("json")
+
+    def on_create_backup_clicked(self, button=None):
+        """A-01: the backup workflow lives in its controller (roadmap §6)."""
+        self.backup.on_create_backup_clicked(button)
 
     def _export_installed_apps(self, path, file_format="csv"):
         """A-01: the export write + report lives in the dialog controller."""

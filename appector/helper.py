@@ -43,6 +43,8 @@ from .plans import (
 from .result import describe_exit
 from .policy import (
     APT_MAX_REMOVALS,
+    FLATPAK_REF_RE,
+    SNAP_NAME_RE,
     _is_safe_package_id,
     _parse_apt_simulation_install_set,
     _parse_apt_simulation_removed_packages,
@@ -74,8 +76,9 @@ ALLOWED_ACTIONS = {
 
 NONCE_RE = re.compile(r"^[0-9a-f]{32}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-SNAP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
-FLATPAK_REF_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9._-]+)*$")
+# SNAP_NAME_RE / FLATPAK_REF_RE come from .policy next to the APT rule, so
+# the client's backup validation and this root-side validation share one
+# definition (F15).
 DEB_PATH_RE = re.compile(r"^/[^\n]+\.[Dd][Ee][Bb]$")
 FLATPAKREF_PATH_RE = re.compile(r"^/[^\n]+\.[Ff][Ll][Aa][Tt][Pp][Aa][Kk][Rr][Ee][Ff]$")
 

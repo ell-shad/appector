@@ -56,6 +56,7 @@ DEFAULTS = {
     "auto_check_interval_hours": 24,  # minimum gap between checks
     "last_app_update_check": 0.0,  # unix timestamps
     "last_self_update_check": 0.0,
+    "last_backup": 0.0,  # when an inventory backup was last written
     "available_self_update": None,  # {"version": ..., "url": ...} cache
     # GitHub's ETag for the background self check (roadmap 5.3): an empty
     # string means "no conditional request yet".
@@ -68,6 +69,18 @@ DEFAULTS = {
     "app_update_ids": [],  # last seen "manager:id" set (change detection)
     "app_update_sources": [],  # [{"source", "count", "status"}, …]
 }
+
+# The subset a backup may carry and a restore may write back (roadmap
+# §6.1): preferences the user chose, never caches, timestamps or counters —
+# those describe *this* machine's last check and would be wrong, or
+# actively misleading, somewhere else. The schema key is never restorable
+# either: a backup must not be able to rewrite the settings format.
+RESTOREABLE = (
+    "auto_check_app_updates",
+    "auto_check_opt_in_shown",
+    "auto_check_self_updates",
+    "auto_check_interval_hours",
+)
 
 
 def _is_bool(value):
@@ -137,6 +150,7 @@ _VALIDATORS = {
     "auto_check_interval_hours": _is_interval,
     "last_app_update_check": _is_timestamp,
     "last_self_update_check": _is_timestamp,
+    "last_backup": _is_timestamp,
     "available_self_update": _is_update_cache,
     "self_update_etag": _is_etag,
     "pending_app_updates": _is_count,
