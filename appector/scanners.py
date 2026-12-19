@@ -11,12 +11,14 @@ F7), and APT identities are `name:arch` everywhere (F4, S2).
 
 import configparser
 import gzip
+import json
 import logging
 import os
 import re
 import shlex
 import shutil
 import subprocess
+import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -26,7 +28,7 @@ from urllib.parse import unquote, urlsplit
 
 from ._proc import _run_command_raw
 from .models import AppEntry
-from .paths import appimage_dir, legacy_appimage_dir
+from .paths import appimage_dir, legacy_appimage_dir, state_dir, write_private_json
 from .policy import SNAP_SKIP_NAMES, _base_package_name
 from .snap_meta import classify_snap, read_snap_metadata
 
@@ -1739,3 +1741,122 @@ def scan_all_incremental():
         }
         for future in as_completed(futures):
             yield future.result()
+
+
+# ---------------------------------------------------------------------------
+# Scan cache (roadmap 5.3)
+# ---------------------------------------------------------------------------
+
+SCAN_CACHE_FILE = "scan_cache.json"
+
+# Files/directories whose mtime invalidates the scan cache. When any of
+# these change, the cached scan is stale and must be refreshed.
+_CACHE_INVALIDATION_PATHS = (
+    "/var/lib/dpkg/status",  # APT package database
+)
+
+
+def scan_cache_path() -> Path:
+    """Return the path to the scan cache file."""
+    return state_dir() / SCAN_CACHE_FILE
+
+
+def _app_entry_to_dict(app: AppEntry) -> dict:
+    """Serialize an AppEntry to a JSON-serializable dict."""
+    return {
+        "name": app.name,
+        "manager": app.manager,
+        "source": app.source,
+        "package_id": app.package_id,
+        "version": app.version,
+        "installed_at": app.installed_at,
+        "category": app.category,
+        "is_gui_app": app.is_gui_app,
+        "details": app.details,
+        "icon": app.icon,
+        "exec_name": app.exec_name,
+        "is_duplicate": app.is_duplicate,
+        "duplicate_with": list(app.duplicate_with),
+        "installation": app.installation,
+        "apt_metadata": dict(app.apt_metadata),
+        "removal_paths": list(app.removal_paths),
+    }
+
+
+def _app_entry_from_dict(d: dict) -> AppEntry:
+    """Deserialize an AppEntry from a dict produced by _app_entry_to_dict."""
+    return AppEntry(
+        name=d["name"],
+        manager=d["manager"],
+        source=d["source"],
+        package_id=d["package_id"],
+        version=d.get("version", ""),
+        installed_at=d.get("installed_at"),
+        category=d.get("category", "Other"),
+        is_gui_app=d.get("is_gui_app", True),
+        details=d.get("details", ""),
+        icon=d.get("icon", ""),
+        exec_name=d.get("exec_name", ""),
+        is_duplicate=d.get("is_duplicate", False),
+        duplicate_with=list(d.get("duplicate_with", [])),
+        installation=d.get("installation", ""),
+        apt_metadata=dict(d.get("apt_metadata", {})),
+        removal_paths=list(d.get("removal_paths", [])),
+    )
+
+
+def save_scan_cache(apps: list[AppEntry], source_status: list) -> None:
+    """Persist scan results to the cache file for fast startup display."""
+    try:
+        cache = {
+            "timestamp": time.time(),
+            "apps": [_app_entry_to_dict(app) for app in apps],
+            "source_status": [list(s) for s in source_status],
+        }
+        write_private_json(scan_cache_path(), cache)
+    except OSError:
+        # Cache write failures must never abort a scan.
+        logger.debug("Scan cache write failed", exc_info=True)
+
+
+def load_scan_cache() -> tuple[list[AppEntry], list] | None:
+    """Load cached scan results, or None if the cache is missing or invalid.
+
+    Returns ``(apps, source_status)`` or ``None``.
+    """
+    path = scan_cache_path()
+    try:
+        raw = path.read_text(encoding="utf-8")
+        cache = json.loads(raw)
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+
+    # Validate cache freshness: invalidate if any tracked path changed.
+    if not _cache_is_valid(cache):
+        return None
+
+    try:
+        apps = [_app_entry_from_dict(d) for d in cache.get("apps", [])]
+        source_status = [tuple(s) for s in cache.get("source_status", [])]
+        return apps, source_status
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _cache_is_valid(cache: dict) -> bool:
+    """Return True if the cache is still valid based on path mtimes."""
+    cache_time = cache.get("timestamp", 0)
+    for path_str in _CACHE_INVALIDATION_PATHS:
+        try:
+            mtime = os.path.getmtime(path_str)
+            if mtime > cache_time:
+                return False
+        except OSError:
+            # Path doesn't exist or can't be read: treat as invalid.
+            return False
+    return True
+
+
+def is_cache_fresh() -> bool:
+    """Return True if a valid cache file exists and is not stale."""
+    return load_scan_cache() is not None

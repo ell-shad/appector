@@ -542,6 +542,15 @@ class MainWindow(Adw.ApplicationWindow):
         # Apply the coordinator-owned sensitivity first, so a window
         # created while another flow runs starts with dark controls.
         self.flow_ui._on_flow_changed()
+
+        # Phase 5.3: show cached scan results instantly, then refresh in
+        # the background. If no valid cache exists, the initial scan below
+        # provides the results.
+        cached = self.scanning.try_load_cache()
+        if cached is not None:
+            apps, source_status = cached
+            self.scanning.populate_apps(apps, source_status, flow=None)
+
         self.scanning.on_reload_clicked(self.reload_button)
 
     def save_ui_state(self):

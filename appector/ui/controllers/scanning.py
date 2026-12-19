@@ -18,7 +18,7 @@ from ...actions import app_key
 from ...app_item import AppItem
 from ...apt_metadata import enrich_apps_with_apt_metadata
 from ...models import mark_duplicate_apps
-from ...scanners import scan_all_incremental
+from ...scanners import scan_all_incremental, save_scan_cache, load_scan_cache
 from ..tasks import run_async
 
 
@@ -27,6 +27,13 @@ class ScanningController:
 
     def __init__(self, window):
         self.window = window
+
+    def try_load_cache(self):
+        """Try to load cached scan results for instant startup display.
+
+        Returns ``(apps, source_status)`` or ``None`` if no valid cache.
+        """
+        return load_scan_cache()
 
     def on_reload_clicked(self, button=None, gated=True):
         flow = None
@@ -90,6 +97,9 @@ class ScanningController:
         # U9/S11: attach the dpkg metadata the risk policy uses. The batched
         # query runs here, in the worker, not on the GTK thread.
         enrich_apps_with_apt_metadata(all_apps)
+
+        # Persist scan results to cache for fast startup (roadmap 5.3).
+        save_scan_cache(all_apps, all_status)
 
         # Final call: full replacement with mark pruning, duplicate
         # detection, flow finish, and gate release.
