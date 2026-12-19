@@ -256,10 +256,13 @@ Not done (larger scope): none — all Phase 5 items are complete.
 
 ## 8. Phase 6 — Deferred / later (explicit backlog)
 
+| # | Item | State | Where |
+|---|---|---|---|
+| 6.4 | Auto-scheduled backups | ✅ | `appector/ui/controllers/auto_backup.py` — GLib timer fires at the configured interval, builds a versioned inventory manifest via `build_backup`, writes it atomically to the chosen directory, applies retention (keep N most recent). Opt-in via `auto_backup` setting, defaults off. |
+
 - **Backup Layer 2 — selected user application data:** explicit app picker with path/size preview; Flatpak `~/.var/app/`, Snap `~/snap/`, selected XDG dirs; exclude caches by default; secret warnings; pre-restore backup; conflict choices (skip / backup-then-replace / restore-elsewhere); encryption via a mature backend (restic/age) **before** any off-device security claim; tar fallback must not claim encryption. (R4 Phase 4 + §6.2 Layer 2; R2 Phase 2/Option 2; R3 Option 3.)
 - **Backup Layer 3 — scoped system configuration:** only allowlisted paths (`/etc/apt/sources.list*`, `preferences*`, non-secret keyrings); dedicated narrowly-scoped helper action with plan binding; integrate with Timeshift/Btrfs/Snapper instead of an ad-hoc root copier. Needs its own ADR. (R4 Phase 5, §6.2 Layer 3; R2 Phase 2 §5.4.)
 - **Snapshot-before-every-destructive-action + restore UI for conffile backups** (R2 Phase 2; R4 Layer 2/3 overlap): generalize purge backup, add `restore-conffiles` helper action, retention by count+size, fix S-2 (move root-written backups to a root-owned dir such as `/var/backups/appector/<uid>/` — R2 S-2) at the same time.
-- **Auto-scheduled backups** on a GLib timer with retention, explicit destination picker (R3 Option 2, R1 non-goal "no cloud sync" — user picks any folder themselves).
 - **AppImage update discovery** via `.upd_info` ELF section (R2 §4.2 step 6) — optional.
 - **In-app "enable APT repository" action** (R2 option D) — needs ADR.
 - **"Undo last operation" best-effort rollback** (R3 Option 3, R2 Option 5 dpkg rollback) — messy semantics, defer.

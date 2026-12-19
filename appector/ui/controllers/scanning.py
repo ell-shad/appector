@@ -184,6 +184,7 @@ class ScanningController:
         # update check — never at startup-block, and later scans must not
         # postpone a check that is already due (the controller decides).
         self.window.auto_updates.on_scan_complete()
+        self.window.auto_backup.on_scan_complete()
         if flow is not None:
             self.window._release_flow(flow)
         return False

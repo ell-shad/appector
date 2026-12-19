@@ -29,6 +29,7 @@ from .ui.controllers.flow import FlowController
 from .ui.controllers.empty_state import EmptyStateController
 from .ui.controllers.chrome import ChromeController
 from .ui.controllers.auto_updates import AutoUpdateController
+from .ui.controllers.auto_backup import AutoBackupController
 from .flow import FlowCoordinator
 from ._proc import state_dir
 from .ui.a11y import _set_accessible_label
@@ -522,6 +523,7 @@ class MainWindow(Adw.ApplicationWindow):
         )
         self.auto_updates = AutoUpdateController(self)
         self.auto_updates.restore()
+        self.auto_backup = AutoBackupController(self)
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         outer.append(header)
@@ -723,6 +725,7 @@ class MainWindow(Adw.ApplicationWindow):
         """
         self.auto_updates.schedule()
         self.auto_updates.schedule_self()
+        self.auto_backup.schedule()
 
     def on_refresh_package_sources(self):
         """A-01/phase 2: the privileged list refresh lives in updates."""

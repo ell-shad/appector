@@ -68,6 +68,13 @@ DEFAULTS = {
     "app_update_last_success_at": 0.0,
     "app_update_ids": [],  # last seen "manager:id" set (change detection)
     "app_update_sources": [],  # [{"source", "count", "status"}, …]
+    # Auto-scheduled backups (roadmap Phase 6, item 4): off by default,
+    # opt-in like the background update check.
+    "auto_backup": False,  # enable scheduled inventory backups
+    "auto_backup_interval_hours": 24,  # minimum gap between scheduled backups
+    "auto_backup_keep": 10,  # how many scheduled backups to retain
+    "auto_backup_dir": "",  # destination directory; empty = state_dir/auto-backups
+    "last_auto_backup": 0.0,  # unix timestamp of last scheduled backup
 }
 
 # The subset a backup may carry and a restore may write back (roadmap
@@ -111,6 +118,11 @@ def _is_count(value):
 def _is_etag(value):
     """A cached HTTP ETag: a bounded string, or nothing at all."""
     return type(value) is str and len(value) <= 512
+
+
+def _is_optional_text(value):
+    """None or a bounded string (for optional directory paths)."""
+    return value is None or (type(value) is str and len(value) <= 4096)
 
 
 def _is_status(value):
@@ -159,6 +171,12 @@ _VALIDATORS = {
     "app_update_last_success_at": _is_timestamp,
     "app_update_ids": _is_id_list,
     "app_update_sources": _is_source_results,
+    # Auto-scheduled backup settings.
+    "auto_backup": _is_bool,
+    "auto_backup_interval_hours": _is_interval,
+    "auto_backup_keep": _is_count,
+    "auto_backup_dir": _is_optional_text,
+    "last_auto_backup": _is_timestamp,
 }
 
 
