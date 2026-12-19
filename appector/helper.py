@@ -52,6 +52,7 @@ from .policy import (
     _parse_apt_simulation_removed_packages,
 )
 from . import residual
+from . import settings
 
 PROTOCOL_VERSION = 1
 
@@ -88,6 +89,8 @@ ALLOWED_ACTIONS = {
     # Backup/restore Layer 2 (roadmap Phase 6, item 6.4e): plan-bound,
     # authenticated on every run.
     "restore-conffiles",
+    # Undo last operation (roadmap Phase 6, item 6.4g).
+    "undo-last-operation",
 }
 
 NONCE_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -439,6 +442,27 @@ def validate_request(request):
                 "Backup directory must be under /var/backups/appector/.",
             )
             normalized["backup_dir"] = backup_dir
+
+    if action == "undo-last-operation":
+        # Roadmap Phase 6, item 6.4g: undo last destructive operation by
+        # restoring conffiles from the last pre-purge backup. Bound to a
+        # plan like any other mutation.
+        packages = _string_list(request.get("packages"), "packages", 1000)
+        _require(packages, "At least one package identity is required.")
+        normalized["packages"] = packages
+        for package_id in packages:
+            _require(
+                _is_safe_package_id(package_id),
+                f"Unsafe package identity: {package_id!r}",
+            )
+        _require(
+            normalized["plan"].action == "undo-last-operation",
+            "Plan action does not match an undo operation.",
+        )
+        _require(
+            not normalized["plan"].removed_preview,
+            "An undo plan must not preview any removals.",
+        )
 
     return normalized
 
@@ -1214,6 +1238,110 @@ def handle_restore_conffiles(request, stream):
     return {"ok": bool(restored) and not errors, "message": message}
 
 
+def handle_undo_last_operation(request, stream):
+    """Undo last destructive operation (roadmap Phase 6, item 6.4g).
+
+    Reads the last pre-purge backup (from settings undo_backup_dir) and
+    restores the conffiles that were backed up. This is best-effort: if a
+    package was reinstalled since the backup, its conffiles may already be
+    present and won't be re-restored. Runs as root via pkexec so it can
+    write to root-owned conffile paths under allowlisted directories.
+    """
+    backup_dir_name = settings.current().get("undo_backup_dir")
+    if not backup_dir_name:
+        return {
+            "ok": False,
+            "message": "No previous backup available to undo. Nothing to do.",
+        }
+
+    backup_dir = Path(backup_dir_name)
+    manifest_path = backup_dir / "manifest.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        return {
+            "ok": False,
+            "message": f"Backup manifest is unreadable: {error}",
+        }
+
+    if manifest.get("status") != "complete":
+        return {
+            "ok": False,
+            "message": (
+                f"Backup at {backup_dir} is incomplete "
+                f"(status={manifest.get('status')!r}). Nothing restored."
+            ),
+        }
+
+    backed_up_packages = set(manifest.get("packages", []))
+    if not backed_up_packages:
+        return {
+            "ok": True,
+            "message": "Backup contains no packages. Nothing to restore.",
+        }
+
+    restored = 0
+    skipped = []
+    errors = []
+
+    for package_id in backed_up_packages:
+        package_records = [
+            r
+            for r in manifest.get("files", [])
+            if package_id in r.get("packages", [])
+        ]
+
+        if not package_records:
+            skipped.append(package_id)
+            continue
+
+        for record in package_records:
+            source_value = record.get("path", "")
+            if not source_value:
+                continue
+
+            source_path = Path(source_value)
+
+            # Only restore to allowlisted system paths (S-2).
+            if not residual._is_allowlisted_system_path(source_path):
+                skipped.append(f"{package_id}: {source_value} not restorable")
+                continue
+
+            rel_path = record.get("backup", "")
+            if not rel_path:
+                errors.append(
+                    f"{package_id}: {source_value} has no backup path"
+                )
+                continue
+
+            backup_file = backup_dir / rel_path
+            if not backup_file.is_file():
+                errors.append(
+                    f"{package_id}: {source_value} backup file "
+                    f"missing at {rel_path}"
+                )
+                continue
+
+            try:
+                source_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(str(backup_file), str(source_path))
+                restored += 1
+            except OSError as error:
+                errors.append(f"{package_id}: {source_value}: {error}")
+
+    message_parts = []
+    if restored:
+        message_parts.append(f"Restored {restored} conffile(s).")
+    if skipped:
+        message_parts.append(f"Skipped {len(skipped)} (no backup or missing).")
+    if errors:
+        message_parts.append(f"Errors: {'; '.join(errors[:3])}.")
+
+    message = " ".join(message_parts) if message_parts else "Nothing to restore."
+
+    return {"ok": bool(restored) and not errors, "message": message}
+
+
 def handle_remove_snap(request, stream):
     snap = shutil.which("snap")
     if not snap:
@@ -1518,6 +1646,7 @@ HANDLERS = {
     "snap-install": handle_snap_install,
     "install-flatpak-system": handle_install_flatpak_system,
     "restore-conffiles": handle_restore_conffiles,
+    "undo-last-operation": handle_undo_last_operation,
 }
 
 

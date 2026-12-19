@@ -233,4 +233,18 @@
     </defaults>
   </action>
 
+  <action id="com.appector.appector.undo-last-operation">
+    <description>Undo last destructive operation</description>
+    <description xml:lang="de">Letzte zerstörerische Operation rückgängig machen</description>
+    <message>Appector needs root rights to restore conffiles from the last pre-purge backup, undoing the last destructive operation.</message>
+    <message xml:lang="de">Appector benötigt Root-Rechte, um Konfigurationsdateien aus dem letzten Pre-Purge-Backup wiederherzustellen und die letzte zerstörerische Operation rückgängig zu machen.</message>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">undo-last-operation</annotate>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+
 </policyconfig>

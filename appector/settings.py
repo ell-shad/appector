@@ -75,6 +75,10 @@ DEFAULTS = {
     "auto_backup_keep": 10,  # how many scheduled backups to retain
     "auto_backup_dir": "",  # destination directory; empty = state_dir/auto-backups
     "last_auto_backup": 0.0,  # unix timestamp of last scheduled backup
+    # Undo last operation (roadmap Phase 6, item 6.4g): stores the directory
+    # of the last pre-purge backup so the user can undo a removal.
+    "undo_backup_dir": "",  # path to last pre-purge backup for undo
+    "undo_last_operation": 0.0,  # timestamp of last undoable operation
 }
 
 # The subset a backup may carry and a restore may write back (roadmap
@@ -177,6 +181,9 @@ _VALIDATORS = {
     "auto_backup_keep": _is_count,
     "auto_backup_dir": _is_optional_text,
     "last_auto_backup": _is_timestamp,
+    # Undo last operation settings.
+    "undo_backup_dir": _is_optional_text,
+    "undo_last_operation": _is_timestamp,
 }
 
 

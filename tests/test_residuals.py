@@ -1081,7 +1081,6 @@ class ManualRemovalSymlinkTests(unittest.TestCase):
 class PurgeBackupPruningTests(unittest.TestCase):
     def test_prune_keeps_newest(self):
         with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp)
             backup_root = Path(tmp) / "backup-root"
             backup_root.mkdir(parents=True)
             uid_dir = backup_root / str(os.geteuid())
