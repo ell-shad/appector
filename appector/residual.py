@@ -29,6 +29,7 @@ import hashlib
 import json
 import logging
 import os
+import pwd
 import re
 import shlex
 import shutil
@@ -56,6 +57,31 @@ from .policy import (
     _split_safe_package_ids,
     is_critical_apt_package_name,
 )
+
+
+def _chown_tree(root, uid, gid):
+    """Hand a root-written backup to the invoking user.
+
+    Symlinks are never followed: the backup may legitimately contain
+    symlinks (recreated conffile links), and chowning their *targets* would
+    transfer ownership of arbitrary files to the invoking user.
+    """
+    root = Path(root)
+    try:
+        for dirpath, _dirnames, filenames in os.walk(root):
+            os.chown(dirpath, uid, gid, follow_symlinks=False)
+            for filename in filenames:
+                try:
+                    os.chown(
+                        Path(dirpath) / filename,
+                        uid,
+                        gid,
+                        follow_symlinks=False,
+                    )
+                except OSError:
+                    pass
+    except OSError:
+        pass
 
 
 # Residual-config purge limits. Purging only deletes configuration files of
@@ -534,6 +560,30 @@ def _backup_residual_conffiles(package_ids, skip_unreadable=False):
     return backup_dir, sum(
         1 for record in manifest["files"] if record.get("type") in {"file", "symlink"}
     )
+
+
+def _backup_user_conffiles(package_ids, skip_unreadable=False):
+    """Shared backup + chown for pre-purge configuration backup.
+
+    Wraps `_backup_residual_conffiles` and handles the invoking user lookup
+    and chown. Used by both `handle_remove_apt` (with purge) and
+    `handle_purge_residual`. Returns (backup_dir, backed_up_count) or
+    (None, 0) when the invoking user cannot be determined (unlikely but
+    handled gracefully).
+    """
+    try:
+        user = pwd.getpwuid(os.geteuid())
+    except KeyError:
+        user = None
+
+    backup_dir, backed_up_count = _backup_residual_conffiles(
+        package_ids, skip_unreadable=skip_unreadable
+    )
+
+    if user is not None and backup_dir is not None:
+        _chown_tree(backup_dir, user.pw_uid, user.pw_gid)
+
+    return backup_dir, backed_up_count
 
 
 def _purge_backup_note(backup_dir, file_count):

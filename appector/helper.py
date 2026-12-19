@@ -895,21 +895,16 @@ def handle_remove_apt(request, stream):
         # running apt-get purge with no copy.
         from . import residual as residual_module
 
-        user = _target_user()
-        if user is not None:
-            os.environ["HOME"] = user.pw_dir
-            os.environ.pop("XDG_STATE_HOME", None)
         try:
             backup_dir, backed_up_count = (
-                residual_module._backup_residual_conffiles(packages)
+                residual_module._backup_user_conffiles(packages)
             )
         except OSError as error:
             return {
                 "ok": False,
                 "message": f"Backup failed; purge not run:\n{error}",
             }
-        if user is not None and backup_dir is not None:
-            _chown_tree(backup_dir, user.pw_uid, user.pw_gid)
+        if backup_dir is not None:
             backup_note = (
                 f"Pre-purge configuration backup written to {backup_dir} "
                 f"({backed_up_count} file(s))."
@@ -950,14 +945,7 @@ def handle_purge_residual(request, stream):
 
     from . import residual as residual_module
 
-    user = _target_user()
     backup_note = ""
-    backup_dir = None
-    if user is not None:
-        # Write the backup into the invoking user's state directory so they
-        # can inspect and restore it; the copy is chowned to them.
-        os.environ["HOME"] = user.pw_dir
-        os.environ.pop("XDG_STATE_HOME", None)
 
     try:
         status_map = residual_module._dpkg_status_map()
@@ -993,15 +981,14 @@ def handle_purge_residual(request, stream):
         }
 
     try:
-        backup_dir, backed_up_count = residual_module._backup_residual_conffiles(
+        backup_dir, backed_up_count = residual_module._backup_user_conffiles(
             packages,
             skip_unreadable=request.get("skip_unreadable_backup", False),
         )
     except OSError as error:
         return {"ok": False, "message": f"Backup failed; purge not run:\n{error}"}
 
-    if user is not None and backup_dir is not None:
-        _chown_tree(backup_dir, user.pw_uid, user.pw_gid)
+    if backup_dir is not None:
         backup_note = (
             f"Pre-purge configuration backup written to {backup_dir} "
             f"({backed_up_count} file(s))."
@@ -1009,6 +996,8 @@ def handle_purge_residual(request, stream):
         stream.emit(
             "backup", path=str(backup_dir), files=backed_up_count
         )
+    else:
+        backup_note = ""
 
     def _abort(message):
         # S9: a backup made for a purge that never starts is discarded
@@ -1070,31 +1059,6 @@ def handle_purge_residual(request, stream):
         "message": message,
         "returncode": result.returncode,
     }
-
-
-def _chown_tree(root, uid, gid):
-    """Hand a root-written backup to the invoking user.
-
-    Symlinks are never followed: the backup may legitimately contain
-    symlinks (recreated conffile links), and chowning their *targets* would
-    transfer ownership of arbitrary files to the invoking user.
-    """
-    root = Path(root)
-    try:
-        for dirpath, _dirnames, filenames in os.walk(root):
-            os.chown(dirpath, uid, gid, follow_symlinks=False)
-            for filename in filenames:
-                try:
-                    os.chown(
-                        Path(dirpath) / filename,
-                        uid,
-                        gid,
-                        follow_symlinks=False,
-                    )
-                except OSError:
-                    pass
-    except OSError:
-        pass
 
 
 def handle_remove_snap(request, stream):

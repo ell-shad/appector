@@ -512,7 +512,7 @@ class ProcessRequestTests(unittest.TestCase):
                           return_value="/usr/bin/apt-get"),
                     patch("appector.helper._simulate_apt"),
                     patch("appector.helper._run_streaming") as run,
-                    patch("appector.residual._backup_residual_conffiles") as backup,
+                    patch("appector.residual._backup_user_conffiles") as backup,
                 ):
                     result, events = self._run(request)
                 self.assertFalse(result["ok"])
@@ -583,12 +583,12 @@ class RemovePurgeBackupTests(unittest.TestCase):
             ),
             patch("appector.helper._critical_apt_gate", return_value=(True, "")),
             patch(
-                "appector.residual._backup_residual_conffiles", **backup_kwargs
+                "appector.residual._backup_user_conffiles", **backup_kwargs
             ) as backup,
             patch("appector.residual.prune_old_purge_backups"),
             patch("appector.helper._run_streaming", side_effect=fake_stream),
             patch("appector.helper._target_user", return_value=user),
-            patch("appector.helper._chown_tree"),
+            patch("appector.residual._chown_tree"),
             patch.dict(os.environ),
         ):
             result = helper.handle_remove_apt(request, stream)
