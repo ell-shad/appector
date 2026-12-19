@@ -1493,8 +1493,140 @@ def scan_appimage() -> list[AppEntry]:
 
 
 # ------------------------------------------------------------
-# Manual-install scanner
+# Application data scanners (Backup Layer 2)
 # ------------------------------------------------------------
+
+# Directory names to exclude from user data backups (caches, transient data).
+_BACKUP_EXCLUDE_DIRS = {
+    "cache",
+    ".cache",
+    "tmp",
+    ".tmp",
+    "runtime",
+    "logs",
+    "log",
+}
+
+# Common XDG data directories that may contain per-app user data.
+_XDG_DATA_DIRS = (
+    ".local/share",
+    ".config",
+)
+
+
+def _dir_size(path: Path) -> int:
+    """Total size of all files under *path*, following symlinks nowhere."""
+    total = 0
+    try:
+        for entry in path.rglob("*"):
+            try:
+                if entry.is_file() and not entry.is_symlink():
+                    total += entry.stat().st_size
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return total
+
+
+def _dir_has_only_cache_dirs(path: Path) -> bool:
+    """True if *path* contains only cache-style subdirectories (no real data)."""
+    try:
+        entries = [e for e in path.iterdir() if not e.name.startswith(".")]
+    except OSError:
+        return False
+    if not entries:
+        return False
+    return all(
+        e.is_dir() and e.name.lower() in _BACKUP_EXCLUDE_DIRS
+        for e in entries
+    )
+
+
+def scan_flatpak_user_data() -> list[dict]:
+    """Scan ``~/.var/app/`` for Flatpak user data directories.
+
+    Returns a list of dicts with ``name``, ``package_id`` (the Flatpak app ID),
+    ``path`` (the directory to back up), ``size`` (total bytes), and
+    ``exclude_caches`` (whether cache subdirs should be skipped).
+    """
+    home = Path.home()
+    var_app_dir = home / ".var" / "app"
+    if not var_app_dir.is_dir():
+        return []
+
+    results = []
+    try:
+        entries = sorted(var_app_dir.iterdir(), key=lambda p: p.name.lower())
+    except OSError:
+        return results
+
+    for app_dir in entries:
+        if not app_dir.is_dir() or app_dir.name.startswith("."):
+            continue
+        app_id = app_dir.name
+        size = _dir_size(app_dir)
+        # Heuristic: if the only subdirs are caches, mark as cache-only so
+        # the UI can offer to skip them.
+        exclude_caches = _dir_has_only_cache_dirs(app_dir)
+        results.append({
+            "name": app_id.replace("-", " ").replace("_", " ").title(),
+            "manager": "Flatpak",
+            "scope": "user",
+            "package_id": app_id,
+            "path": str(app_dir),
+            "size": size,
+            "exclude_caches": exclude_caches,
+            "source": "Flatpak user data",
+        })
+    return results
+
+
+def scan_snap_user_data() -> list[dict]:
+    """Scan ``~/snap/`` for Snap user data directories.
+
+    Returns a list of dicts with ``name``, ``package_id`` (the Snap name),
+    ``path`` (the ``current/`` revision directory to back up), ``size``
+    (total bytes), and ``exclude_caches``.
+    """
+    home = Path.home()
+    snap_dir = home / "snap"
+    if not snap_dir.is_dir():
+        return []
+
+    results = []
+    try:
+        entries = sorted(snap_dir.iterdir(), key=lambda p: p.name.lower())
+    except OSError:
+        return results
+
+    for snap_dir_entry in entries:
+        if not snap_dir_entry.is_dir() or snap_dir_entry.name.startswith("."):
+            continue
+        snap_name = snap_dir_entry.name
+        current_dir = snap_dir_entry / "current"
+        if not current_dir.is_dir():
+            continue
+        # Also check for a 'common' dir which persists across revisions
+        common_dir = snap_dir_entry / "common"
+        # Back up both current/ (active revision) and common/ (persistent)
+        data_dirs = [current_dir]
+        if common_dir.is_dir():
+            data_dirs.append(common_dir)
+        total_size = sum(_dir_size(d) for d in data_dirs)
+        exclude_caches = _dir_has_only_cache_dirs(current_dir)
+        results.append({
+            "name": snap_name.replace("-", " ").title(),
+            "manager": "Snap",
+            "scope": None,
+            "package_id": snap_name,
+            "path": str(current_dir),
+            "size": total_size,
+            "exclude_caches": exclude_caches,
+            "source": "Snap user data",
+            "extra_paths": [str(common_dir)] if common_dir.is_dir() else [],
+        })
+    return results
 
 
 def _default_binary_dirs(home: Path) -> list[Path]:
@@ -1782,6 +1914,8 @@ _SCANNERS = (
     ("Flatpak", "flatpak", scan_flatpak),
     ("AppImage", None, scan_appimage),
     ("Manual", None, scan_manual_apps),
+    ("Flatpak user data", None, scan_flatpak_user_data),
+    ("Snap user data", None, scan_snap_user_data),
 )
 
 

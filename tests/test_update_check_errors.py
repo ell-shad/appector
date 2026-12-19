@@ -115,12 +115,14 @@ class FlatpakUpdateCheckErrorTests(unittest.TestCase):
         )
         errors = _check_updates(present=("apt", "flatpak"), flatpak=result)
 
-        self.assertEqual(
-            errors[0],
+        # Both Flatpak scopes run concurrently, so the order of errors is
+        # non-deterministic: check membership instead of index.
+        self.assertIn(
             "Flatpak update check (user) failed: "
             "error: Unable to load summary from remote flathub",
+            errors,
         )
-        self.assertNotIn("second line", errors[0])
+        self.assertNotIn("second line", " ".join(errors))
 
     def test_a_flatpak_timeout_gets_the_canonical_timeout_wording(self):
         error = subprocess.TimeoutExpired(
