@@ -131,8 +131,13 @@ class ScanningController:
             self._set_scanning(False)
 
         # Keep the last per-source scan status for the UI (F6/U8).
+        # If incremental, append each source's status tuple; otherwise
+        # replace the whole list with the final result.
+        if self.window.scan_source_status is None:
+            self.window.scan_source_status = []
         if incremental:
-            self.window.scan_source_status.extend(source_status or [])
+            # source_status is a single (source, status, message) tuple
+            self.window.scan_source_status.append(source_status)
         else:
             self.window.scan_source_status = list(source_status or [])
         present_keys = {app_key(app) for app in apps}

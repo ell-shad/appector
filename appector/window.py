@@ -78,6 +78,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.updates_only = False
         self.update_ids = set()
         self.scope = "all"
+        # Phase 6 (R2): per-source scan status from the last scan.
+        self.scan_source_status = None
         self.show_installed_column = False
         # Scope-derived visibility flags, kept in sync by
         # `_sync_legacy_scope_flags`.

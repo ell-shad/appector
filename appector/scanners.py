@@ -1543,12 +1543,11 @@ def _dir_has_only_cache_dirs(path: Path) -> bool:
     )
 
 
-def scan_flatpak_user_data() -> list[dict]:
+def scan_flatpak_user_data() -> list[AppEntry]:
     """Scan ``~/.var/app/`` for Flatpak user data directories.
 
-    Returns a list of dicts with ``name``, ``package_id`` (the Flatpak app ID),
-    ``path`` (the directory to back up), ``size`` (total bytes), and
-    ``exclude_caches`` (whether cache subdirs should be skipped).
+    Returns a list of AppEntry objects for each Flatpak app found in
+    ~/.var/app/, with the app ID as both manager and package_id.
     """
     home = Path.home()
     var_app_dir = home / ".var" / "app"
@@ -1565,40 +1564,40 @@ def scan_flatpak_user_data() -> list[dict]:
         if not app_dir.is_dir() or app_dir.name.startswith("."):
             continue
         app_id = app_dir.name
-        size = _dir_size(app_dir)
-        # Heuristic: if the only subdirs are caches, mark as cache-only so
-        # the UI can offer to skip them.
-        exclude_caches = _dir_has_only_cache_dirs(app_dir)
-        results.append({
-            "name": app_id.replace("-", " ").replace("_", " ").title(),
-            "manager": "Flatpak",
-            "scope": "user",
-            "package_id": app_id,
-            "path": str(app_dir),
-            "size": size,
-            "exclude_caches": exclude_caches,
-            "source": "Flatpak user data",
-        })
+        results.append(
+            AppEntry(
+                name=app_id.replace("-", " ").replace("_", " ").title(),
+                manager="Flatpak",
+                source="Flatpak user data",
+                package_id=app_id,
+                version="",
+                installed_at=None,
+                category="Other",
+                is_gui_app=True,
+                details=str(app_dir),
+                icon="",
+                exec_name=app_id,
+            )
+        )
     return results
 
 
-def scan_snap_user_data() -> list[dict]:
+def scan_snap_user_data() -> list[AppEntry]:
     """Scan ``~/snap/`` for Snap user data directories.
 
-    Returns a list of dicts with ``name``, ``package_id`` (the Snap name),
-    ``path`` (the ``current/`` revision directory to back up), ``size``
-    (total bytes), and ``exclude_caches``.
+    Returns a list of AppEntry objects for each Snap app found in
+    ~/snap/, with the app ID as both manager and package_id.
     """
     home = Path.home()
     snap_dir = home / "snap"
     if not snap_dir.is_dir():
         return []
 
-    results = []
+    apps = []
     try:
         entries = sorted(snap_dir.iterdir(), key=lambda p: p.name.lower())
     except OSError:
-        return results
+        return apps
 
     for snap_dir_entry in entries:
         if not snap_dir_entry.is_dir() or snap_dir_entry.name.startswith("."):
@@ -1613,20 +1612,22 @@ def scan_snap_user_data() -> list[dict]:
         data_dirs = [current_dir]
         if common_dir.is_dir():
             data_dirs.append(common_dir)
-        total_size = sum(_dir_size(d) for d in data_dirs)
-        exclude_caches = _dir_has_only_cache_dirs(current_dir)
-        results.append({
-            "name": snap_name.replace("-", " ").title(),
-            "manager": "Snap",
-            "scope": None,
-            "package_id": snap_name,
-            "path": str(current_dir),
-            "size": total_size,
-            "exclude_caches": exclude_caches,
-            "source": "Snap user data",
-            "extra_paths": [str(common_dir)] if common_dir.is_dir() else [],
-        })
-    return results
+        apps.append(
+            AppEntry(
+                name=snap_name.replace("-", " ").title(),
+                manager="Snap",
+                source="Snap user data",
+                package_id=snap_name,
+                version="",
+                installed_at=None,
+                category="Other",
+                is_gui_app=True,
+                details=str(current_dir),
+                icon="",
+                exec_name=snap_name,
+            )
+        )
+    return apps
 
 
 def _default_binary_dirs(home: Path) -> list[Path]:
@@ -1645,40 +1646,52 @@ def _default_binary_dirs(home: Path) -> list[Path]:
 
 
 def _classify_manual_launcher(exec_line: str) -> tuple[str, str]:
-    """Return (source, category) hints for known non-app launcher types (F10)."""
-    lowered = exec_line.lower()
-    if re.search(r"(google-chrome|chromium|chrome).*--app=", lowered):
-        return "Chrome/Chromium web app", "Internet"
-    if re.search(r"\b(steam|steamcmd)\b|steam://", lowered):
-        return "Steam shortcut", "Games"
-    if re.search(r"\bwine(\b|\.exe)", lowered) or lowered.endswith(".exe"):
-        return "Wine program", "Other"
-    if re.search(r"\belectron\b", lowered) or "appimage" in lowered:
-        return "Bundled app", "Other"
-    return "Manual installation", ""
+    """Classify an exec line into (source, category_hint) for manual apps."""
+    exec_line = exec_line.strip()
+    # Remove any leading exec wrapper
+    first_token = exec_line.split()[0] if exec_line else ""
+    if first_token in EXEC_WRAPPERS and len(exec_line.split()) > 1:
+        first_token = exec_line.split()[1]
+    if first_token.startswith("/"):
+        source = "Manual"
+        if first_token.startswith("/usr/bin/") or first_token.startswith("/usr/sbin/"):
+            category_hint = "System"
+        elif first_token.startswith("/usr/local/"):
+            category_hint = "System"
+        elif "/opt/" in first_token:
+            category_hint = "Optional"
+        else:
+            category_hint = "User"
+    elif first_token.startswith("~/"):
+        source = "Manual"
+        category_hint = "User"
+    else:
+        source = "Manual"
+        category_hint = "System"
+    return source, category_hint
 
 
 def _resolve_exec_target(exec_line: str) -> Path | None:
-    """Absolute path of the executed target, without running anything (F10).
-
-    Only the first non-wrapper token is considered; the result must exist.
-    """
+    """Resolve an exec line to an absolute Path, or None if not resolvable."""
+    exec_line = exec_line.strip()
     if not exec_line:
         return None
-    try:
-        tokens = shlex.split(exec_line, posix=True)
-    except ValueError:
-        tokens = exec_line.split()
-    for token in tokens:
-        if not token or token.startswith("-") or token.startswith("%"):
-            continue
-        if ENV_ASSIGNMENT_RE.match(token):
-            continue
-        candidate = Path(token).expanduser()
-        if candidate.is_absolute():
-            return candidate if candidate.is_file() else None
-        resolved = shutil.which(token)
-        return Path(resolved) if resolved else None
+    first_token = exec_line.split()[0]
+    # Skip wrappers
+    if first_token in EXEC_WRAPPERS and len(exec_line.split()) > 1:
+        first_token = exec_line.split()[1]
+    if first_token.startswith("/"):
+        path = Path(first_token)
+        if path.is_file():
+            return path
+    elif first_token.startswith("~/"):
+        path = Path(first_token).expanduser()
+        if path.is_file():
+            return path
+    # Try which lookup
+    found = shutil.which(first_token)
+    if found:
+        return Path(found)
     return None
 
 
