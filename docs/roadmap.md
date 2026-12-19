@@ -246,8 +246,9 @@ Ongoing (not scheduled): incremental decomposition of `actions.py` (extract `man
 | 5.6 | Extract root-side backup helper | ✅ | `residual.py:_backup_user_conffiles()` wraps `_backup_residual_conffiles` + user lookup + chown; `_chown_tree()` moved here; both `handle_remove_apt` purge path and `handle_purge_residual` now use the single shared function |
 | 5.7 | Route stray `subprocess.run` through `_proc.run` | ✅ | `scanners.py` dpkg-query calls → `_run_command_raw`; `updater.py` apt-cache/dpkg/dpkg-deb/dpkg-query calls → `_run_command_raw`; APT lock serialization for all |
 | 5.8 | Shared update grouping/validation | ✅ | `actions.py:group_and_validate_updates()` — pure grouping function extracted from both `prepare_available_updates()` and `execute_available_updates()` |
+| 5.1 | Parallelize update-check sources | ✅ | `actions.py:check_available_updates()` runs APT/Flatpak(user+system)/Snap concurrently in ThreadPoolExecutor; each source computes its own timeout from the shared deadline budget |
 
-Not done (larger scope): 5.1 (parallel update checks), 5.2 (incremental scan display), 5.3 (scan cache). These remain for a later pass.
+Not done (larger scope): 5.2 (incremental scan display), 5.3 (scan cache). These remain for a later pass.
 
 ---
 
