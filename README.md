@@ -166,9 +166,11 @@ above fixes it, as does `sudo apt install ./appector_<version>_all.deb`.
 ### Upgrading from an earlier version
 
 Appector checks for updates on demand from **Check for Appector updates…** in
-the main menu. It contacts only GitHub's Releases API and opens the release
-page; it never downloads or installs anything by itself. Install the `.deb`
-manually as shown above.
+the main menu. It first asks the locally configured APT repository — a read of
+the package lists only, no network of its own and no authentication — and,
+when that source is not configured, falls back to GitHub's Releases API and
+opens the release page. It never downloads or installs anything by itself.
+Install the `.deb` manually as shown above.
 
 Note that GitHub does not return pre-releases from the "latest release"
 endpoint, so a version published as a pre-release will not be offered by the
@@ -277,8 +279,11 @@ removal never happens without a fresh preview and confirmation.
 
 ## Appector updates and network use
 
-**Check for Appector updates…** is a manual menu action. It requests the latest
-stable release metadata from
+**Check for Appector updates…** is a manual menu action. It first queries the
+configured APT repository for a newer `appector` candidate — reading the
+package lists only, so it neither makes its own network requests nor asks for
+authentication. If no APT source backs the installed package, it requests the
+latest stable release metadata from
 `https://api.github.com/repos/ell-shad/appector/releases/latest`.
 GitHub's `latest` endpoint excludes drafts and pre-releases, so versions
 published as pre-releases are not offered here. When a newer release is found,
@@ -286,6 +291,12 @@ Appector opens that release page; it never downloads or installs the update
 itself.
 Install a downloaded package with `apt install ./file.deb` after reviewing the
 release and package.
+
+When the newer version comes from the APT repository, the check instead offers
+to run the upgrade through that repository. The install reuses the ordinary
+**Install/Update** flow, so it asks for your administrator password through
+polkit and installs nothing without your confirmation; apt verifies the
+package against the repository's own signature.
 
 ### Background update checks (opt-in)
 
@@ -310,8 +321,15 @@ live in **Settings…** in the main menu and can be changed at any time:
     check — update them from their own source;
   - **Refresh package sources…** (same menu) is a separate action: it is
     the only step that can ask for authentication.
-- **Check for Appector updates** requests the same GitHub release metadata as
-  the manual action and offers the newer version in the app.
+- **Check for Appector updates** looks for a newer Appector in the configured
+  APT repository. The check is purely local — it reads the installed version
+  and the cached package lists, so it makes no network requests of its own and
+  never asks for authentication. A newer version is offered as an
+  **Appector X is available** banner whose **Update** button re-detects first
+  (a stale offer is dismissed) and then asks for confirmation before running
+  the upgrade through the existing APT flow. With no APT source backing the
+  installed package the check is silent for now; the GitHub release fallback
+  arrives with the verified-download work.
 
 With both toggles off — the default — Appector makes no background network
 requests of its own. Declining the first-run prompt changes nothing about

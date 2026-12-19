@@ -1,6 +1,8 @@
 import json
 import logging
+import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -363,4 +365,146 @@ def check_for_update(current_version, etag=None):
         "etag": received_etag,
         "assets": assets,
         "not_modified": False,
+    }
+
+
+# ---------------------------------------------------------------------------
+# The signed APT repository path (roadmap 5.2)
+# ---------------------------------------------------------------------------
+
+# Markers that identify the project's own APT source inside a
+# *configured* (uncommented) sources line: the repository URI and the
+# keyring the source must be signed with. Either one means apt verifies
+# this source with the archive key — the trust anchor for the whole
+# path, so no new privileged code is needed (R2 option B, R4 §5.2).
+APT_REPOSITORY_MARKERS = (
+    "ell-shad.github.io/appector",
+    "appector-archive-keyring",
+)
+
+# Root of the apt configuration, overridable in tests.
+_APT_ROOT = Path("/etc/apt")
+
+
+def _apt_source_configured():
+    """Whether the signed Appector APT source is configured on this host.
+
+    Scans ``sources.list`` and every file in ``sources.list.d`` (both
+    one-line ``.list`` and deb822 ``.sources`` formats) for a live line
+    naming the repository or its keyring. A commented-out or removed
+    source must not count: without it apt would never verify the upgrade
+    path we are about to offer.
+    """
+    paths = [_APT_ROOT / "sources.list"]
+    sources_dir = _APT_ROOT / "sources.list.d"
+    try:
+        if sources_dir.is_dir():
+            paths.extend(
+                sorted(path for path in sources_dir.iterdir() if path.is_file())
+            )
+    except OSError:
+        return False
+    for path in paths:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if any(marker in stripped for marker in APT_REPOSITORY_MARKERS):
+                return True
+    return False
+
+
+def _parse_apt_policy(output):
+    """Parse ``apt-cache policy appector`` into a small dict.
+
+    Returns ``{installed, candidate, from_repo}`` where ``from_repo``
+    says whether the *candidate's* version-table entry names our own
+    repository: a candidate offered by some other source does not make
+    this path available, because the signed repo is the trust anchor.
+    """
+    installed = None
+    candidate = None
+    current_version = None
+    from_repo = False
+    for line in output.splitlines():
+        match = re.match(r"^\s*Installed:\s*(\S+)\s*$", line)
+        if match:
+            installed = None if match.group(1) == "(none)" else match.group(1)
+            continue
+        match = re.match(r"^\s*Candidate:\s*(\S+)\s*$", line)
+        if match:
+            candidate = None if match.group(1) == "(none)" else match.group(1)
+            continue
+        # Version-table entries are "<version> <pin>" (the installed
+        # one optionally marked with asterisks). Origin lines carry a
+        # URI after the pin and never match this shape.
+        match = re.match(r"^\s*\*{0,3}\s*(\S+)\s+\d+\s*$", line)
+        if match:
+            current_version = match.group(1)
+            continue
+        if (
+            candidate
+            and current_version == candidate
+            and any(marker in line for marker in APT_REPOSITORY_MARKERS)
+        ):
+            from_repo = True
+    return {
+        "installed": installed,
+        "candidate": candidate,
+        "from_repo": from_repo,
+    }
+
+
+def detect_apt_self_update():
+    """Detect a newer Appector from the signed APT repository (roadmap 5.2).
+
+    Purely local — dpkg status plus the cached package lists, no network
+    and no polkit — because the trust anchor is apt's own GPG
+    verification of the configured source. A positive result is routed
+    by the caller through the existing ``apt-upgrade`` helper action, so
+    this adds zero privileged code.
+
+    Returns ``None`` when the question cannot be answered here (apt is
+    missing, the Appector source is not configured, or Appector is not
+    installed as a .deb), else a dict with ``available``, ``installed``
+    and ``candidate``. Never raises: a detection failure in a background
+    timer must degrade to "no answer", not to a crash.
+    """
+    if shutil.which("apt-cache") is None:
+        return None
+    if not _apt_source_configured():
+        return None
+    try:
+        result = subprocess.run(
+            ["apt-cache", "policy", "appector"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+            env=dict(os.environ, LC_ALL="C"),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    parsed = _parse_apt_policy(result.stdout)
+    installed = parsed["installed"]
+    candidate = parsed["candidate"]
+    if installed is None:
+        # Not installed as a .deb (source checkout, AppImage, …): apt
+        # has nothing to upgrade in place.
+        return None
+    try:
+        newer = candidate is not None and _is_newer(candidate, installed)
+    except (ValueError, RuntimeError):
+        # An uncomparable version pair means no trustworthy answer.
+        return None
+    return {
+        "available": bool(newer and parsed["from_repo"]),
+        "installed": installed,
+        "candidate": candidate,
     }

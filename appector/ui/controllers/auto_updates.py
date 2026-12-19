@@ -19,6 +19,12 @@ toggles from the settings store:
 What it deliberately never does: install anything. The banner's Review
 button re-runs the interactive check, so the report the user acts on is
 always fresh and always consented to.
+
+It also owns the *self*-update check (roadmap 5.2): same opt-in toggle,
+same interval, same guards, but a local-only worker that looks for a
+newer Appector in the signed APT repository — no network, no polkit —
+and surfaces the result as the "Appector X is available" banner whose
+Update button routes through the existing ``apt-upgrade`` helper.
 """
 
 import secrets
@@ -34,6 +40,7 @@ from gi.repository import Gio, GLib, Gtk
 
 from ...actions import check_available_updates
 from ... import settings
+from ...updater import detect_apt_self_update
 from ..tasks import run_async
 
 # One background check may span at most this long across all sources.
@@ -61,6 +68,11 @@ class AutoUpdateController:
         self.window = window
         self._source_id = None
         self._in_flight = False
+        # The self-update check (5.2) has its own timer and flag: the
+        # two checks share the toggle and interval but never block
+        # each other.
+        self._self_source_id = None
+        self._self_in_flight = False
         # A destroyed window must never be called back by a pending timer.
         window.connect("destroy", self._on_window_destroy)
 
@@ -75,6 +87,8 @@ class AutoUpdateController:
         """
         if self._source_id is None:
             self.schedule()
+        if self._self_source_id is None:
+            self.schedule_self()
 
     def schedule(self):
         """(Re)arm the timer from the current settings."""
@@ -101,8 +115,34 @@ class AutoUpdateController:
         if source_id is not None:
             GLib.source_remove(source_id)
 
+    def schedule_self(self):
+        """(Re)arm the self-update timer from the current settings (5.2)."""
+        if self._self_in_flight:
+            # The finish handler rearms against the fresh settings.
+            return
+        self.cancel_self()
+        values = settings.current()
+        if not values["auto_check_self_updates"]:
+            # Opt-in default (§9.1): off means no timer at all.
+            return
+        due = max(
+            0.0,
+            values["last_self_update_check"]
+            + values["auto_check_interval_hours"] * 3600
+            - time.time(),
+        )
+        delay = int(due) + SETTLE_SECONDS + secrets.randbelow(JITTER_SECONDS + 1)
+        self._self_source_id = GLib.timeout_add_seconds(delay, self._run_self)
+
+    def cancel_self(self):
+        """Drop the pending self-update timer, if any."""
+        source_id, self._self_source_id = self._self_source_id, None
+        if source_id is not None:
+            GLib.source_remove(source_id)
+
     def _on_window_destroy(self, *_args):
         self.cancel()
+        self.cancel_self()
 
     # -- the check ------------------------------------------------------
 
@@ -181,6 +221,81 @@ class AutoUpdateController:
         )
         self.schedule()
 
+    # -- the self-update check (roadmap 5.2) -----------------------------
+
+    def _run_self(self):
+        """The self-update timer's callback (same guards, local work)."""
+        self._self_source_id = None
+        values = settings.current()
+        if not values["auto_check_self_updates"]:
+            # The toggle went off while the timer waited.
+            return GLib.SOURCE_REMOVE
+        if self._self_in_flight:
+            # Single in-flight flag: never two self-checks at once.
+            return GLib.SOURCE_REMOVE
+        if self.window.coordinator.flow is not None:
+            # CONCUR-1: same rule as the app check — a live operation
+            # owns the machine, so retry instead of competing.
+            self._self_source_id = GLib.timeout_add_seconds(
+                RETRY_SECONDS, self._run_self
+            )
+            return GLib.SOURCE_REMOVE
+        # Deliberately no metered guard: the 5.2 detection reads dpkg
+        # status and the cached apt lists — zero network traffic. The
+        # GitHub fallback leg (5.3) applies its own metered guard.
+        self._start_self()
+        return GLib.SOURCE_REMOVE
+
+    def _start_self(self):
+        self._self_in_flight = True
+        # Stamp the attempt before the worker runs: a run that dies with
+        # the process must not leave a timer that retries forever.
+        settings.update(last_self_update_check=time.time())
+        run_async(
+            self._self_check_worker,
+            on_done=self._self_finished,
+            on_error=self._self_failed,
+            name="auto-self-check",
+        )
+
+    @staticmethod
+    def _self_check_worker():
+        """The silent self-update check: APT first, GitHub later (5.3)."""
+        found = detect_apt_self_update()
+        if found is None:
+            # No answer from the preferred path (no APT source
+            # configured, not a .deb install). The GitHub release
+            # fallback takes this slot with 5.3; for now this run is a
+            # no-op rather than an offer we cannot verify.
+            return {"available": False}
+        return found
+
+    def _self_finished(self, result):
+        self._self_in_flight = False
+        if not isinstance(result, dict):
+            result = {"available": False}
+        if result.get("available") and result.get("candidate"):
+            # Only strings: the settings validator's cache schema.
+            # Announce through the banner alone — no toast, no nag.
+            settings.update(
+                available_self_update={"version": str(result["candidate"])}
+            )
+            self.window.updates.show_self_update_banner(result)
+        else:
+            # A fresh "no update" must clear a stale offer (the package
+            # may have been upgraded outside Appector since the last
+            # check), but only touch the file when something was cached.
+            if settings.current()["available_self_update"] is not None:
+                settings.update(available_self_update=None)
+            self.window.updates.hide_self_update_banner()
+        self.schedule_self()
+
+    def _self_failed(self, error):
+        self._self_in_flight = False
+        # Same quiet rule as the app check: a background failure never
+        # opens a dialog; the cached offer (if any) stays on the banner.
+        self.schedule_self()
+
     # -- results --------------------------------------------------------
 
     def apply_report(self, success, message, *, announce=False):
@@ -250,6 +365,17 @@ class AutoUpdateController:
             self.window.updates.show_updates_banner(
                 values["pending_app_updates"], values["app_update_sources"]
             )
+        cached = values.get("available_self_update")
+        if (
+            isinstance(cached, dict)
+            and cached.get("version")
+            and "url" not in cached
+        ):
+            # 5.2's APT offer survives a restart too (announce, don't
+            # nag: the banner reappears, no toast). A cache with a "url"
+            # belongs to the GitHub download path (5.3) and restores
+            # through its own banner.
+            self.window.updates.show_self_update_banner(cached)
 
     def _publish_update_ids(self, ids):
         """Push the id set into the rows and the "Has updates" chip.

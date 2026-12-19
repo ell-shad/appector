@@ -25,7 +25,8 @@ from ...actions import (
     check_available_updates,
     execute_available_updates,
 )
-from ...updater import check_for_update
+from ... import settings
+from ...updater import check_for_update, detect_apt_self_update
 from ... import __version__
 from ..progress_dialog import TaskProgressDialog
 from ..tasks import CancelToken, run_async
@@ -39,6 +40,10 @@ class UpdatesController:
         # The running update installation's cancel token: a fresh one is
         # created each time the user confirms the results dialog.
         self._updates_cancel = None
+        # The self-update (5.2) install in progress: its finish reports
+        # differently from a regular installed-apps update.
+        self._self_update_install = False
+        self._self_update_version = None
 
     # -- background check presentation (phase 2) ------------------------
 
@@ -72,6 +77,117 @@ class UpdatesController:
     def on_updates_banner_clicked(self, *_args):
         """Review = re-run the interactive check (freshness + consent)."""
         self.on_check_updates_clicked()
+
+    # -- self-update banner (roadmap 5.2) --------------------------------
+
+    def show_self_update_banner(self, info):
+        """Offer the newer Appector found in the signed APT repository.
+
+        ``info`` is ``detect_apt_self_update()``'s result (or the
+        restored settings cache, which carries ``version`` instead of
+        ``candidate``). Informational until clicked: the Update button
+        re-detects first, so a stale offer can never start an install.
+        """
+        banner = getattr(self.window, "self_update_banner", None)
+        if banner is None:
+            return
+        version = str(
+            info.get("candidate") or info.get("version") or ""
+        ).strip()
+        if not version:
+            return
+        banner.set_title(f"Appector {version} is available.")
+        banner.set_button_label("Update")
+        banner.set_revealed(True)
+
+    def hide_self_update_banner(self):
+        banner = getattr(self.window, "self_update_banner", None)
+        if banner is not None:
+            banner.set_revealed(False)
+
+    def on_self_update_banner_clicked(self, *_args):
+        """Re-detect, then ask for consent; never install from a cache.
+
+        The cached offer may be stale (the package could have been
+        upgraded outside Appector since the check), so the click runs
+        the local detection again before anything is offered.
+        """
+        flow = self.window.begin_flow("Appector update")
+        if flow is None:
+            return
+        run_async(
+            detect_apt_self_update,
+            on_done=lambda found: self._self_update_preflight(flow, found),
+            on_error=lambda error: self._self_update_preflight_failed(
+                flow, error
+            ),
+            name="self-update-preflight",
+        )
+
+    def _self_update_preflight_failed(self, flow, error):
+        self.window._finish_flow(flow, "failed")
+        self.window._release_flow(flow)
+        self.window.show_message(
+            "Could not check for updates",
+            str(error),
+            Gtk.MessageType.ERROR,
+        )
+        return GLib.SOURCE_REMOVE
+
+    def _self_update_preflight(self, flow, found):
+        self.window._finish_flow(flow, "ok")
+        self.window._release_flow(flow)
+        if not (isinstance(found, dict) and found.get("available")):
+            # Stale cache: nothing newer from the signed repo right now.
+            self.hide_self_update_banner()
+            if settings.current()["available_self_update"] is not None:
+                settings.update(available_self_update=None)
+            if isinstance(found, dict):
+                self.window.show_toast("Appector is up to date.")
+            return GLib.SOURCE_REMOVE
+        dialog = Adw.AlertDialog.new(
+            f"Update Appector to {found['candidate']}?",
+            (
+                f"Installed version: {found['installed']}\n"
+                f"Available version: {found['candidate']}\n\n"
+                "The upgrade runs through your configured APT repository "
+                "and asks for your administrator password (polkit). "
+                "Nothing is installed without your confirmation."
+            ),
+        )
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("update", "Update")
+        dialog.set_response_appearance(
+            "update", Adw.ResponseAppearance.SUGGESTED
+        )
+        # The safe answer owns the keyboard default: a reflexive Enter
+        # must not start a system change, only a deliberate click may.
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+        dialog.connect("response", self._on_self_update_confirm, found)
+        dialog.present(self.window)
+        return GLib.SOURCE_REMOVE
+
+    def _on_self_update_confirm(self, _dialog, response, found):
+        if response != "update":
+            return
+        # The existing installed-apps flow is the whole privileged
+        # surface: Plan(apt-upgrade) → helper → root-side re-simulation
+        # → polkit's auth_admin_keep (roadmap 5.2, R4 §5.2).
+        self._self_update_install = True
+        self._self_update_version = str(found["candidate"])
+        self.start_available_updates(
+            [
+                {
+                    "manager": "APT",
+                    "scope": None,
+                    "id": "appector",
+                    "detail": (
+                        f"{found['installed']} → {found['candidate']}"
+                    ),
+                }
+            ]
+        )
 
     def on_refresh_package_sources(self, button=None):
         """Refresh the APT package lists as its own action (R4 §5.1 step 7).
@@ -380,6 +496,22 @@ class UpdatesController:
             self.window._finish_flow(flow, "cancelled")
         else:
             self.window._finish_flow(flow, "ok" if success else "failed")
+        if self._self_update_install:
+            # Roadmap 5.3 step 6, applied to the APT route: report the
+            # outcome, clear the offer, and say how the new version is
+            # picked up (the running process keeps the old code until a
+            # restart — no portable Gio restart exists).
+            self._self_update_install = False
+            version = self._self_update_version
+            self._self_update_version = None
+            if success and version:
+                self.hide_self_update_banner()
+                if settings.current()["available_self_update"] is not None:
+                    settings.update(available_self_update=None)
+                self.window.show_toast(
+                    f"Appector updated to {version} — restart to use the "
+                    "new version."
+                )
         if dialog:
             if cancelled:
                 dialog.finish_cancelled(message)
@@ -409,6 +541,14 @@ class UpdatesController:
         )
 
     def _check_appector_updates_worker(self, flow):
+        # Roadmap 5.2: the signed APT repository is the preferred
+        # answer — it is local, and apt's own GPG verification is the
+        # trust anchor. The GitHub release page stays the fallback for
+        # installs the repository does not cover.
+        found = detect_apt_self_update()
+        if found is not None:
+            GLib.idle_add(self._show_apt_self_update_result, flow, found)
+            return
         try:
             result = check_for_update(__version__)
             GLib.idle_add(self._show_appector_update_result, flow, result, None)
@@ -416,6 +556,42 @@ class UpdatesController:
             GLib.idle_add(
                 self._show_appector_update_result, flow, None, str(error)
             )
+
+    def _show_apt_self_update_result(self, flow, found):
+        # Terminal first: the gate may only open from a finished flow.
+        self.window._finish_flow(flow, "ok")
+        self.window._release_flow(flow)
+        if not found.get("available"):
+            self.window.show_toast(
+                "Appector is up to date in the configured APT repository."
+            )
+            return GLib.SOURCE_REMOVE
+        # The same cache and banner the background check uses, and an
+        # install offer here: this dialog is the consent step.
+        settings.update(
+            available_self_update={"version": str(found["candidate"])}
+        )
+        self.show_self_update_banner(found)
+        dialog = Adw.AlertDialog.new(
+            f"Appector {found['candidate']} is available",
+            (
+                f"Installed version: {found['installed']}\n"
+                f"Available version: {found['candidate']}\n\n"
+                "Install the upgrade through your configured APT "
+                "repository? It asks for your administrator password "
+                "(polkit) and installs nothing without it."
+            ),
+        )
+        dialog.add_response("close", "Close")
+        dialog.add_response("update", "Update")
+        dialog.set_response_appearance(
+            "update", Adw.ResponseAppearance.SUGGESTED
+        )
+        dialog.set_default_response("close")
+        dialog.set_close_response("close")
+        dialog.connect("response", self._on_self_update_confirm, found)
+        dialog.present(self.window)
+        return GLib.SOURCE_REMOVE
 
     def _show_appector_update_result(self, flow, result, error):
         # Terminal first: the gate may only open from a finished flow.

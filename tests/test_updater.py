@@ -14,7 +14,9 @@ from appector.updater import (
     VERIFY_OK,
     VERIFY_UNAVAILABLE,
     _is_newer,
+    _parse_apt_policy,
     check_for_update,
+    detect_apt_self_update,
     verify_checksum_signature,
 )
 
@@ -242,6 +244,254 @@ class UpdateCheckHardeningTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(RuntimeError, "invalid release"):
                 check_for_update("0.1.0")
+
+
+class AptPolicyParsingTests(unittest.TestCase):
+    """Roadmap 5.2: parse `apt-cache policy appector` conservatively."""
+
+    def test_reads_installed_candidate_and_origin(self):
+        output = (
+            "appector:\n"
+            "  Installed: 0.4.2\n"
+            "  Candidate: 0.5.0\n"
+            "  Version table:\n"
+            " *** 0.4.2 100\n"
+            "        100 /var/lib/dpkg/status\n"
+            "     0.5.0 500\n"
+            "        500 https://ell-shad.github.io/appector stable/main "
+            "amd64 Packages\n"
+        )
+
+        parsed = _parse_apt_policy(output)
+
+        self.assertEqual(parsed["installed"], "0.4.2")
+        self.assertEqual(parsed["candidate"], "0.5.0")
+        self.assertTrue(parsed["from_repo"])
+
+    def test_the_local_status_entry_is_not_the_repository(self):
+        output = (
+            "appector:\n"
+            "  Installed: 0.4.2\n"
+            "  Candidate: 0.4.2\n"
+            "  Version table:\n"
+            " *** 0.4.2 100\n"
+            "        100 /var/lib/dpkg/status\n"
+        )
+
+        parsed = _parse_apt_policy(output)
+
+        self.assertFalse(parsed["from_repo"])
+
+    def test_an_unreleased_candidate_stays_unmatched(self):
+        output = (
+            "appector:\n"
+            "  Installed: 0.4.2\n"
+            "  Candidate: (none)\n"
+            "  Version table:\n"
+            " *** 0.4.2 100\n"
+            "        100 /var/lib/dpkg/status\n"
+        )
+
+        self.assertIsNone(_parse_apt_policy(output)["candidate"])
+
+    def test_an_epoch_version_round_trips(self):
+        output = (
+            "appector:\n"
+            "  Installed: 1:0.4.2\n"
+            "  Candidate: 1:0.5.0\n"
+            "  Version table:\n"
+            " *** 1:0.4.2 100\n"
+            "        100 /var/lib/dpkg/status\n"
+            "     1:0.5.0 500\n"
+            "        500 https://ell-shad.github.io/appector stable/main "
+            "amd64 Packages\n"
+        )
+
+        parsed = _parse_apt_policy(output)
+
+        self.assertEqual(parsed["candidate"], "1:0.5.0")
+        self.assertTrue(parsed["from_repo"])
+
+
+class AptSelfUpdateDetectionTests(unittest.TestCase):
+    """Roadmap 5.2: local-only detection that never guesses."""
+
+    POLICY_NEWER = (
+        "appector:\n"
+        "  Installed: 0.4.2\n"
+        "  Candidate: 0.5.0\n"
+        "  Version table:\n"
+        " *** 0.4.2 100\n"
+        "        100 /var/lib/dpkg/status\n"
+        "     0.5.0 500\n"
+        "        500 https://ell-shad.github.io/appector stable/main "
+        "amd64 Packages\n"
+    )
+    POLICY_CURRENT = (
+        "appector:\n"
+        "  Installed: 0.5.0\n"
+        "  Candidate: 0.5.0\n"
+        "  Version table:\n"
+        " *** 0.5.0 100\n"
+        "        100 /var/lib/dpkg/status\n"
+    )
+    POLICY_FOREIGN = (
+        "appector:\n"
+        "  Installed: 0.4.2\n"
+        "  Candidate: 0.5.0\n"
+        "  Version table:\n"
+        " *** 0.4.2 100\n"
+        "        100 /var/lib/dpkg/status\n"
+        "     0.5.0 500\n"
+        "        500 http://mirror.example.org/appector stable/main "
+        "amd64 Packages\n"
+    )
+    POLICY_NOT_INSTALLED = (
+        "appector:\n"
+        "  Installed: (none)\n"
+        "  Candidate: 0.5.0\n"
+        "  Version table:\n"
+        "     0.5.0 500\n"
+        "        500 https://ell-shad.github.io/appector stable/main "
+        "amd64 Packages\n"
+    )
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.apt_root = Path(scratch.name)
+        (self.apt_root / "sources.list.d").mkdir()
+        patcher = patch("appector.updater._APT_ROOT", self.apt_root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        which = patch(
+            "appector.updater.shutil.which", return_value="/usr/bin/apt-cache"
+        )
+        which.start()
+        self.addCleanup(which.stop)
+
+    def _configure_source(self, text=None):
+        (self.apt_root / "sources.list.d" / "appector.list").write_text(
+            text
+            if text is not None
+            else "deb [signed-by=/etc/apt/keyrings/appector-archive-keyring.asc] "
+            "https://ell-shad.github.io/appector stable main\n",
+            encoding="utf-8",
+        )
+
+    def _detect(self, output, returncode=0, error=None):
+        if error is not None:
+            with patch("appector.updater.subprocess.run", side_effect=error):
+                return detect_apt_self_update()
+        result = subprocess.CompletedProcess([], returncode, output, "")
+        with patch("appector.updater.subprocess.run", return_value=result):
+            return detect_apt_self_update()
+
+    def test_a_newer_version_from_the_signed_repo_is_offered(self):
+        self._configure_source()
+
+        found = self._detect(self.POLICY_NEWER)
+
+        self.assertTrue(found["available"])
+        self.assertEqual(found["installed"], "0.4.2")
+        self.assertEqual(found["candidate"], "0.5.0")
+
+    def test_an_up_to_date_install_is_not_offered(self):
+        self._configure_source()
+
+        found = self._detect(self.POLICY_CURRENT)
+
+        self.assertFalse(found["available"])
+
+    def test_a_newer_version_from_another_source_is_not_offered(self):
+        # The signed repo is the trust anchor: a mirror we do not ship
+        # the key for must not be able to drive the install path.
+        self._configure_source()
+
+        found = self._detect(self.POLICY_FOREIGN)
+
+        self.assertFalse(found["available"])
+
+    def test_an_unconfigured_source_never_reaches_apt_cache(self):
+        # Detection short-circuits: no apt-cache run at all.
+        run = patch("appector.updater.subprocess.run")
+        mocked = run.start()
+        self.addCleanup(run.stop)
+
+        self.assertIsNone(detect_apt_self_update())
+
+        mocked.assert_not_called()
+
+    def test_a_commented_out_source_does_not_count(self):
+        self._configure_source(
+            "# deb [signed-by=...] https://ell-shad.github.io/appector "
+            "stable main\n"
+        )
+
+        self.assertIsNone(detect_apt_self_update())
+
+    def test_deb822_sources_format_is_supported(self):
+        (self.apt_root / "sources.list.d" / "appector.sources").write_text(
+            "Types: deb\n"
+            "URIs: https://ell-shad.github.io/appector\n"
+            "Suites: stable\n"
+            "Components: main\n"
+            "Signed-By: /etc/apt/keyrings/appector-archive-keyring.asc\n",
+            encoding="utf-8",
+        )
+        with patch(
+            "appector.updater.subprocess.run",
+            return_value=subprocess.CompletedProcess(
+                [], 0, self.POLICY_CURRENT, ""
+            ),
+        ):
+            found = detect_apt_self_update()
+
+        self.assertIsNotNone(found)
+
+    def test_a_not_installed_package_is_not_an_apt_upgrade(self):
+        # Running from a source checkout: there is nothing to upgrade.
+        self._configure_source()
+
+        found = self._detect(self.POLICY_NOT_INSTALLED)
+
+        self.assertIsNone(found)
+
+    def test_a_missing_apt_cache_is_no_answer(self):
+        self._configure_source()
+        with patch("appector.updater.shutil.which", return_value=None):
+            self.assertIsNone(detect_apt_self_update())
+
+    def test_failing_commands_and_errors_are_no_answers(self):
+        self._configure_source()
+
+        self.assertIsNone(self._detect("", returncode=100))
+        self.assertIsNone(self._detect("", error=OSError("boom")))
+        self.assertIsNone(
+            self._detect("", error=subprocess.TimeoutExpired(["apt-cache"], 15))
+        )
+
+    def test_detection_runs_no_privileged_commands(self):
+        # R4 §5.2: zero new privileged code — detection reads dpkg status
+        # and the cached lists only, never sudo/pkexec/dpkg --install.
+        self._configure_source()
+        seen = []
+
+        def _record(argv, **kwargs):
+            seen.append(list(argv))
+            if argv[0] == "dpkg":
+                # dpkg --validate-version, used by the in-process compare.
+                return subprocess.CompletedProcess([], 0, "", "")
+            return subprocess.CompletedProcess([], 0, self.POLICY_NEWER, "")
+
+        with patch("appector.updater.subprocess.run", side_effect=_record):
+            detect_apt_self_update()
+
+        self.assertTrue(seen)
+        for argv in seen:
+            self.assertIn(argv[0], ("apt-cache", "dpkg"))
+            if argv[0] == "dpkg":
+                self.assertIn(argv[1], ("--validate-version", "--compare-versions"))
 
 
 class VerifyChecksumSignatureTests(unittest.TestCase):

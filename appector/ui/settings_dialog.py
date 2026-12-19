@@ -55,7 +55,8 @@ class SettingsDialog(Adw.Dialog):
         self.self_updates_row = Adw.SwitchRow()
         self.self_updates_row.set_title("Check for Appector updates")
         self.self_updates_row.set_subtitle(
-            "Looks for a newer Appector release and offers it here."
+            "Looks for a newer Appector in your configured APT repository "
+            "and offers it here."
         )
         self.self_updates_row.set_active(bool(values["auto_check_self_updates"]))
 

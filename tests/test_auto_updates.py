@@ -18,6 +18,7 @@ import json
 import os
 import tempfile
 import time
+import typing
 import unittest
 import uuid
 from contextlib import contextmanager
@@ -214,6 +215,7 @@ class AutoUpdateControllerTests(unittest.TestCase):
         controller = getattr(self, "controller", None)
         if controller is not None:
             controller._source_id = None
+            controller._self_source_id = None
 
     def _destroy_window(self):
         window = getattr(self, "window", None)
@@ -227,6 +229,7 @@ class AutoUpdateControllerTests(unittest.TestCase):
             # Tests only ever arm *fake* timer ids: removing them from
             # the real GLib main context would just log a critical.
             window.auto_updates._source_id = None
+            window.auto_updates._self_source_id = None
         self.window = None
         try:
             window.destroy()
@@ -603,6 +606,575 @@ class AutoUpdateControllerTests(unittest.TestCase):
         self.assertEqual(
             settings.current()["app_update_status"], "up_to_date"
         )
+
+
+# ---------------------------------------------------------------------------
+# Self-update scheduling (roadmap 5.2)
+# ---------------------------------------------------------------------------
+
+
+@unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
+class SelfUpdateSchedulerTests(unittest.TestCase):
+    """The 5.2 timer: local-only, opt-in, and quiet on failure."""
+
+    FOUND: typing.ClassVar = {
+        "available": True, "installed": "0.4.2", "candidate": "0.5.0",
+    }
+    NONE_FOUND: typing.ClassVar = {
+        "available": False, "installed": "0.5.0", "candidate": "0.5.0",
+    }
+
+    def setUp(self):
+        state_home = tempfile.TemporaryDirectory()
+        self.addCleanup(state_home.cleanup)
+        self.state_home = state_home.name
+        patcher = patch.dict(os.environ, {"XDG_STATE_HOME": self.state_home})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        settings.reset()
+        self.addCleanup(settings.reset)
+
+        self.app = Adw.Application(
+            application_id=f"com.appector.appector.test.self{uuid.uuid4().hex}"
+        )
+        scan_patcher = patch(
+            "appector.ui.controllers.scanning.run_async", Mock()
+        )
+        scan_patcher.start()
+        self.addCleanup(scan_patcher.stop)
+
+        self.window = MainWindow(self.app)
+        self.addCleanup(self._destroy_window)
+        dangling = self.window.coordinator.flow
+        if dangling is not None:
+            self.window._release_flow(dangling)
+        self.controller = self.window.auto_updates
+        self.window.show_toast = Mock()
+
+    def _destroy_window(self):
+        window = getattr(self, "window", None)
+        if window is None:
+            return
+        pending = getattr(window, "_search_debounce_id", None)
+        if pending is not None:
+            GLib.source_remove(pending)
+            window._search_debounce_id = None
+        if getattr(window, "auto_updates", None) is not None:
+            window.auto_updates._source_id = None
+            window.auto_updates._self_source_id = None
+        self.window = None
+        try:
+            window.destroy()
+        except Exception:
+            pass
+
+    def _start_patch(self, target, **kwargs):
+        patcher = patch(target, **kwargs)
+        started = patcher.start()
+        self.addCleanup(patcher.stop)
+        return started
+
+    # -- arming -----------------------------------------------------------
+
+    def test_the_self_check_never_arms_while_the_toggle_is_off(self):
+        settings.update(auto_check_self_updates=False)
+
+        self.controller.schedule_self()
+
+        self.assertIsNone(self.controller._self_source_id)
+
+    def test_a_first_scan_arms_both_checks(self):
+        settings.update(
+            auto_check_app_updates=True, auto_check_self_updates=True
+        )
+
+        with _fake_timers() as delays:
+            self.controller.on_scan_complete()
+
+        self.assertEqual(len(delays), 2)
+        self.assertIsNotNone(self.controller._source_id)
+        self.assertIsNotNone(self.controller._self_source_id)
+
+    def test_a_busy_gate_retries_the_self_check_instead_of_competing(self):
+        settings.update(auto_check_self_updates=True)
+        run_async = self._start_patch(
+            "appector.ui.controllers.auto_updates.run_async"
+        )
+
+        with _fake_timers() as delays:
+            flow = self.window.coordinator.begin("test operation")
+            self.assertIsNotNone(flow)
+            try:
+                self.controller._run_self()
+            finally:
+                self.window._release_flow(flow)
+
+        run_async.assert_not_called()
+        self.assertEqual(delays, [RETRY_SECONDS])
+
+    def test_only_one_self_check_can_be_in_flight(self):
+        settings.update(auto_check_self_updates=True)
+        run_async = self._start_patch(
+            "appector.ui.controllers.auto_updates.run_async"
+        )
+
+        with _fake_timers() as delays:
+            self.controller._self_in_flight = True
+            try:
+                self.controller._run_self()
+            finally:
+                self.controller._self_in_flight = False
+
+        run_async.assert_not_called()
+        self.assertEqual(delays, [])
+
+    def test_turning_the_self_toggle_off_cancels_the_timer(self):
+        with _fake_timers():
+            settings.update(auto_check_self_updates=True)
+            self.controller.schedule_self()
+            self.assertIsNotNone(self.controller._self_source_id)
+
+            settings.update(auto_check_self_updates=False)
+            self.window._on_settings_changed()
+
+        self.assertIsNone(self.controller._self_source_id)
+
+    def test_a_metered_connection_does_not_defer_the_self_check(self):
+        # Deliberate: detection is local-only (dpkg + cached lists), so
+        # no traffic leaves the host on a metered link.
+        settings.update(auto_check_self_updates=True)
+        detect = self._start_patch(
+            "appector.ui.controllers.auto_updates.detect_apt_self_update",
+            return_value=self.FOUND,
+        )
+        self._start_patch(
+            "appector.ui.controllers.auto_updates.run_async",
+            side_effect=_sync_run_async,
+        )
+
+        with (
+            _fake_timers(),
+            patch.object(
+                AutoUpdateController, "_metered", return_value=True
+            ),
+        ):
+            self.controller._run_self()
+
+        detect.assert_called_once()
+
+    # -- the check itself --------------------------------------------------
+
+    def test_a_found_update_caches_the_version_and_shows_the_banner(self):
+        settings.update(auto_check_self_updates=True)
+        self._start_patch(
+            "appector.ui.controllers.auto_updates.detect_apt_self_update",
+            return_value=self.FOUND,
+        )
+        self._start_patch(
+            "appector.ui.controllers.auto_updates.run_async",
+            side_effect=_sync_run_async,
+        )
+
+        with _fake_timers():
+            self.controller._run_self()
+
+        values = settings.current()
+        self.assertEqual(values["available_self_update"], {"version": "0.5.0"})
+        self.assertGreater(values["last_self_update_check"], 0)
+        banner = self.window.self_update_banner
+        self.assertTrue(banner.get_revealed())
+        self.assertIn("0.5.0", banner.get_title())
+        self.assertEqual(banner.get_button_label(), "Update")
+        # Announce, don't nag: the banner alone is the announcement.
+        self.window.show_toast.assert_not_called()
+
+    def test_an_up_to_date_result_clears_a_stale_offer(self):
+        settings.update(
+            auto_check_self_updates=True,
+            available_self_update={"version": "0.5.0"},
+        )
+        self._start_patch(
+            "appector.ui.controllers.auto_updates.detect_apt_self_update",
+            return_value=self.NONE_FOUND,
+        )
+        self._start_patch(
+            "appector.ui.controllers.auto_updates.run_async",
+            side_effect=_sync_run_async,
+        )
+
+        with _fake_timers():
+            self.controller._run_self()
+
+        self.assertIsNone(settings.current()["available_self_update"])
+        self.assertFalse(self.window.self_update_banner.get_revealed())
+
+    def test_no_answer_from_apt_is_a_silent_no_op(self):
+        # No APT source configured: the GitHub fallback lands with 5.3,
+        # so this run must not invent an offer.
+        settings.update(auto_check_self_updates=True)
+        self._start_patch(
+            "appector.ui.controllers.auto_updates.detect_apt_self_update",
+            return_value=None,
+        )
+        self._start_patch(
+            "appector.ui.controllers.auto_updates.run_async",
+            side_effect=_sync_run_async,
+        )
+
+        with _fake_timers():
+            self.controller._run_self()
+
+        self.assertIsNone(settings.current()["available_self_update"])
+        self.assertFalse(self.window.self_update_banner.get_revealed())
+
+    def test_a_failing_self_check_never_nags(self):
+        settings.update(auto_check_self_updates=True)
+
+        def _broken(task, on_done=None, on_error=None, name="task",
+                    cancellable=None):
+            on_error(OSError("boom"))
+
+        with (
+            _fake_timers(),
+            patch(
+                "appector.ui.controllers.auto_updates.run_async",
+                side_effect=_broken,
+            ),
+        ):
+            self.controller._run_self()
+
+        self.window.show_toast.assert_not_called()
+        self.assertFalse(self.window.self_update_banner.get_revealed())
+        self.controller._self_source_id = None  # rearmed against fake ids
+
+    def test_restore_rebuilds_the_self_banner_from_the_cache(self):
+        settings.update(available_self_update={"version": "0.5.0"})
+
+        self.controller.restore()
+
+        banner = self.window.self_update_banner
+        self.assertTrue(banner.get_revealed())
+        self.assertIn("0.5.0", banner.get_title())
+
+    def test_restore_ignores_a_github_cache(self):
+        # A cache with a URL belongs to the 5.3 download path and must
+        # not surface as the APT "Update" banner.
+        settings.update(
+            available_self_update={"version": "0.5.0", "url": "https://example"}
+        )
+
+        self.controller.restore()
+
+        self.assertFalse(self.window.self_update_banner.get_revealed())
+
+    def test_the_self_check_never_prompts_polkit(self):
+        """R4 §5.2: the background self path has no privileged surface."""
+        settings.update(auto_check_self_updates=True)
+        detect = self._start_patch(
+            "appector.ui.controllers.auto_updates.detect_apt_self_update",
+            return_value=self.FOUND,
+        )
+        self._start_patch(
+            "appector.ui.controllers.auto_updates.run_async",
+            side_effect=_sync_run_async,
+        )
+        run_helper = self._start_patch("appector.helper_client.run_helper")
+        apt_update = self._start_patch("appector.helper_client.apt_update")
+
+        with _fake_timers():
+            self.controller._run_self()
+
+        detect.assert_called_once()
+        run_helper.assert_not_called()
+        apt_update.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Self-update presentation + install route (roadmap 5.2)
+# ---------------------------------------------------------------------------
+
+
+@unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
+class SelfUpdateInstallRouteTests(unittest.TestCase):
+    """Banner → consent → the *existing* apt-upgrade helper path."""
+
+    FOUND: typing.ClassVar = {
+        "available": True, "installed": "0.4.2", "candidate": "0.5.0",
+    }
+    NONE_FOUND: typing.ClassVar = {
+        "available": False, "installed": "0.5.0", "candidate": "0.5.0",
+    }
+
+    def setUp(self):
+        state_home = tempfile.TemporaryDirectory()
+        self.addCleanup(state_home.cleanup)
+        patcher = patch.dict(os.environ, {"XDG_STATE_HOME": state_home.name})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        settings.reset()
+        self.addCleanup(settings.reset)
+
+        self.app = Adw.Application(
+            application_id=f"com.appector.appector.test.route{uuid.uuid4().hex}"
+        )
+        scan_patcher = patch(
+            "appector.ui.controllers.scanning.run_async", Mock()
+        )
+        scan_patcher.start()
+        self.addCleanup(scan_patcher.stop)
+
+        self.window = MainWindow(self.app)
+        self.addCleanup(self._destroy_window)
+        dangling = self.window.coordinator.flow
+        if dangling is not None:
+            self.window._release_flow(dangling)
+        self.window.show_toast = Mock()
+        self.controller = self.window.updates
+
+    def _destroy_window(self):
+        window = getattr(self, "window", None)
+        if window is None:
+            return
+        pending = getattr(window, "_search_debounce_id", None)
+        if pending is not None:
+            GLib.source_remove(pending)
+            window._search_debounce_id = None
+        self.window = None
+        try:
+            window.destroy()
+        except Exception:
+            pass
+
+    def _start_patch(self, target, **kwargs):
+        patcher = patch(target, **kwargs)
+        started = patcher.start()
+        self.addCleanup(patcher.stop)
+        return started
+
+    # -- banner -----------------------------------------------------------
+
+    def test_the_banner_shows_the_found_version_with_an_update_button(self):
+        self.controller.show_self_update_banner(self.FOUND)
+
+        banner = self.window.self_update_banner
+        self.assertTrue(banner.get_revealed())
+        self.assertIn("0.5.0", banner.get_title())
+        self.assertEqual(banner.get_button_label(), "Update")
+
+    def test_the_restored_cache_uses_the_version_field(self):
+        self.controller.show_self_update_banner({"version": "0.5.0"})
+
+        self.assertIn("0.5.0", self.window.self_update_banner.get_title())
+
+    # -- the click re-detects before anything is offered ------------------
+
+    def test_a_stale_banner_is_dismissed_when_nothing_is_newer(self):
+        # The package was upgraded outside Appector since the check.
+        self._start_patch(
+            "appector.ui.controllers.updates.detect_apt_self_update",
+            return_value=self.NONE_FOUND,
+        )
+        self._start_patch(
+            "appector.ui.controllers.updates.run_async",
+            side_effect=_sync_run_async,
+        )
+        started = self._start_patch(
+            "appector.ui.controllers.updates.UpdatesController."
+            "start_available_updates"
+        )
+
+        self.controller.show_self_update_banner(self.FOUND)
+        self.assertTrue(self.window.self_update_banner.get_revealed())
+        self.controller.on_self_update_banner_clicked()
+
+        self.assertFalse(self.window.self_update_banner.get_revealed())
+        started.assert_not_called()
+
+    def test_the_click_falls_back_to_the_github_path_when_apt_says_no(self):
+        # detect() returns None when the APT source is not configured:
+        # the menu's GitHub route stays reachable through the fallback.
+        detect = self._start_patch(
+            "appector.ui.controllers.updates.detect_apt_self_update",
+            return_value=None,
+        )
+        self._start_patch(
+            "appector.ui.controllers.updates.run_async",
+            side_effect=_sync_run_async,
+        )
+
+        self.controller.on_self_update_banner_clicked()
+
+        detect.assert_called_once()
+
+    def test_a_confirmed_update_routes_through_the_existing_apt_upgrade(self):
+        """R4 §5.2: zero new privileged surface — reuse start_available_updates."""
+        detect = self._start_patch(
+            "appector.ui.controllers.updates.detect_apt_self_update",
+            return_value=self.FOUND,
+        )
+        self._start_patch(
+            "appector.ui.controllers.updates.run_async",
+            side_effect=_sync_run_async,
+        )
+        started = self._start_patch(
+            "appector.ui.controllers.updates.UpdatesController."
+            "start_available_updates"
+        )
+
+        self.controller.show_self_update_banner(self.FOUND)
+        self.controller.on_self_update_banner_clicked()
+        # The consent dialog is up: answer its Update response.
+        dialog = self._latest_dialog()
+        dialog.emit("response", "update")
+
+        detect.assert_called()
+        started.assert_called_once()
+        updates = started.call_args.args[0]
+        self.assertEqual(
+            updates,
+            [{"manager": "APT", "scope": None, "id": "appector",
+              "detail": "0.4.2 → 0.5.0"}],
+        )
+        self.assertTrue(self.controller._self_update_install)
+
+    def test_cancelling_the_consent_dialog_installs_nothing(self):
+        self._start_patch(
+            "appector.ui.controllers.updates.detect_apt_self_update",
+            return_value=self.FOUND,
+        )
+        self._start_patch(
+            "appector.ui.controllers.updates.run_async",
+            side_effect=_sync_run_async,
+        )
+        started = self._start_patch(
+            "appector.ui.controllers.updates.UpdatesController."
+            "start_available_updates"
+        )
+
+        self.controller.on_self_update_banner_clicked()
+        dialog = self._latest_dialog()
+        dialog.emit("response", "cancel")
+
+        started.assert_not_called()
+        self.assertFalse(self.controller._self_update_install)
+
+    # -- the menu path prefers the signed repo ----------------------------
+
+    def test_the_menu_check_prefers_the_signed_repository(self):
+        detect = self._start_patch(
+            "appector.ui.controllers.updates.detect_apt_self_update",
+            return_value=self.FOUND,
+        )
+        github = self._start_patch(
+            "appector.ui.controllers.updates.check_for_update"
+        )
+        flow = self.window.begin_flow("appector update check")
+        self.assertIsNotNone(flow)
+        try:
+            self.controller._check_appector_updates_worker(flow)
+            # The result lands on the main loop via idle_add.
+            self._pump_main_context()
+        finally:
+            self.window._release_flow(flow)
+
+        detect.assert_called_once()
+        github.assert_not_called()
+
+    def test_the_menu_check_falls_back_to_github_without_an_apt_source(self):
+        self._start_patch(
+            "appector.ui.controllers.updates.detect_apt_self_update",
+            return_value=None,
+        )
+        github = self._start_patch(
+            "appector.ui.controllers.updates.check_for_update",
+            return_value={"version": "0.5.0", "available": True,
+                          "url": "https://example.invalid"},
+        )
+        flow = self.window.begin_flow("appector update check")
+        self.assertIsNotNone(flow)
+        try:
+            self.controller._check_appector_updates_worker(flow)
+            self._pump_main_context()
+        finally:
+            self.window._release_flow(flow)
+
+        github.assert_called_once()
+
+    def test_a_menu_check_caches_and_offers_the_apt_upgrade(self):
+        self._start_patch(
+            "appector.ui.controllers.updates.detect_apt_self_update",
+            return_value=self.FOUND,
+        )
+        started = self._start_patch(
+            "appector.ui.controllers.updates.UpdatesController."
+            "start_available_updates"
+        )
+        flow = self.window.begin_flow("appector update check")
+        self.assertIsNotNone(flow)
+        try:
+            self.controller._check_appector_updates_worker(flow)
+            self._pump_main_context()
+        finally:
+            self.window._release_flow(flow)
+
+        self.assertEqual(
+            settings.current()["available_self_update"],
+            {"version": "0.5.0"},
+        )
+        dialog = self._latest_dialog()
+        dialog.emit("response", "update")
+        started.assert_called_once()
+        self.assertEqual(started.call_args.args[0][0]["id"], "appector")
+
+    # -- post-install ------------------------------------------------------
+
+    def test_a_successful_install_clears_the_offer_and_says_how_to_restart(self):
+        self.controller._self_update_install = True
+        self.controller._self_update_version = "0.5.0"
+        settings.update(available_self_update={"version": "0.5.0"})
+
+        self.controller.on_available_updates_finished(
+            Mock(), Mock(), True, {}
+        )
+
+        self.assertIsNone(settings.current()["available_self_update"])
+        self.assertFalse(self.window.self_update_banner.get_revealed())
+        self.window.show_toast.assert_called_once()
+        self.assertIn(
+            "0.5.0", self.window.show_toast.call_args.args[0]
+        )
+
+    def _pump_main_context(self):
+        """Drain the main loop so ``idle_add`` result callbacks ran."""
+        context = GLib.MainContext.default()
+        for _ in range(20):
+            if not context.pending():
+                return
+            context.iteration(False)
+
+    def _latest_dialog(self):
+        """The Adw.AlertDialog the controller just presented, if any."""
+        # The consent dialog is a widget of the window, not a toplevel,
+        # so walk each toplevel's children for it.
+        self._pump_main_context()
+        for window in Gtk.Window.list_toplevels():
+            dialog = self._find_alert(window)
+            if dialog is not None:
+                return dialog
+        self.fail("no consent dialog was presented")
+
+    def _find_alert(self, widget):
+        if isinstance(widget, Adw.AlertDialog):
+            return widget
+        child = widget.get_first_child()
+        while child is not None:
+            found = self._find_alert(child)
+            if found is not None:
+                return found
+            child = child.get_next_sibling()
+        return None
 
 
 # ---------------------------------------------------------------------------

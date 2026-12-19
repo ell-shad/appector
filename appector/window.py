@@ -502,6 +502,15 @@ class MainWindow(Adw.ApplicationWindow):
         self.updates_banner.connect(
             "button-clicked", self.updates.on_updates_banner_clicked
         )
+
+        # Roadmap 5.2: a newer Appector in the signed APT repository gets
+        # its own banner; the Update button routes through the existing
+        # apt-upgrade helper, so no new privileged surface appears here.
+        self.self_update_banner = Adw.Banner()
+        self.self_update_banner.set_button_label("Update")
+        self.self_update_banner.connect(
+            "button-clicked", self.updates.on_self_update_banner_clicked
+        )
         self.auto_updates = AutoUpdateController(self)
         self.auto_updates.restore()
 
@@ -509,6 +518,7 @@ class MainWindow(Adw.ApplicationWindow):
         outer.append(header)
         outer.append(self.scan_banner)
         outer.append(self.updates_banner)
+        outer.append(self.self_update_banner)
         outer.append(content)
         outer.set_hexpand(True)
         outer.set_vexpand(True)
@@ -681,10 +691,12 @@ class MainWindow(Adw.ApplicationWindow):
 
         The dialog has already persisted the new values, so this is only
         about the UI: an interval or toggle change re-arms the background
-        check now instead of waiting for the next scan (phase 2), and the
-        banner refresh rides on the same hook.
+        check now instead of waiting for the next scan (phase 2), the
+        self-update timer re-arms with it (roadmap 5.2), and the banner
+        refresh rides on the same hook.
         """
         self.auto_updates.schedule()
+        self.auto_updates.schedule_self()
 
     def on_refresh_package_sources(self):
         """A-01/phase 2: the privileged list refresh lives in updates."""
