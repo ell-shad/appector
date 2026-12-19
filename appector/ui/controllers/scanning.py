@@ -18,7 +18,7 @@ from ...actions import app_key
 from ...app_item import AppItem
 from ...apt_metadata import enrich_apps_with_apt_metadata
 from ...models import mark_duplicate_apps
-from ...scanners import scan_all
+from ...scanners import scan_all_incremental
 from ..tasks import run_async
 
 
@@ -69,13 +69,33 @@ class ScanningController:
             self.window._pending_reload = True
 
     def scan_worker(self, flow):
-        result = scan_all()
+        """Run all scanners concurrently and emit results incrementally.
+
+        Each source's results are pushed to the UI as soon as its scanner
+        finishes (roadmap 5.2). After all sources complete, a final call
+        finalizes marks, duplicates, and the flow gate.
+        """
+        all_apps = []
+        all_status = []
+
+        for _source, apps, status in scan_all_incremental():
+            all_apps.extend(apps)
+            all_status.append(status)
+            GLib.idle_add(
+                lambda s=apps, st=status: self.populate_apps(
+                    s, st, flow=None, incremental=True
+                )
+            )
+
         # U9/S11: attach the dpkg metadata the risk policy uses. The batched
         # query runs here, in the worker, not on the GTK thread.
-        enrich_apps_with_apt_metadata(result.apps)
+        enrich_apps_with_apt_metadata(all_apps)
+
+        # Final call: full replacement with mark pruning, duplicate
+        # detection, flow finish, and gate release.
         GLib.idle_add(
             lambda: self.populate_apps(
-                result.apps, result.source_status, flow=flow
+                all_apps, all_status, flow=flow, incremental=False
             )
         )
 
@@ -94,47 +114,59 @@ class ScanningController:
             spinner.stop()
             spinner.set_visible(False)
 
-    def populate_apps(self, apps, source_status=None, flow=None):
+    def populate_apps(self, apps, source_status=None, flow=None, incremental=False):
         if flow is not None:
             self.window._finish_flow(flow, "ok")
-        self._set_scanning(False)
+        if not incremental:
+            self._set_scanning(False)
 
         # Keep the last per-source scan status for the UI (F6/U8).
-        self.window.scan_source_status = list(source_status or [])
+        if incremental:
+            self.window.scan_source_status.extend(source_status or [])
+        else:
+            self.window.scan_source_status = list(source_status or [])
         present_keys = {app_key(app) for app in apps}
         # Prune staged marks only for sources that scanned successfully:
         # a transient snap list failure must not silently erase the user's
-        # Snap marks (F6).
-        failed_sources = {
-            source.split(" ")[0]
-            for source, status, _message in self.window.scan_source_status
-            if status != "ok"
-        }
-        def _manager_failed(app):
-            manager = str(getattr(app, "manager", ""))
-            if manager == "Leftover":
-                return "APT" in failed_sources
-            return manager in failed_sources
-
-        previously_marked = {
-            key: app for key, app in (
-                (app_key(app), app) for app in getattr(self.window, "current_apps", [])
-            ) if key in self.window.marked_keys
-        }
-        self.window.marked_keys.intersection_update(
-            present_keys
-            | {
-                key for key, app in previously_marked.items()
-                if _manager_failed(app)
+        # Snap marks (F6). Only done on the final (non-incremental) call.
+        if not incremental:
+            failed_sources = {
+                source.split(" ")[0]
+                for source, status, _message in self.window.scan_source_status
+                if status != "ok"
             }
-        )
-        self.window.save_marked_keys()
+            def _manager_failed(app):
+                manager = str(getattr(app, "manager", ""))
+                if manager == "Leftover":
+                    return "APT" in failed_sources
+                return manager in failed_sources
 
-        self.window.current_apps = apps
-        self.detect_duplicates()
+            previously_marked = {
+                key: app for key, app in (
+                    (app_key(app), app) for app in getattr(self.window, "current_apps", [])
+                ) if key in self.window.marked_keys
+            }
+            self.window.marked_keys.intersection_update(
+                present_keys
+                | {
+                    key for key, app in previously_marked.items()
+                    if _manager_failed(app)
+                }
+            )
+            self.window.save_marked_keys()
+
+        if incremental:
+            existing_keys = {app_key(app) for app in self.window.current_apps}
+            for app in apps:
+                if app_key(app) not in existing_keys:
+                    self.window.current_apps.append(app)
+                    existing_keys.add(app_key(app))
+        else:
+            self.window.current_apps = apps
+            self.detect_duplicates()
         self.rebuild_list()
 
-        self.window.window_title.set_subtitle(f"{len(apps)} apps detected")
+        self.window.window_title.set_subtitle(f"{len(self.window.current_apps)} apps detected")
         self.window.reload_button.set_sensitive(True)
         self._update_scan_banner()
         self.window.filtering.refresh_manager_chip_counts()

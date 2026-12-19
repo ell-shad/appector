@@ -18,7 +18,7 @@ import shlex
 import shutil
 import subprocess
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -1718,3 +1718,24 @@ def scan_all() -> ScanResult:
 
     result.apps.sort(key=lambda x: (x.manager, x.name.lower()))
     return result
+
+
+def scan_all_incremental():
+    """Run every scanner in parallel and yield per-source results as they complete.
+
+    Yields ``(source, apps, status)`` tuples. Unlike :func:`scan_all`, this
+    does not wait for all sources to finish — each result is yielded as soon
+    as its scanner completes (roadmap 5.2). Callers can update the UI
+    incrementally instead of showing a single monolithic result.
+    """
+    with ThreadPoolExecutor(max_workers=len(_SCANNERS)) as pool:
+        futures = {
+            pool.submit(_run_one_scanner, source, tool, scanner): (
+                source,
+                tool,
+                scanner,
+            )
+            for source, tool, scanner in _SCANNERS
+        }
+        for future in as_completed(futures):
+            yield future.result()
