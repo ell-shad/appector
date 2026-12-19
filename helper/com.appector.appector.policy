@@ -219,4 +219,18 @@
     </defaults>
   </action>
 
+  <action id="com.appector.appector.restore-conffiles">
+    <description>Restore APT package conffiles from a backup</description>
+    <description xml:lang="de">APT-Konfigurationsdateien aus einem Backup wiederherstellen</description>
+    <message>Appector needs root rights to restore conffiles from your backup. Only files under allowlisted system paths are written.</message>
+    <message xml:lang="de">Appector benötigt Root-Rechte, um Konfigurationsdateien aus Ihrem Backup wiederherzustellen. Nur Dateien unter erlaubten Systempfaden werden geschrieben.</message>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">restore-conffiles</annotate>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+
 </policyconfig>

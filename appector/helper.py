@@ -51,6 +51,7 @@ from .policy import (
     _parse_apt_simulation_install_set,
     _parse_apt_simulation_removed_packages,
 )
+from . import residual
 
 PROTOCOL_VERSION = 1
 
@@ -84,6 +85,9 @@ ALLOWED_ACTIONS = {
     "apt-install",
     "snap-install",
     "install-flatpak-system",
+    # Backup/restore Layer 2 (roadmap Phase 6, item 6.4e): plan-bound,
+    # authenticated on every run.
+    "restore-conffiles",
 }
 
 NONCE_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -404,6 +408,37 @@ def validate_request(request):
             normalized["plan"].action == "purge",
             "Plan action does not match a residual purge.",
         )
+
+    if action == "restore-conffiles":
+        # Roadmap Phase 6, item 6.4e: restore conffiles from a pre-purge
+        # backup. Bound to a confirmed plan exactly like apt-install —
+        # same set, no previewed removals.
+        packages = _string_list(request.get("packages"), "packages", 1000)
+        _require(packages, "At least one package identity is required.")
+        normalized["packages"] = packages
+        for package_id in packages:
+            _require(
+                _is_safe_package_id(package_id),
+                f"Unsafe package identity: {package_id!r}",
+            )
+        _require(
+            normalized["plan"].action == "restore-conffiles",
+            "Plan action does not match a conffile restore.",
+        )
+        _require(
+            not normalized["plan"].removed_preview,
+            "A restore plan must not preview any removals.",
+        )
+        # The backup directory is optional: when absent, restore from the
+        # most recent matching backup.
+        backup_dir = request.get("backup_dir")
+        if backup_dir is not None:
+            _require(
+                isinstance(backup_dir, str)
+                and backup_dir.startswith("/var/backups/appector/"),
+                "Backup directory must be under /var/backups/appector/.",
+            )
+            normalized["backup_dir"] = backup_dir
 
     return normalized
 
@@ -1061,6 +1096,124 @@ def handle_purge_residual(request, stream):
     }
 
 
+def handle_restore_conffiles(request, stream):
+    """Restore conffiles from a pre-purge backup (roadmap Phase 6, 6.4e).
+
+    Plan-bound like every mutation: the caller must present a confirmed
+    plan whose package set matches the packages being restored. Only
+    packages whose backup record still exists are restored; packages whose
+    backup was discarded (e.g. reinstalled during backup) are skipped.
+    Runs as root via pkexec, so conffile paths under /etc/ can be written.
+    Only paths under allowlisted system directories are written (S-2).
+    """
+    packages = request["packages"]
+
+    backup_dir_name = request.get("backup_dir")
+    if backup_dir_name:
+        backup_dir = Path(backup_dir_name)
+    else:
+        backup_dir = residual._find_latest_backup_with_packages(packages)
+        if backup_dir is None:
+            return {
+                "ok": False,
+                "message": (
+                    "No pre-purge backup found for package(s): "
+                    + ", ".join(packages)
+                    + "\nNothing to restore."
+                ),
+            }
+
+    manifest_path = backup_dir / "manifest.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        return {
+            "ok": False,
+            "message": f"Backup manifest is unreadable: {error}",
+        }
+
+    if manifest.get("status") != "complete":
+        return {
+            "ok": False,
+            "message": (
+                f"Backup at {backup_dir} is incomplete "
+                f"(status={manifest.get('status')!r}). Nothing restored."
+            ),
+        }
+
+    # Build a set of package IDs backed up in this manifest.
+    backed_up_packages = set(manifest.get("packages", []))
+
+    restored = 0
+    skipped = []
+    errors = []
+
+    for package_id in packages:
+        if package_id not in backed_up_packages:
+            skipped.append(package_id)
+            continue
+
+        # Find the conffile records for this package in the manifest.
+        package_records = [
+            r
+            for r in manifest.get("files", [])
+            if package_id in r.get("packages", [])
+        ]
+
+        if not package_records:
+            skipped.append(package_id)
+            continue
+
+        for record in package_records:
+            source_value = record.get("path", "")
+            if not source_value:
+                continue
+
+            source_path = Path(source_value)
+
+            # Only restore to allowlisted system paths (S-2).
+            if not residual._is_allowlisted_system_path(source_path):
+                skipped.append(f"{package_id}: {source_value} not restorable")
+                continue
+
+            # Find the backup file copy.
+            rel_path = record.get("backup", "")
+            if not rel_path:
+                errors.append(
+                    f"{package_id}: {source_value} has no backup path"
+                )
+                continue
+
+            backup_file = backup_dir / rel_path
+            if not backup_file.is_file():
+                errors.append(
+                    f"{package_id}: {source_value} backup file "
+                    f"missing at {rel_path}"
+                )
+                continue
+
+            # Copy the backed-up conffile to the system path.
+            try:
+                # Ensure parent directory exists.
+                source_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(str(backup_file), str(source_path))
+                restored += 1
+            except OSError as error:
+                errors.append(f"{package_id}: {source_value}: {error}")
+
+    message_parts = []
+    if restored:
+        message_parts.append(f"Restored {restored} conffile(s).")
+    if skipped:
+        message_parts.append(f"Skipped {len(skipped)} (no backup or missing).")
+    if errors:
+        message_parts.append(f"Errors: {'; '.join(errors[:3])}.")
+
+    message = " ".join(message_parts) if message_parts else "Nothing to restore."
+
+    return {"ok": bool(restored) and not errors, "message": message}
+
+
 def handle_remove_snap(request, stream):
     snap = shutil.which("snap")
     if not snap:
@@ -1364,6 +1517,7 @@ HANDLERS = {
     "apt-install": handle_apt_install,
     "snap-install": handle_snap_install,
     "install-flatpak-system": handle_install_flatpak_system,
+    "restore-conffiles": handle_restore_conffiles,
 }
 
 

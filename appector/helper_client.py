@@ -610,3 +610,12 @@ def install_flatpak_system(
         "install-flatpak-system", packages=packages, plan=plan,
         output_callback=output_callback, cancel=cancel,
     )
+
+
+def restore_conffiles(packages, plan, backup_dir=None) -> HelperResult:
+    """Restore conffiles from a pre-purge backup as root (roadmap Phase 6, item 6.4e)."""
+    return run_helper(
+        "restore-conffiles", packages=packages, plan=plan,
+        backup_dir=backup_dir,
+        output_callback=None, cancel=None,
+    )

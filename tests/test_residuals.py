@@ -29,10 +29,18 @@ class ResidualBackupSymlinkTests(unittest.TestCase):
             state.mkdir(parents=True)
             outside = Path(tmp) / "outside"
             outside.mkdir()
-            (state / "purge-backups").symlink_to(outside)
+            backup_root = Path(tmp) / "backup-root"
+            backup_root.mkdir()
+            uid_dir = backup_root / str(os.geteuid())
+            # Make the uid directory itself a symlink (S-2: root-owned dir
+            # must not be a symlink)
+            uid_dir.symlink_to(outside)
             with (
                 patch.object(Path, "home", return_value=home),
-                patch.dict(os.environ, {"XDG_STATE_HOME": ""}),
+                patch.dict(
+                    os.environ,
+                    {"XDG_STATE_HOME": "", "APPECTOR_BACKUP_ROOT": str(backup_root)},
+                ),
                 patch(
                     "appector.residual._dpkg_conffile_entries",
                     return_value=[],
@@ -719,8 +727,11 @@ class ResidualBackupLimitTests(unittest.TestCase):
                 target = source_dir / f"fake{index}.conf"
                 target.write_bytes(b"x" * 10)
                 entries.append(str(target))
+            backup_root = Path(tmp) / "backup-root"
+            backup_root.mkdir()
             with (
                 self._patched_home(home),
+                patch.dict(os.environ, {"APPECTOR_BACKUP_ROOT": str(backup_root)}),
                 patch.object(residual, "RESIDUAL_MAX_BACKUP_FILES", 2),
                 patch.object(
                     residual,
@@ -743,8 +754,11 @@ class ResidualBackupLimitTests(unittest.TestCase):
                 target = source_dir / f"fake{index}.conf"
                 target.write_bytes(b"y" * 4096)
                 entries.append(str(target))
+            backup_root = Path(tmp) / "backup-root"
+            backup_root.mkdir()
             with (
                 self._patched_home(home),
+                patch.dict(os.environ, {"APPECTOR_BACKUP_ROOT": str(backup_root)}),
                 patch.object(residual, "RESIDUAL_MAX_BACKUP_BYTES", 1024),
                 patch.object(
                     residual,
@@ -827,16 +841,18 @@ class BackupSymlinkRefusalTests(unittest.TestCase):
 
     def test_purge_backups_symlink_is_refused_before_any_copy(self):
         with tempfile.TemporaryDirectory() as tmp:
-            state_root = Path(tmp) / "state"
-            state_root.mkdir(mode=0o700)
+            backup_root = Path(tmp) / "backup-root"
+            backup_root.mkdir()
+            uid_dir = backup_root / str(os.geteuid())
             outside = Path(tmp) / "outside"
             outside.mkdir()
-            (state_root / "purge-backups").symlink_to(
-                outside, target_is_directory=True
-            )
-
+            # Make the uid directory itself a symlink
+            uid_dir.symlink_to(outside)
             with (
-                patch.object(residual, "state_dir", return_value=state_root),
+                patch.dict(
+                    os.environ,
+                    {"APPECTOR_BACKUP_ROOT": str(backup_root)},
+                ),
                 patch("appector.residual._log_action"),
             ):
                 with self.assertRaises(OSError) as caught:
@@ -1066,25 +1082,27 @@ class PurgeBackupPruningTests(unittest.TestCase):
     def test_prune_keeps_newest(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
-            with patch.object(Path, "home", return_value=home):
-                from appector.paths import state_dir
+            backup_root = Path(tmp) / "backup-root"
+            backup_root.mkdir(parents=True)
+            uid_dir = backup_root / str(os.geteuid())
+            uid_dir.mkdir(parents=True)
+            import json as _json
 
-                backup_root = state_dir() / "purge-backups"
-                backup_root.mkdir(parents=True)
-                import json as _json
-
-                for name in ("20240101T000000-a", "20240102T000000-b", "20240103T000000-c"):
-                    (backup_root / name).mkdir()
-                    (backup_root / name / "manifest.json").write_text(
-                        _json.dumps({"status": "complete", "files": [], "packages": []}),
-                        encoding="utf-8",
-                    )
-                removed, kept = residual.prune_old_purge_backups(keep=2)
-                self.assertEqual((removed, kept), (1, 2))
-                remaining = sorted(p.name for p in backup_root.iterdir())
-                self.assertEqual(
-                    remaining, ["20240102T000000-b", "20240103T000000-c"]
+            for name in ("20240101T000000-a", "20240102T000000-b", "20240103T000000-c"):
+                (uid_dir / name).mkdir()
+                (uid_dir / name / "manifest.json").write_text(
+                    _json.dumps({"status": "complete", "files": [], "packages": []}),
+                    encoding="utf-8",
                 )
+            with patch.dict(
+                os.environ, {"APPECTOR_BACKUP_ROOT": str(backup_root)}
+            ):
+                removed, kept = residual.prune_old_purge_backups(keep=2)
+            self.assertEqual((removed, kept), (1, 2))
+            remaining = sorted(p.name for p in uid_dir.iterdir())
+            self.assertEqual(
+                remaining, ["20240102T000000-b", "20240103T000000-c"]
+            )
 
 
 if __name__ == "__main__":
