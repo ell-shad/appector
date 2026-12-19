@@ -17,6 +17,7 @@ planning and running fails loudly there (ADR-0003).
 
 import re
 import shutil
+from pathlib import Path
 
 from ._proc import _run_command_raw
 from .backup import appimage_sources
@@ -201,6 +202,42 @@ def _plan_local(members, launchers):
     }, warnings
 
 
+def _plan_app_data(members):
+    """App data group: copy from an existing local directory.
+
+    App data entries reference directories (Flatpak ~/.var/app/<id>,
+    Snap ~/snap/<name>/current, etc.). They are copied unprivileged since
+    they live in the user's home directory.
+    """
+    warnings = []
+    sources = []
+    unresolved = []
+    for entry in members:
+        path = str(entry.get("path") or "")
+        if path and Path(path).is_dir():
+            sources.append((entry, path))
+        else:
+            unresolved.append(entry)
+            warnings.append(
+                f"{entry.get('name') or entry.get('package_id')}: the app "
+                f"data directory no longer exists locally: {path}"
+            )
+    if not sources:
+        return None, warnings
+    return {
+        "manager": "AppData",
+        "scope": None,
+        "package_ids": [],
+        "paths": [source for _entry, source in sources],
+        "plan": None,
+        "extra_paths": [
+            extra
+            for entry in sources
+            for extra in entry[0].get("extra_paths", [])
+        ],
+    }, warnings
+
+
 def plan_restore(entries, *, launchers=(), simulate=None):
     """Group selected entries and build the plans execution runs against.
 
@@ -261,6 +298,9 @@ def plan_restore(entries, *, launchers=(), simulate=None):
                 group = None
         elif manager in {"AppImage", "Manual"}:
             group, group_warnings = _plan_local(members, launchers)
+        elif manager in {"Flatpak user data", "Snap user data"}:
+            # User application data: copy from an existing local directory.
+            group, group_warnings = _plan_app_data(members)
         else:
             # Unreachable through load_backup (the loader only admits the
             # known managers) — fail closed if it ever happens anyway.

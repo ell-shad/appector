@@ -204,6 +204,7 @@ def build_backup(
     settings_values=None,
     marks=(),
     appimage_launchers=None,
+    app_data=None,
     now=None,
 ):
     """Build the manifest from rows already on screen (no rescan, R1 §9.4).
@@ -240,6 +241,7 @@ def build_backup(
         "marks": sorted({str(mark) for mark in marks or () if str(mark)}),
         "apps": rows,
         "appimage_launchers": list(appimage_launchers or []),
+        "app_data": list(app_data or []),
     }
 
 
@@ -449,6 +451,35 @@ def validate_backup(data):
             record[field] = value
         normalized_launchers.append(record)
 
+    # App data entries: user data directories to back up (Layer 2).
+    app_data = data.get("app_data", [])
+    if not isinstance(app_data, list):
+        raise BackupError("The backup's app data list is unreadable.")
+    normalized_app_data = []
+    for entry in app_data:
+        if not isinstance(entry, dict):
+            raise BackupError("The backup contains an unreadable app data entry.")
+        record = {}
+        for field in ("name", "manager", "scope", "package_id", "path", "size", "exclude_caches", "source"):
+            value = entry.get(field, "")
+            if field in ("exclude_caches",) and not isinstance(value, bool):
+                raise BackupError(
+                    f"The backup contains an invalid {field!r} value in an app data entry."
+                )
+            if field in ("name", "manager", "scope", "package_id", "path", "source") and not _is_text(value):
+                raise BackupError(
+                    f"The backup contains an invalid {field!r} value in an app data entry."
+                )
+            record[field] = value
+        # extra_paths is optional
+        extra_paths = entry.get("extra_paths", [])
+        if not isinstance(extra_paths, list) or any(not _is_text(p) for p in extra_paths):
+            raise BackupError(
+                "The backup contains an invalid extra_paths value in an app data entry."
+            )
+        record["extra_paths"] = extra_paths
+        normalized_app_data.append(record)
+
     # Rebuilt key by key: unknown fields from a newer minor version are
     # dropped here rather than carried forward into a shape this build
     # cannot describe.
@@ -462,6 +493,7 @@ def validate_backup(data):
         "marks": sorted(set(mark for mark in marks if mark)),
         "apps": normalized,
         "appimage_launchers": normalized_launchers,
+        "app_data": normalized_app_data,
     }
 
 

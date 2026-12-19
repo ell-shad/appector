@@ -17,6 +17,8 @@ phase holds the flow gate like the update installation does.
 import time
 
 import gi
+import shutil
+from pathlib import Path
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
@@ -122,7 +124,43 @@ class BackupController:
 
     @staticmethod
     def _create_worker(path, apps, marks, values):
-        payload = build_backup(apps, settings_values=values, marks=marks)
+        # Collect app data directories for Flatpak/Snap installs (Layer 2).
+        app_data = []
+        for app in apps:
+            manager = str(getattr(app, "manager", "") or "")
+            package_id = str(getattr(app, "package_id", "") or "")
+            if manager == "Flatpak":
+                app_data.append(
+                    {
+                        "name": str(getattr(app, "name", "") or package_id),
+                        "manager": "Flatpak",
+                        "scope": str(getattr(app, "installation", "") or "user"),
+                        "package_id": package_id,
+                        "path": f"/home/{__import__('os').getenv('USER', 'user')}/.var/app/{package_id}",
+                        "size": 0,  # filled in below
+                        "exclude_caches": True,
+                        "source": "Flatpak user data",
+                    }
+                )
+            elif manager == "Snap":
+                app_data.append(
+                    {
+                        "name": str(getattr(app, "name", "") or package_id),
+                        "manager": "Snap",
+                        "scope": None,
+                        "package_id": package_id,
+                        "path": f"/home/{__import__('os').getenv('USER', 'user')}/snap/{package_id}/current",
+                        "size": 0,
+                        "exclude_caches": True,
+                        "source": "Snap user data",
+                    }
+                )
+        payload = build_backup(
+            apps,
+            settings_values=values,
+            marks=marks,
+            app_data=app_data,
+        )
         write_backup(path, payload)
         return len(payload["apps"])
 
@@ -422,13 +460,18 @@ class BackupController:
         dialog.set_status(f"Preparing to restore {len(selected)} app(s)…")
         run_async(
             lambda: self._restore_worker(
-                flow, dialog, selected, backup_data, path
+                flow,
+                dialog,
+                selected,
+                backup_data,
+                path,
+                backup_data.get("app_data") or (),
             ),
             on_error=lambda error: self.window._worker_failed("restore", error),
             name="restore",
         )
 
-    def _restore_worker(self, flow, dialog, selected, backup_data, path):
+    def _restore_worker(self, flow, dialog, selected, backup_data, path, app_data=None):
         cancel = self._restore_cancel.event
 
         def output_callback(line):
@@ -441,6 +484,7 @@ class BackupController:
         groups, warnings, errors = plan_restore(
             selected,
             launchers=backup_data.get("appimage_launchers") or (),
+            app_data=app_data or (),
         )
         if errors:
             GLib.idle_add(
@@ -514,6 +558,29 @@ class BackupController:
                     success, message, _count = install_appimage_batch(
                         paths, output_callback=output_callback
                     )
+                elif manager == "AppData":
+                    # User application data: copy directories unprivileged.
+                    extra_paths = group.get("extra_paths") or []
+                    all_paths = list(paths) + list(extra_paths)
+                    copied = 0
+                    failed = []
+                    for src in all_paths:
+                        try:
+                            src_path = Path(src)
+                            if src_path.is_dir():
+                                dest = Path.home() / src_path.name
+                                if dest.exists():
+                                    shutil.rmtree(dest)
+                                shutil.copytree(src_path, dest)
+                                copied += 1
+                            else:
+                                failed.append(f"{src}: not a directory")
+                        except OSError as error:
+                            failed.append(f"{src}: {error}")
+                    success = not failed
+                    message = f"Copied {copied} of {len(all_paths)} directory(ies)."
+                    if failed:
+                        message += " " + "; ".join(failed[:3])
             except (HelperUnavailable, OSError) as error:
                 failures.append(f"{title}: {error}")
                 continue
