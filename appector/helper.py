@@ -33,6 +33,7 @@ from pathlib import Path
 from ._proc import APT_NONINTERACTIVE_OPTIONS, _run_command_raw
 from .plans import (
     Plan,
+    check_apt_install_plan,
     check_apt_removal_plan,
     check_apt_upgrade_plan,
     removal_grew,
@@ -43,6 +44,7 @@ from .plans import (
 from .result import describe_exit
 from .policy import (
     APT_MAX_REMOVALS,
+    APT_SPEC_RE,
     FLATPAK_REF_RE,
     SNAP_NAME_RE,
     _is_safe_package_id,
@@ -58,6 +60,11 @@ MAX_PACKAGES = {
     "remove-snap": 100,
     "remove-flatpak-system": 100,
     "snap-update": 100,
+    # A restore may legitimately name a whole machine's missing set, so the
+    # install actions get the plan cap (1000) rather than the removal cap.
+    "apt-install": 1000,
+    "snap-install": 100,
+    "install-flatpak-system": 100,
 }
 
 ALLOWED_ACTIONS = {
@@ -72,6 +79,11 @@ ALLOWED_ACTIONS = {
     "apt-upgrade",
     "flatpak-update-system",
     "snap-update",
+    # Restore installs (roadmap §6.3): symmetric to the remove/update
+    # actions, plan-bound the same way, authenticated on every run.
+    "apt-install",
+    "snap-install",
+    "install-flatpak-system",
 }
 
 NONCE_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -163,7 +175,8 @@ def validate_request(request):
 
     if action in {"remove-apt", "purge-residual", "remove-snap",
                   "remove-flatpak-system", "apt-upgrade", "flatpak-update-system",
-                  "snap-update"}:
+                  "snap-update", "apt-install", "snap-install",
+                  "install-flatpak-system"}:
         packages = _string_list(request.get("packages"), "packages",
                                 MAX_PACKAGES.get(action, 100))
         _require(packages, "At least one package identity is required.")
@@ -175,13 +188,23 @@ def validate_request(request):
                     _is_safe_package_id(package_id),
                     f"Unsafe APT package identity: {package_id!r}",
                 )
-        elif action in {"remove-snap", "snap-update"}:
+        elif action == "apt-install":
+            # Restore may pin a recorded version ("name=version"): the name
+            # half must be a safe package id and the version half a Debian
+            # version, or the plain id form applies.
+            for package_id in packages:
+                _require(
+                    _is_safe_package_id(package_id)
+                    or APT_SPEC_RE.match(package_id),
+                    f"Unsafe APT package identity: {package_id!r}",
+                )
+        elif action in {"remove-snap", "snap-update", "snap-install"}:
             for package_id in packages:
                 _require(
                     SNAP_NAME_RE.match(package_id),
                     f"Unsafe snap name: {package_id!r}",
                 )
-        elif action == "remove-flatpak-system":
+        elif action in {"remove-flatpak-system", "install-flatpak-system"}:
             for package_id in packages:
                 _require(
                     FLATPAK_REF_RE.match(package_id),
@@ -189,7 +212,8 @@ def validate_request(request):
                 )
 
     if action in {"remove-apt", "purge-residual", "apt-autoremove",
-                  "apt-upgrade", "install-deb"}:
+                  "apt-upgrade", "install-deb", "apt-install",
+                  "snap-install", "install-flatpak-system"}:
         # The plan binds execution to the previewed transaction (S4).
         plan_payload = request.get("plan")
         _require(isinstance(plan_payload, dict), "A confirmed plan is required.")
@@ -252,6 +276,24 @@ def validate_request(request):
         _require(
             not normalized["plan"].removed_preview,
             "An upgrade plan must not preview any removals.",
+        )
+
+    if action == "apt-install":
+        # Roadmap §6.3: a restore install is bound to its simulated plan
+        # exactly like an upgrade is — same set, no previewed removals.
+        _require(
+            normalized["plan"].action == "apt-install",
+            "Plan action does not match a package install.",
+        )
+        _require(
+            not normalized["plan"].removed_preview,
+            "An install plan must not preview any removals.",
+        )
+
+    if action in {"snap-install", "install-flatpak-system"}:
+        _require(
+            normalized["plan"].action == action,
+            "Plan action does not match a package install.",
         )
 
     if action == "install-deb":
@@ -1092,6 +1134,69 @@ def handle_snap_update(request, stream):
     }
 
 
+def handle_snap_install(request, stream):
+    """Install snaps as root (restore, roadmap §6.3); one snap per call.
+
+    ``snap install`` names a single snap, so the confirmed set runs as a
+    sequence; the first failure stops the run (fail loudly, the summary
+    says what happened) and the set is bound to the confirmed plan.
+    """
+    snap = shutil.which("snap")
+    if not snap:
+        return {"ok": False, "message": "snap is not available."}
+    packages = request["packages"]
+    if sorted(packages) != sorted(request["plan"].package_ids):
+        return {"ok": False, "message": "Install set no longer matches the confirmed plan."}
+
+    installed = 0
+    for package in packages:
+        result = _run_streaming(
+            stream, [snap, "install", "--", package], uses_apt=False
+        )
+        if not result.success:
+            # ASYNC-1: mapped sentence, never snap's raw output.
+            message = describe_exit(
+                result.returncode, result.output, f"Snap install ({package})"
+            )
+            if installed:
+                message = (
+                    f"Installed {installed} snap(s) before this failure: "
+                    f"{message}"
+                )
+            return {"ok": False, "message": message}
+        installed += 1
+    return {"ok": True, "message": "Installed."}
+
+
+def handle_install_flatpak_system(request, stream):
+    """Install Flatpak apps into the system scope as root (roadmap §6.3).
+
+    User-scope installs stay unprivileged in the client; only the system
+    scope needs the helper, symmetric to ``remove-flatpak-system``.
+    """
+    flatpak = shutil.which("flatpak")
+    if not flatpak:
+        return {"ok": False, "message": "flatpak is not available."}
+    packages = request["packages"]
+    if sorted(packages) != sorted(request["plan"].package_ids):
+        return {"ok": False, "message": "Install set no longer matches the confirmed plan."}
+    command = [
+        flatpak, "install", "-y", "--system", "--noninteractive",
+        "--", *packages,
+    ]
+    result = _run_streaming(stream, command, uses_apt=False)
+    # ASYNC-1: a sentence, never flatpak's raw output.
+    return {
+        "ok": result.success,
+        "message": (
+            "Installed."
+            if result.success
+            else describe_exit(result.returncode, result.output, "Flatpak install")
+        ),
+        "returncode": result.returncode,
+    }
+
+
 def handle_remove_flatpak_system(request, stream):
     flatpak = shutil.which("flatpak")
     if not flatpak:
@@ -1215,6 +1320,51 @@ def handle_apt_upgrade(request, stream):
     }
 
 
+def handle_apt_install(request, stream):
+    """Install repository packages as root (restore, roadmap §6.3).
+
+    The mirror of ``handle_apt_upgrade``: simulate first, refuse any
+    removal, bind the executed set to the confirmed plan. A pinned
+    ``name=version`` spec is re-simulated here too, so a version that
+    disappeared between preview and execution fails loudly instead of
+    silently installing a different one (ADR-0003 simulate-to-execute).
+    """
+    apt_get = shutil.which("apt-get")
+    if not apt_get:
+        return {"ok": False, "message": "apt-get is not available."}
+    packages = request["packages"]
+
+    returncode, output, actual_removed = _simulate_apt(
+        apt_get, ["install"], packages
+    )
+    if returncode != 0:
+        # ASYNC-1: mapped sentence, not the raw simulation output.
+        return {
+            "ok": False,
+            "message": describe_exit(returncode, output, "APT simulation"),
+        }
+    install_ok, install_message = check_apt_install_plan(actual_removed)
+    if not install_ok:
+        return {"ok": False, "message": install_message}
+    if sorted(packages) != sorted(request["plan"].package_ids):
+        return {"ok": False, "message": "Install set no longer matches the confirmed plan."}
+
+    # No metadata gate: like an upgrade, installing a named package is a
+    # non-destructive operation — the no-removal simulation is the gate.
+    command = _apt_command(apt_get, ["install"], packages)
+    result = _run_streaming(stream, command, uses_apt=True)
+    # ASYNC-1: a sentence, never apt's raw output.
+    return {
+        "ok": result.success,
+        "message": (
+            "Installed."
+            if result.success
+            else describe_exit(result.returncode, result.output, "APT install")
+        ),
+        "returncode": result.returncode,
+    }
+
+
 def handle_flatpak_update_system(request, stream):
     flatpak = shutil.which("flatpak")
     if not flatpak:
@@ -1247,6 +1397,9 @@ HANDLERS = {
     "apt-upgrade": handle_apt_upgrade,
     "flatpak-update-system": handle_flatpak_update_system,
     "snap-update": handle_snap_update,
+    "apt-install": handle_apt_install,
+    "snap-install": handle_snap_install,
+    "install-flatpak-system": handle_install_flatpak_system,
 }
 
 

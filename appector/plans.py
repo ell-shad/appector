@@ -143,3 +143,20 @@ def check_apt_upgrade_plan(actual_removed: list[str]) -> tuple[bool, str]:
             + "\n".join(f"• {name}" for name in actual_removed)
         )
     return True, ""
+
+
+def check_apt_install_plan(actual_removed: list[str]) -> tuple[bool, str]:
+    """A restore/install must not remove packages either (roadmap §6.3).
+
+    Installing is the mirror of upgrading here: the root-side helper
+    re-simulates before it runs, and a transaction that would take
+    anything off the machine is refused — restoring an inventory must
+    never become a removal by another name.
+    """
+    if actual_removed:
+        return False, (
+            "Blocked: the install transaction would remove packages "
+            "(an install must not remove anything):\n\n"
+            + "\n".join(f"• {name}" for name in actual_removed)
+        )
+    return True, ""

@@ -580,3 +580,29 @@ def snap_update(packages, output_callback=None, cancel=None) -> HelperResult:
         "snap-update", packages=packages,
         output_callback=output_callback, cancel=cancel,
     )
+
+
+def apt_install(packages, plan, output_callback=None, cancel=None) -> HelperResult:
+    """Install repository packages as root (restore, roadmap §6.3)."""
+    return run_helper(
+        "apt-install", packages=packages, plan=plan,
+        output_callback=output_callback, cancel=cancel,
+    )
+
+
+def snap_install(packages, plan, output_callback=None, cancel=None) -> HelperResult:
+    """Install snaps as root (restore, roadmap §6.3)."""
+    return run_helper(
+        "snap-install", packages=packages, plan=plan,
+        output_callback=output_callback, cancel=cancel,
+    )
+
+
+def install_flatpak_system(
+    packages, plan, output_callback=None, cancel=None
+) -> HelperResult:
+    """Install Flatpak apps into the system scope as root (roadmap §6.3)."""
+    return run_helper(
+        "install-flatpak-system", packages=packages, plan=plan,
+        output_callback=output_callback, cancel=cancel,
+    )

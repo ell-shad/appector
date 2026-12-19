@@ -492,14 +492,48 @@ def _key(app) -> str:
     return f"{manager}::{package_id}"
 
 
-def classify_against_live(backup_apps, live_apps, source_status=()):
+def appimage_sources(entries, launchers=()):
+    """Resolve AppImage entries to existing local files — never a download.
+
+    Prefers the installed path; falls back to the launcher's recorded
+    ``file://`` source URI when the installed copy is gone. Entries with
+    no surviving local file come back in the second list (roadmap §6.3:
+    re-copy only if the local file still exists — a backup never fetches
+    binaries).
+    """
+    source_by_image = {
+        str(launcher.get("installed_image") or ""): str(
+            launcher.get("source_uri") or ""
+        )
+        for launcher in launchers or ()
+    }
+    sources = []
+    unresolved = []
+    for entry in entries:
+        installed = str(entry.get("package_id") or "")
+        candidates = [installed]
+        uri = source_by_image.get(installed, "")
+        if uri.startswith("file://"):
+            candidates.append(uri[len("file://"):])
+        source = next(
+            (path for path in candidates if path and Path(path).is_file()), None
+        )
+        if source is None:
+            unresolved.append(entry)
+        else:
+            sources.append((entry, source))
+    return sources, unresolved
+
+
+def classify_against_live(backup_apps, live_apps, source_status=(), launchers=()):
     """Sort backed-up entries into ``installed`` / ``missing`` / ``unavailable``.
 
-    ``unavailable`` means this host *cannot* install the entry right now:
-    its package source's tool is not installed, or an AppImage's local file
-    is gone (a backup never downloads a replacement — R1 §9.5). Entries that
-    could be installed but are not present are ``missing``; those are what
-    the restore dialog offers.
+    ``unavailable`` means this host *cannot* restore the entry right now:
+    its package source's tool is not installed, a Manual app has no source
+    at all, or an AppImage has no surviving local file (a backup never
+    downloads a replacement — R1 §9.5). Entries that could be installed
+    but are not present are ``missing``; those are what the restore dialog
+    offers.
     """
     live_keys = {_key(app) for app in live_apps or ()}
     missing_tools = {
@@ -518,8 +552,15 @@ def classify_against_live(backup_apps, live_apps, source_status=()):
         reason = ""
         if manager in missing_tools:
             reason = f"{manager} is not available on this machine."
-        elif manager == "AppImage" and not Path(entry["package_id"]).is_file():
-            reason = "The AppImage file is no longer at its recorded path."
+        elif manager == "Manual":
+            reason = "Manually installed apps have no package source."
+        elif manager == "AppImage":
+            _sources, unresolved = appimage_sources([entry], launchers)
+            if unresolved:
+                reason = (
+                    "The AppImage file is no longer at its recorded path "
+                    "and no local copy remains."
+                )
         if reason:
             buckets["unavailable"].append({**entry, "reason": reason})
         else:

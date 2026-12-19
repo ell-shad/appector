@@ -30,6 +30,8 @@ Flatpak, AppImage, and detected manual installs; install local `.deb`,
 - Find duplicate application in the system.
 - Check for application updates in one place. (Except manually installed apps)
 - Export existing app list as CSV or JSON.
+- Create a portable inventory backup (app list, settings, staged marks) and
+  restore it on this or another machine.
 - (EXPERIMENTAL)Remove APT, Flatpak residuals.
 - Filter the app list by scope: all items, applications only, or system items only.
 
@@ -265,12 +267,43 @@ blocks a purge whose simulation touches packages beyond the selection, and
 only covers dpkg-registered conffiles: maintainer `postrm` scripts can delete
 additional files, which is why the simulation is the authoritative preview.
 
+### Inventory backup and restore
+
+**Create backup…** (main menu → Backup) writes a versioned JSON manifest of
+what is installed — one row per app (manager, package id, version, source,
+installation), the restorable settings subset, and the staged removal marks —
+to a file you choose (a `.gz` destination is gzipped). It snapshots the list
+already on screen: no rescan, no privileged commands, and **no application
+binaries, configuration files or personal data**. AppImage entries keep only
+pointers (the installed path and the launcher's recorded `file://` source),
+never the image itself. The file is written atomically with user-only
+permissions; it contains no secrets, because Appector keeps none.
+
+**Restore from backup…** reads such a file — treating it as untrusted input:
+it is gated on `kind` and `schema`, size-capped, and every entry is
+re-validated with the same package-id rules the privileged helper enforces
+for a request. The backup is compared against a live scan and shown in three
+groups: already installed, missing (the restore selection), and unavailable
+(with the reason — a missing package source, or an AppImage whose local file
+is gone). Restoring is plan-bound like every other mutation: the APT set is
+simulated first (recorded versions are pinned when they still resolve;
+otherwise the planner falls back to the latest available version and says so
+in the summary), and each package manager runs through its own helper action
+— `apt-install`, `snap-install`, `install-flatpak-system` — each
+authenticating on every run. Flatpak user-scope installs and AppImage
+re-copies run unprivileged, and an AppImage is only re-copied from a local
+file that still exists; a backup never downloads anything. The summary
+reports what was restored, what failed and what was unavailable; settings
+and staged marks are written with plain user-only writes; the original
+backup file is never modified.
+
 App data and activity state are stored per user:
 
 - `~/.local/share/appector/appimages/` — managed AppImage copies.
 - `~/.local/share/applications/` — Appector-created AppImage launchers.
 - `~/.local/state/appector/actions.log` — activity log (rotated at 1 MiB, three generations kept).
 - `~/.local/state/appector/marked.json` — staged removal marks.
+- `~/.local/state/appector/settings.json` — preferences (auto-check toggles, interval, last backup time).
 - `~/.local/state/appector/ui.json` — window and view preferences.
 - `~/.local/state/appector/purge-backups/` — pre-purge conffile backups.
 
@@ -495,7 +528,10 @@ post credentials, private logs, or personal installed-app exports.
 Appector is currently in an experimental/beta stage of development. While it 
 has been developed and tested with the assistance of AI tools under strict 
 human review, it is not yet perfect and may contain bugs.
-• No Backup/Restore: Full backup and restore functionality is not yet implemented.
+• Limited Backup: Appector's inventory backup covers the app list, settings
+and staged marks only — not application data, configuration files or
+binaries. For full system recovery use your distribution's tools (for
+example Timeshift).
 Please modify settings or manage your applications with caution.
 • User Responsibility: Using this software on a live or production system is done 
 entirely at your own risk. The developer(s) assume no responsibility for data loss, 

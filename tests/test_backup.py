@@ -14,6 +14,7 @@ import json
 import os
 import stat
 import tempfile
+import time
 import unittest
 import uuid
 from datetime import datetime, timezone
@@ -523,6 +524,13 @@ class BackupWiringTests(unittest.TestCase):
 
         self.window = MainWindow(self.app)
         self.addCleanup(self._destroy_window)
+        # The harness mocks run_async, so the constructor's initial scan
+        # never finishes: its flow would hold the gate and keep the Backup
+        # actions dimmed. End it the way a finished scan would.
+        flow = self.window.coordinator.flow
+        if flow is not None and not flow.terminal:
+            self.window._finish_flow(flow, "ok")
+            self.window._release_flow(flow)
 
     def _destroy_window(self):
         window = getattr(self, "window", None)
@@ -597,6 +605,149 @@ class BackupWiringTests(unittest.TestCase):
         self.addCleanup(later.close)
         self.assertNotEqual(later.backup_row.get_subtitle(), "Never")
         self.assertIn("2023", later.backup_row.get_subtitle())
+
+    # -- restore wiring (roadmap §6.3) -----------------------------------
+
+    @staticmethod
+    def _pump_until(predicate, timeout=10.0):
+        context = GLib.MainContext.default()
+        deadline = time.monotonic() + timeout
+        while not predicate() and time.monotonic() < deadline:
+            context.iteration(False)
+        return predicate()
+
+    def test_the_menu_has_a_restore_item(self):
+        labels = _menu_labels(self.window.primary_menu_btn.get_menu_model())
+        self.assertIn("Restore from backup…", labels)
+
+    def test_the_menu_action_reaches_the_restore_controller(self):
+        self.assertTrue(hasattr(self.window, "action_restore_backup"))
+
+        with patch.object(
+            self.window.backup, "on_restore_backup_clicked"
+        ) as target:
+            self.window.action_restore_backup.activate(None)
+
+        target.assert_called_once()
+
+    def test_an_unreadable_backup_is_reported_not_raised(self):
+        broken = Path(self.state_home) / "broken.json"
+        broken.write_text("not a backup at all", encoding="utf-8")
+        self.window.show_message = Mock()
+
+        with patch(
+            "appector.ui.controllers.backup.run_async",
+            side_effect=_inline_run_async,
+        ):
+            self.window.backup.start_restore_open(str(broken))
+
+        # The worker's idle failure handler must run before the assert.
+        self.assertTrue(
+            self._pump_until(lambda: self.window.show_message.called)
+        )
+        self.window.show_message.assert_called_once()
+        self.assertEqual(
+            self.window.show_message.call_args.args[0],
+            "Cannot restore this backup",
+        )
+        # The gate must be open again after the failed load.
+        self.assertIsNone(self.window.coordinator.flow)
+
+    def test_the_review_dialog_shows_three_groups_and_restores_selection(self):
+        backup_data = {
+            "schema": 1,
+            "kind": "appector-backup",
+            "created_at": "2026-12-01T10:00:00+00:00",
+            "appector_version": "0.4.2",
+            "host": {"os_release_id": "ubuntu", "arch": "amd64"},
+            "settings": {"auto_check_app_updates": True},
+            "marks": ["APT::gimp"],
+            "apps": [],
+            "appimage_launchers": [],
+        }
+        buckets = {
+            "installed": [
+                {"manager": "APT", "package_id": "firefox", "name": "Firefox"}
+            ],
+            "missing": [
+                {"manager": "APT", "package_id": "gimp", "name": "GIMP",
+                 "version": "2.10"},
+                {"manager": "Snap", "package_id": "spotify", "name": "Spotify",
+                 "version": ""},
+            ],
+            "unavailable": [
+                {"manager": "Snap", "package_id": "gone", "name": "Gone",
+                 "reason": "Snap is not available on this machine."}
+            ],
+        }
+
+        self.window.backup._show_restore_review(
+            "/tmp/b.json", backup_data, buckets, ["Built for arm64."]
+        )
+        dialogs = [
+            window
+            for window in Gtk.Window.list_toplevels()
+            if isinstance(window, Gtk.Dialog)
+            and window.get_title() == "Restore from backup"
+        ]
+        self.assertEqual(len(dialogs), 1)
+        review = dialogs[0]
+        self.addCleanup(lambda: review.destroy() if review.get_mapped() else None)
+
+        texts = []
+
+        def collect(widget):
+            if isinstance(widget, Gtk.Label):
+                texts.append(widget.get_label() or "")
+                return
+            child = widget.get_first_child()
+            while child is not None:
+                collect(child)
+                child = child.get_next_sibling()
+
+        collect(review.get_content_area())
+        joined = "\n".join(texts)
+        self.assertIn("Already installed · 1", joined)
+        self.assertIn("Missing · 2 will be restored", joined)
+        self.assertIn("Unavailable · 1", joined)
+        self.assertIn("Snap is not available", joined)
+        self.assertIn("Built for arm64.", joined)
+
+        with patch.object(self.window.backup, "start_restore") as start:
+            review.response(Gtk.ResponseType.APPLY)
+
+        start.assert_called_once()
+        selected, selected_backup, selected_path = start.call_args.args
+        self.assertEqual(
+            [entry["package_id"] for entry in selected], ["gimp", "spotify"]
+        )
+        self.assertIs(selected_backup, backup_data)
+        self.assertEqual(selected_path, "/tmp/b.json")
+
+    def test_closing_the_review_dialog_restores_nothing(self):
+        backup_data = {"apps": [{}], "created_at": "", "settings": {},
+                       "marks": [], "appimage_launchers": []}
+        buckets = {
+            "installed": [],
+            "missing": [{"manager": "APT", "package_id": "gimp",
+                         "name": "GIMP", "version": ""}],
+            "unavailable": [],
+        }
+
+        self.window.backup._show_restore_review(
+            "/tmp/b.json", backup_data, buckets, []
+        )
+        review = next(
+            window
+            for window in Gtk.Window.list_toplevels()
+            if isinstance(window, Gtk.Dialog)
+            and window.get_title() == "Restore from backup"
+        )
+
+        with patch.object(self.window.backup, "start_restore") as start:
+            review.response(Gtk.ResponseType.CLOSE)
+
+        start.assert_not_called()
 
 
 if __name__ == "__main__":

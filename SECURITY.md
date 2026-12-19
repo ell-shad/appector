@@ -82,6 +82,35 @@ There is no silent install, no command executed from the download, and no
 self-replacing binary: the running process keeps its own code until you
 restart it.
 
+## Inventory backup and restore
+
+A backup file is **untrusted input**, exactly like a request that reaches
+the privileged helper, even though it never does:
+
+1. reading refuses symlinks and non-regular files, caps the size (16 MiB
+   compressed, 64 MiB after decompression), and gates on `kind` and
+   `schema` — an unknown schema is refused outright, never half-applied;
+2. every `apps[]` entry is re-validated field by field, and each
+   `manager`/`package_id` pair must satisfy the *same* regexes the helper
+   enforces (`SAFE_PACKAGE_ID_RE`, the snap/flatpak rules) — a package id
+   such as `firefox; rm -rf /` or one containing a newline refuses the
+   whole file;
+3. a backup contains no secrets (Appector keeps none), no binaries and no
+   credentials — only inventory rows, preferences the user chose, and
+   `manager::package_id` marks;
+4. creation and restore writes are atomic, symlink-replacing and `0600`.
+
+Restore is plan-bound like every mutation: the selection is previewed, the
+APT transaction is simulated (an install that would remove anything is
+refused), and execution runs through three new plan-bound helper actions —
+`apt-install`, `snap-install`, `install-flatpak-system` — each with its own
+polkit entry requiring authentication on every run (`auth_admin`, never
+cached). Version pins are re-simulated root-side, so a version that
+disappears between preview and execution fails loudly instead of silently
+installing something else. Flatpak user-scope installs and AppImage
+re-copies run unprivileged, an AppImage is only re-copied from a local file
+that still exists, and a backup never downloads anything.
+
 ## APT repository signing key
 
 The APT repository metadata is signed with a dedicated archive key held as

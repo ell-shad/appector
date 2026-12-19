@@ -60,6 +60,8 @@ class FlowController:
             "check_updates",
             "check_appector_updates",
             "refresh",
+            "create_backup",
+            "restore_backup",
         ):
             action = getattr(self.window, f"action_{name}", None)
             if action is not None:

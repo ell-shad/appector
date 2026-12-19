@@ -262,6 +262,13 @@ FLATPAK_REF_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9._-]+)*$")
 # ("firefox") or single-segment.
 FLATPAK_APP_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+)+$")
 
+# A version-pinned APT install spec ("firefox=1:141.0-1") — accepted only
+# for the plan-bound ``apt-install`` restore action (roadmap §6.3). The
+# name half must already be a safe package id and the version half a
+# Debian version (epoch, tilde, plus), so a spec can never read as an
+# option or shell syntax.
+APT_SPEC_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+:-]*=[A-Za-z0-9][A-Za-z0-9.+:~-]*$")
+
 
 def _normalize_package_id(name: str) -> str:
     return str(name or "").strip().split(":")[0].lower()

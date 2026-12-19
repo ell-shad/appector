@@ -260,6 +260,7 @@ class MainWindow(Adw.ApplicationWindow):
         # of the app list, settings and marks (roadmap §6).
         backup_section = Gio.Menu()
         backup_section.append("Create backup…", "win.create-backup")
+        backup_section.append("Restore from backup…", "win.restore-backup")
         primary_menu_model.append_section("Backup", backup_section)
 
         view_section = Gio.Menu()
@@ -636,6 +637,10 @@ class MainWindow(Adw.ApplicationWindow):
     def on_create_backup_clicked(self, button=None):
         """A-01: the backup workflow lives in its controller (roadmap §6)."""
         self.backup.on_create_backup_clicked(button)
+
+    def on_restore_backup_clicked(self, button=None):
+        """A-01: the restore workflow lives in its controller (roadmap §6)."""
+        self.backup.on_restore_backup_clicked(button)
 
     def _export_installed_apps(self, path, file_format="csv"):
         """A-01: the export write + report lives in the dialog controller."""

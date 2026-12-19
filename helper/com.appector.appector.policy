@@ -177,4 +177,46 @@
     </defaults>
   </action>
 
+  <action id="com.appector.appector.apt-install">
+    <description>Install APT packages from the repositories</description>
+    <description xml:lang="de">APT-Pakete aus den Repositorien installieren</description>
+    <message>Appector needs root rights to install the APT packages you selected from your backup. The helper re-simulates the transaction and refuses anything that would remove packages.</message>
+    <message xml:lang="de">Appector benötigt Root-Rechte, um die ausgewählten APT-Pakete aus Ihrem Backup zu installieren. Der Helper simuliert die Transaktion erneut und verweigert alles, was Pakete entfernen würde.</message>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">apt-install</annotate>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+
+  <action id="com.appector.appector.snap-install">
+    <description>Install snap packages</description>
+    <description xml:lang="de">Snap-Pakete installieren</description>
+    <message>Appector needs root rights to install the snap packages you selected from your backup.</message>
+    <message xml:lang="de">Appector benötigt Root-Rechte, um die ausgewählten Snap-Pakete aus Ihrem Backup zu installieren.</message>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">snap-install</annotate>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+
+  <action id="com.appector.appector.install-flatpak-system">
+    <description>Install system Flatpak apps</description>
+    <description xml:lang="de">Systemweite Flatpak-Apps installieren</description>
+    <message>Appector needs root rights to install the system Flatpak apps you selected from your backup.</message>
+    <message xml:lang="de">Appector benötigt Root-Rechte, um die ausgewählten systemweiten Flatpak-Apps aus Ihrem Backup zu installieren.</message>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">install-flatpak-system</annotate>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+
 </policyconfig>

@@ -190,6 +190,24 @@ Single versioned JSON (`appector-backup-YYYYMMDD.json[.gz]`), R1 §9.2 schema:
 **Tests:** round-trip (build → write → load → diff), malformed schema, hostile entries (`firefox; rm -rf`, newline in package_id, manager/id-shape mismatch), version drift, classification against faked scans, restore-planner refusal tests, unavailable-version degradation (R1 §9.6, R4 §8 backup rows, R3 §8.1).
 **Effort:** ~3–4 days (manifest + dialog + create); ~2–3 days for the three restore helper actions. **Sources:** R1 §8–9; R2 §5.3–5.4 Phase 1; R3 §8.1; R4 Phase 3.
 
+### Implementation status (Phase 4, landed on `main`)
+
+| Item | State | Where |
+|---|---|---|
+| §6.1 format | ✅ | `appector/backup.py` — schema-1 manifest (`kind`, `created_at`, `appector_version`, `host`, restorable `settings`, `marks`, full `apps[]`, `appimage_launchers[]` pointers), atomic `0600` write (`.gz` optional), untrusted loader (size caps, `O_NOFOLLOW`, kind/schema gate, per-entry validators, shared policy regexes, duplicate collapse, unknown-field drop) |
+| §6.2 create | ✅ | Backup section in the main menu, `BackupController` (chooser → `run_async` off `current_apps`, no rescan), `last_backup` settings line in the Settings dialog |
+| §6.3 restore | ✅ | load + live-scan classify (`installed/missing/unavailable`) → review dialog (three groups, per-manager counts, host warnings) → `appector.restore.plan_restore` (APT simulation, best-effort version pins with per-package fallback + warnings, refusal on any planning error) → helper `apt-install` / `snap-install` / `install-flatpak-system` (plan-bound, `auth_admin` each run, polkit entries) → user-scope Flatpak and AppImage re-copy unprivileged → settings + marks via plain `0600` writes → summary via `describe_exit` + activity-log line; original backup untouched |
+
+Tests: `tests/test_backup.py` (42), `tests/test_restore.py` (40) —
+round-trip, malformed schema, hostile entries, version-drift degradation,
+classification against faked scans, restore-planner refusals, handler and
+validation coverage for the three new helper actions, packaging parity
+(`tests/test_packaging.py` enforces policy ↔ `ALLOWED_ACTIONS`).
+
+Not in Layer 1 (documented non-goals, R1 §9.5): no AppImage payloads, no
+conffile/Flatpak-data backup, no cloud sync — later layers per R4's
+three-layer model.
+
 ---
 
 ## 7. Phase 5 — Performance, hygiene & refactoring batch
