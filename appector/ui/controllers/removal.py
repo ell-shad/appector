@@ -29,6 +29,7 @@ from ...actions import (
 )
 from ...policy import can_remove, removal_risk_rows
 from ..confirm_dialog import ConfirmPlanDialog
+from ..dialogs import confirm_flow
 from ..progress_dialog import TaskProgressDialog
 from ..tasks import CancelToken, run_async
 
@@ -246,13 +247,6 @@ class RemovalController:
             apt_preview.get("removed_packages", []) if apt_preview else []
         )
 
-        def on_confirm():
-            confirmed["accepted"] = True
-            purge = bool(
-                purge_holder.get("check") and purge_holder["check"].get_active()
-            )
-            self.start_batch_removal(removable, purge, apt_preview, flow)
-
         dialog = ConfirmPlanDialog(
             self.window,
             f"Remove {len(removable)} marked apps?",
@@ -268,29 +262,24 @@ class RemovalController:
             notes=notes or None,
             confirm_label="Remove",
             destructive=True,
-            on_confirm=on_confirm,
+            on_confirm=None,  # set below
             extra_widget=extra_widget,
         )
 
-        # CONCUR-1: consent is a state of the flow, and declining it ends
-        # the flow. ``ConfirmPlanDialog`` closes itself *before* running
-        # the accept handler, so the verdict is read one idle turn later,
-        # when both paths (accept and decline) have had their say.
-        confirmed = {"accepted": False}
+        def on_confirmed():
+            purge = bool(
+                purge_holder.get("check") and purge_holder["check"].get_active()
+            )
+            self.start_batch_removal(removable, purge, apt_preview, flow)
 
-        def on_dialog_closed(*_args):
-            GLib.idle_add(check_consent)
+        on_confirm, connect_closed = confirm_flow(
+            self.window,
+            flow,
+            on_confirmed=on_confirmed,
+        )
+        dialog._on_confirm = on_confirm
+        connect_closed(dialog)
 
-        def check_consent():
-            if confirmed["accepted"]:
-                return False
-            # Declined (Escape, Cancel, or a click away): nothing ran.
-            self.window._finish_flow(flow, "cancelled")
-            self.window._release_flow(flow)
-            return False
-
-        dialog.connect("closed", on_dialog_closed)
-        flow.ask_confirmation()
         # U2: the size estimate runs in a worker; the dialog starts with a
         # spinner and a disabled confirm button until the estimate lands.
         dialog.set_disk_estimate_async(

@@ -30,6 +30,8 @@ from ...flow import FlowState
 from ...managers.appimage import install_appimage_batch
 from ...managers.flatpak import install_flatpak_app_id_batch
 from ...managers.deb import install_deb_batch, review_deb_batch
+from ..dialogs import confirm_flow
+from ..dialogs import confirm_flow
 from ..progress_dialog import TaskProgressDialog
 from ..review_dialogs import FlatpakRefReviewDialog
 from ..tasks import run_async
@@ -346,11 +348,20 @@ class InstallFilesController:
         # systemd units) instead of a text dump.
         from ..review_dialogs import DebReviewDialog
 
-        confirmed = {"accepted": False}
-
-        def on_install():
-            confirmed["accepted"] = True
-            self.start_install_files_batch(
+        review_dialog = DebReviewDialog(
+            self.window,
+            review,
+            on_install=None,  # set below
+            delete_source=delete_source,
+        )
+        on_install, connect_closed = confirm_flow(
+            self.window,
+            flow,
+            on_declined=lambda: (
+                self._abandon_completion_hook("Installation declined."),
+                review.close(),
+            ),
+            on_confirmed=lambda: self.start_install_files_batch(
                 review.staged_paths,
                 flatpakref_paths,
                 appimage_paths,
@@ -358,35 +369,10 @@ class InstallFilesController:
                 delete_source,
                 review,
                 flow=flow,
-            )
-
-        def check_consent(*_args):
-            # The dialog closes itself *before* running the install
-            # handler, so the verdict is read one idle turn later.
-            if confirmed["accepted"]:
-                return False
-            if flow.terminal:
-                # A second "closed" must not discard the review or reopen
-                # the gate twice: the decline path is idempotent.
-                return False
-            # Declined: nothing ran, so the staged copies are discarded
-            # here — the batch worker only closes the review when it runs.
-            self._abandon_completion_hook("Installation declined.")
-            review.close()
-            self.window._finish_flow(flow, "cancelled")
-            self.window._release_flow(flow)
-            return False
-
-        review_dialog = DebReviewDialog(
-            self.window,
-            review,
-            on_install=on_install,
-            delete_source=delete_source,
+            ),
         )
-        review_dialog.connect(
-            "closed", lambda *_args: GLib.idle_add(check_consent)
-        )
-        flow.ask_confirmation()
+        review_dialog._on_install = on_install
+        connect_closed(review_dialog)
         review_dialog.present(self.window)
         return False
 

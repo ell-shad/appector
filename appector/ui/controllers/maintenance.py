@@ -47,6 +47,7 @@ from ...residual import (
 from ...result import describe_exit
 from ...scanners import scan_leftover_configs
 from ..confirm_dialog import ConfirmPlanDialog
+from ..dialogs import confirm_flow
 from ..progress_dialog import TaskProgressDialog
 from ..tasks import CancelToken, run_async
 
@@ -345,23 +346,6 @@ class MaintenanceController:
                 shown += "\n…(truncated; the full output is in the activity log)"
             notes.append("APT purge simulation (no changes made):\n" + shown)
 
-        # CONCUR-1: consent bookkeeping for the flow that waited through
-        # the simulation. Defined before the dialog so both closures share
-        # one flag.
-        confirmed = {"accepted": False}
-
-        def on_confirm_purge():
-            confirmed["accepted"] = True
-            self.start_purge_leftovers(leftovers, flow=flow)
-
-        def check_purge_consent(*_args):
-            if confirmed["accepted"]:
-                return False
-            # Declined (Escape, Cancel, or a click away): nothing ran.
-            self.window._finish_flow(flow, "cancelled")
-            self.window._release_flow(flow)
-            return False
-
         dialog = ConfirmPlanDialog(
             self.window,
             f"Purge {len(package_ids)} leftover APT configuration(s)?",
@@ -376,20 +360,9 @@ class MaintenanceController:
             notes=notes,
             confirm_label="Purge",
             destructive=True,
-            on_confirm=on_confirm_purge,
+            on_confirm=None,  # set below
         )
         dialog.set_disk_estimate(estimate)
-
-        if flow is not None:
-            # CONCUR-1: the plan waits for consent; dismissing it ends the
-            # flow. ``ConfirmPlanDialog`` closes itself *before* running
-            # the accept handler, so the verdict is read one idle turn
-            # later, when both paths have had their say.
-            flow.ask_confirmation()
-            dialog.connect(
-                "closed",
-                lambda *_args: GLib.idle_add(check_purge_consent),
-            )
 
         if not sim_success:
             # Purging is blocked: the dialog explains why without offering
@@ -402,6 +375,13 @@ class MaintenanceController:
                 f"output={simulation_text[:400]}"
             )
 
+        on_confirm, connect_closed = confirm_flow(
+            self.window,
+            flow,
+            on_confirmed=lambda: self.start_purge_leftovers(leftovers, flow=flow),
+        )
+        dialog._on_confirm = on_confirm
+        connect_closed(dialog)
         dialog.present(self.window)
 
     def show_leftover_purge_select(self, leftovers, conffile_details=None):
