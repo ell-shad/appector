@@ -20,11 +20,14 @@ What it deliberately never does: install anything. The banner's Review
 button re-runs the interactive check, so the report the user acts on is
 always fresh and always consented to.
 
-It also owns the *self*-update check (roadmap 5.2): same opt-in toggle,
-same interval, same guards, but a local-only worker that looks for a
-newer Appector in the signed APT repository — no network, no polkit —
-and surfaces the result as the "Appector X is available" banner whose
-Update button routes through the existing ``apt-upgrade`` helper.
+It also owns the *self*-update check (roadmap 5.2 + 5.3): same opt-in
+toggle, same interval, same guards, but a worker that first looks for a
+newer Appector in the signed APT repository — local, no polkit — and,
+when that has no answer, falls back to the GitHub release check. Only
+the fallback leg touches the network, only on a link that allows
+background traffic, and only with the cached ETag; both outcomes surface
+as the one "Appector X is available" banner whose button says "Update"
+for the APT route and "Download" for the release-download route.
 """
 
 import secrets
@@ -39,8 +42,8 @@ gi.require_version("Gtk", "4.0")
 from gi.repository import Gio, GLib, Gtk
 
 from ...actions import check_available_updates
-from ... import settings
-from ...updater import detect_apt_self_update
+from ... import __version__, settings
+from ...updater import check_for_update, detect_apt_self_update
 from ..tasks import run_async
 
 # One background check may span at most this long across all sources.
@@ -240,9 +243,11 @@ class AutoUpdateController:
                 RETRY_SECONDS, self._run_self
             )
             return GLib.SOURCE_REMOVE
-        # Deliberately no metered guard: the 5.2 detection reads dpkg
+        # Deliberately no metered guard here: the 5.2 detection reads dpkg
         # status and the cached apt lists — zero network traffic. The
-        # GitHub fallback leg (5.3) applies its own metered guard.
+        # GitHub fallback leg (5.3) is the only network this run can
+        # generate, so *it* decides (via the flag computed in _start_self)
+        # whether the link allows traffic at all.
         self._start_self()
         return GLib.SOURCE_REMOVE
 
@@ -251,35 +256,70 @@ class AutoUpdateController:
         # Stamp the attempt before the worker runs: a run that dies with
         # the process must not leave a timer that retries forever.
         settings.update(last_self_update_check=time.time())
+        # Read on the main thread (Gio) and handed to the worker: the
+        # local APT leg runs either way, only the GitHub leg obeys it.
+        allow_network = not self._metered()
         run_async(
-            self._self_check_worker,
+            lambda: self._self_check_worker(allow_network=allow_network),
             on_done=self._self_finished,
             on_error=self._self_failed,
             name="auto-self-check",
         )
 
     @staticmethod
-    def _self_check_worker():
-        """The silent self-update check: APT first, GitHub later (5.3)."""
+    def _self_check_worker(allow_network=True):
+        """The silent self-update check: APT first, GitHub as fallback.
+
+        The signed APT repository is preferred because it is local and
+        apt's own GPG verification is the trust anchor; when it has no
+        answer (no source configured, not a .deb install) the GitHub
+        release check takes the slot — but only on a link that allows
+        background traffic, and with the cached ETag so a repeat check
+        inside GitHub's unauthenticated rate limit costs a 304 (5.3).
+        """
         found = detect_apt_self_update()
-        if found is None:
-            # No answer from the preferred path (no APT source
-            # configured, not a .deb install). The GitHub release
-            # fallback takes this slot with 5.3; for now this run is a
-            # no-op rather than an offer we cannot verify.
-            return {"available": False}
-        return found
+        if found is not None:
+            return found
+        if not allow_network:
+            return {"available": False, "skipped": "metered"}
+        etag = settings.current()["self_update_etag"] or None
+        try:
+            result = check_for_update(__version__, etag=etag)
+        except (RuntimeError, ValueError, OSError):
+            # Quiet by design (R4 §5.1 step 4): no offer is better than a
+            # nag, and the cached offer (if any) is left untouched.
+            return {"failed": True}
+        if result.get("not_modified"):
+            return {"not_modified": True, "etag": result.get("etag") or ""}
+        result["etag"] = result.get("etag") or ""
+        return result
 
     def _self_finished(self, result):
         self._self_in_flight = False
         if not isinstance(result, dict):
             result = {"available": False}
-        if result.get("available") and result.get("candidate"):
-            # Only strings: the settings validator's cache schema.
-            # Announce through the banner alone — no toast, no nag.
-            settings.update(
-                available_self_update={"version": str(result["candidate"])}
-            )
+        if result.get("failed") or result.get("skipped"):
+            # A failure or a metered link answers nothing: keep whatever
+            # is cached rather than wiping a good offer on a bad day.
+            self.schedule_self()
+            return
+        etag = result.get("etag")
+        if isinstance(etag, str) and etag != settings.current()["self_update_etag"]:
+            settings.update(self_update_etag=etag)
+        if result.get("not_modified"):
+            # GitHub confirmed the cached metadata is still current, so
+            # the cached offer still is too: leave the banner alone.
+            self.schedule_self()
+            return
+        version = str(result.get("candidate") or result.get("version") or "")
+        if result.get("available") and version:
+            # Only strings: the settings validator's cache schema. The
+            # GitHub route carries its release URL so the banner can tell
+            # an "Update through APT" offer from a "Download" one (5.3).
+            cache = {"version": version}
+            if result.get("url"):
+                cache["url"] = str(result["url"])
+            settings.update(available_self_update=cache)
             self.window.updates.show_self_update_banner(result)
         else:
             # A fresh "no update" must clear a stale offer (the package
@@ -366,15 +406,11 @@ class AutoUpdateController:
                 values["pending_app_updates"], values["app_update_sources"]
             )
         cached = values.get("available_self_update")
-        if (
-            isinstance(cached, dict)
-            and cached.get("version")
-            and "url" not in cached
-        ):
-            # 5.2's APT offer survives a restart too (announce, don't
-            # nag: the banner reappears, no toast). A cache with a "url"
-            # belongs to the GitHub download path (5.3) and restores
-            # through its own banner.
+        if isinstance(cached, dict) and cached.get("version"):
+            # Both offers survive a restart through the one banner (the
+            # APT cache carries a version, the GitHub cache adds the
+            # release URL that makes it a download offer): announce, don't
+            # nag — the banner reappears, no toast.
             self.window.updates.show_self_update_banner(cached)
 
     def _publish_update_ids(self, ids):

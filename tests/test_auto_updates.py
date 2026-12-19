@@ -25,7 +25,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from appector import actions, settings
+from appector import __version__, actions, settings
+from appector.updater import UpdateDownloadError
 
 try:
     import gi
@@ -809,13 +810,64 @@ class SelfUpdateSchedulerTests(unittest.TestCase):
         self.assertIsNone(settings.current()["available_self_update"])
         self.assertFalse(self.window.self_update_banner.get_revealed())
 
-    def test_no_answer_from_apt_is_a_silent_no_op(self):
-        # No APT source configured: the GitHub fallback lands with 5.3,
-        # so this run must not invent an offer.
+    def test_the_github_fallback_answers_when_apt_has_none(self):
+        # No APT source configured: the 5.3 fallback reads the release
+        # metadata and offers the download instead (local answer first,
+        # network only when there is nothing local to say).
         settings.update(auto_check_self_updates=True)
         self._start_patch(
             "appector.ui.controllers.auto_updates.detect_apt_self_update",
             return_value=None,
+        )
+        github = self._start_patch(
+            "appector.ui.controllers.auto_updates.check_for_update",
+            return_value={
+                "available": True,
+                "version": "0.5.0",
+                "tag": "v0.5.0",
+                "url": "https://github.com/ell-shad/appector/releases/tag/v0.5.0",
+                "etag": '"abc123"',
+            },
+        )
+        self._start_patch(
+            "appector.ui.controllers.auto_updates.run_async",
+            side_effect=_sync_run_async,
+        )
+
+        with _fake_timers():
+            self.controller._run_self()
+
+        github.assert_called_once_with(__version__, etag=None)
+        values = settings.current()
+        self.assertEqual(
+            values["available_self_update"],
+            {
+                "version": "0.5.0",
+                "url": "https://github.com/ell-shad/appector/releases/tag/v0.5.0",
+            },
+        )
+        self.assertEqual(values["self_update_etag"], '"abc123"')
+        banner = self.window.self_update_banner
+        self.assertTrue(banner.get_revealed())
+        self.assertIn("0.5.0", banner.get_title())
+        self.assertEqual(banner.get_button_label(), "Download")
+        # Announce, don't nag: the banner alone is the announcement.
+        self.window.show_toast.assert_not_called()
+
+    def test_the_github_fallback_offers_nothing_when_nothing_is_newer(self):
+        settings.update(auto_check_self_updates=True)
+        self._start_patch(
+            "appector.ui.controllers.auto_updates.detect_apt_self_update",
+            return_value=None,
+        )
+        self._start_patch(
+            "appector.ui.controllers.auto_updates.check_for_update",
+            return_value={
+                "available": False,
+                "version": "0.4.2",
+                "url": "https://example.invalid",
+                "etag": None,
+            },
         )
         self._start_patch(
             "appector.ui.controllers.auto_updates.run_async",
@@ -827,6 +879,88 @@ class SelfUpdateSchedulerTests(unittest.TestCase):
 
         self.assertIsNone(settings.current()["available_self_update"])
         self.assertFalse(self.window.self_update_banner.get_revealed())
+
+    def test_the_github_leg_is_skipped_on_a_metered_link(self):
+        # The APT leg is local and still runs; only the network leg
+        # obeys the metered guard (roadmap 5.3 step 1).
+        settings.update(auto_check_self_updates=True)
+        detect = self._start_patch(
+            "appector.ui.controllers.auto_updates.detect_apt_self_update",
+            return_value=None,
+        )
+        github = self._start_patch(
+            "appector.ui.controllers.auto_updates.check_for_update"
+        )
+        self._start_patch(
+            "appector.ui.controllers.auto_updates.run_async",
+            side_effect=_sync_run_async,
+        )
+
+        with (
+            _fake_timers(),
+            patch.object(AutoUpdateController, "_metered", return_value=True),
+        ):
+            self.controller._run_self()
+
+        detect.assert_called_once()
+        github.assert_not_called()
+        self.assertIsNone(settings.current()["available_self_update"])
+
+    def test_the_github_leg_reuses_the_cached_etag(self):
+        settings.update(
+            auto_check_self_updates=True, self_update_etag='"cached"'
+        )
+        self._start_patch(
+            "appector.ui.controllers.auto_updates.detect_apt_self_update",
+            return_value=None,
+        )
+        github = self._start_patch(
+            "appector.ui.controllers.auto_updates.check_for_update",
+            return_value={
+                "not_modified": True,
+                "etag": '"cached"',
+            },
+        )
+        self._start_patch(
+            "appector.ui.controllers.auto_updates.run_async",
+            side_effect=_sync_run_async,
+        )
+
+        with _fake_timers():
+            self.controller._run_self()
+
+        github.assert_called_once_with(__version__, etag='"cached"')
+
+    def test_a_failed_github_check_keeps_the_cached_offer(self):
+        # Offline: the network leg answers nothing, so a good offer must
+        # not be wiped by a bad connection (R4 §5.1 step 4).
+        cached = {
+            "version": "0.5.0",
+            "url": "https://github.com/ell-shad/appector/releases/tag/v0.5.0",
+        }
+        settings.update(
+            auto_check_self_updates=True, available_self_update=dict(cached)
+        )
+        self._start_patch(
+            "appector.ui.controllers.auto_updates.detect_apt_self_update",
+            return_value=None,
+        )
+        self._start_patch(
+            "appector.ui.controllers.auto_updates.check_for_update",
+            side_effect=RuntimeError("offline"),
+        )
+        self._start_patch(
+            "appector.ui.controllers.auto_updates.run_async",
+            side_effect=_sync_run_async,
+        )
+
+        with _fake_timers():
+            self.controller._run_self()
+
+        self.assertEqual(
+            settings.current()["available_self_update"], cached
+        )
+        self.assertEqual(settings.current()["self_update_etag"], "")
 
     def test_a_failing_self_check_never_nags(self):
         settings.update(auto_check_self_updates=True)
@@ -857,16 +991,22 @@ class SelfUpdateSchedulerTests(unittest.TestCase):
         self.assertTrue(banner.get_revealed())
         self.assertIn("0.5.0", banner.get_title())
 
-    def test_restore_ignores_a_github_cache(self):
-        # A cache with a URL belongs to the 5.3 download path and must
-        # not surface as the APT "Update" banner.
+    def test_restore_rebuilds_the_github_banner_from_the_cache(self):
+        # The 5.3 download offer survives a restart too: same banner,
+        # but the route and the button follow the cached URL.
         settings.update(
-            available_self_update={"version": "0.5.0", "url": "https://example"}
+            available_self_update={
+                "version": "0.5.0",
+                "url": "https://example.invalid/release",
+            }
         )
 
         self.controller.restore()
 
-        self.assertFalse(self.window.self_update_banner.get_revealed())
+        banner = self.window.self_update_banner
+        self.assertTrue(banner.get_revealed())
+        self.assertIn("0.5.0", banner.get_title())
+        self.assertEqual(banner.get_button_label(), "Download")
 
     def test_the_self_check_never_prompts_polkit(self):
         """R4 §5.2: the background self path has no privileged surface."""
@@ -1059,6 +1199,176 @@ class SelfUpdateInstallRouteTests(unittest.TestCase):
 
         started.assert_not_called()
         self.assertFalse(self.controller._self_update_install)
+
+    # -- the release download (roadmap 5.3) ------------------------------
+
+    RELEASE: typing.ClassVar = {
+        "available": True,
+        "version": "0.5.0",
+        "tag": "v0.5.0",
+        "url": "https://github.com/ell-shad/appector/releases/tag/v0.5.0",
+        "notes": "Fixes the things.",
+        "etag": '"abc123"',
+        "assets": [],
+    }
+    DOWNLOAD: typing.ClassVar = {
+        "deb": "/home/user/.cache/appector/updates/appector_0.5.0_all.deb",
+        "manifest": "/home/user/.cache/appector/updates/SHA256SUMS",
+        "signature": None,
+        "size": 468384,
+        "assets": {},
+    }
+    VERIFIED: typing.ClassVar = {
+        "sha256": "ab" * 32,
+        "version": "0.5.0",
+        "size": 468384,
+        "signature": "unavailable",
+        "notes": ["checksums verified"],
+    }
+
+    def _patch_download(self, *, release=None, download=None, error=None):
+        """Stand in for the whole check → download → verify worker."""
+        self._start_patch(
+            "appector.ui.controllers.updates.check_for_update",
+            return_value=dict(release if release is not None else self.RELEASE),
+        )
+        self._start_patch(
+            "appector.ui.controllers.updates.download_release_update",
+            side_effect=error,
+            return_value=None if error is not None else dict(self.DOWNLOAD),
+        )
+        self._start_patch(
+            "appector.ui.controllers.updates.verify_release_update",
+            return_value=dict(self.VERIFIED),
+        )
+        self._start_patch(
+            "appector.ui.controllers.updates.run_async",
+            side_effect=_sync_run_async,
+        )
+
+    def _start_review(self):
+        return self._start_patch(
+            "appector.ui.controllers.install_files."
+            "InstallFilesController.start_deb_install_review",
+            return_value=Mock(),
+        )
+
+    def test_the_github_offer_announces_a_download(self):
+        self.controller.show_self_update_banner(
+            {"version": "0.5.0", "url": self.RELEASE["url"]}
+        )
+
+        banner = self.window.self_update_banner
+        self.assertTrue(banner.get_revealed())
+        self.assertIn("0.5.0", banner.get_title())
+        self.assertIn("Download", banner.get_title())
+        self.assertEqual(banner.get_button_label(), "Download")
+
+    def test_the_github_banner_click_starts_the_download(self):
+        started = self._start_patch(
+            "appector.ui.controllers.updates."
+            "UpdatesController.start_self_update_download"
+        )
+
+        self.controller.show_self_update_banner(
+            {"version": "0.5.0", "url": self.RELEASE["url"]}
+        )
+        self.controller.on_self_update_banner_clicked()
+
+        started.assert_called_once()
+
+    def test_a_downloaded_update_is_verified_then_offered(self):
+        self._patch_download()
+        review = self._start_review()
+
+        self.controller.start_self_update_download()
+
+        # The consent dialog carries the facts roadmap step 4 requires.
+        dialog = self._latest_dialog()
+        body = dialog.get_body()
+        self.assertIn("0.5.0", body)
+        self.assertIn("ab" * 32, body)  # the digest
+        self.assertIn(self.RELEASE["url"], body)  # the install source
+        self.assertIn(self.RELEASE["notes"], body)  # the release notes
+
+        dialog.emit("response", "install")
+
+        review.assert_called_once()
+        self.assertEqual(
+            review.call_args.args[0],
+            ["/home/user/.cache/appector/updates/appector_0.5.0_all.deb"],
+        )
+        self.assertTrue(self.controller._self_update_install)
+        self.assertEqual(self.controller._self_update_version, "0.5.0")
+
+    def test_a_download_cannot_start_while_the_gate_is_held(self):
+        # Another operation owns the gate: no download, no dialog, and
+        # above all no state that could later report an install.
+        self._patch_download()
+        review = self._start_review()
+        flow = self.window.coordinator.begin("test operation")
+
+        try:
+            self.controller.start_self_update_download()
+        finally:
+            self.window._release_flow(flow)
+
+        review.assert_not_called()
+        self.assertFalse(self.controller._self_update_install)
+
+    def test_declining_the_download_consent_installs_nothing(self):
+        self._patch_download()
+        review = self._start_review()
+
+        self.controller.start_self_update_download()
+        self._latest_dialog().emit("response", "cancel")
+
+        review.assert_not_called()
+        self.assertFalse(self.controller._self_update_install)
+
+    def test_a_failed_download_reports_and_installs_nothing(self):
+        self._patch_download(error=UpdateDownloadError("network is down"))
+        review = self._start_review()
+        self.window.show_message = Mock()
+
+        self.controller.start_self_update_download()
+
+        self.window.show_message.assert_called_once()
+        self.assertIn(
+            "network is down", self.window.show_message.call_args.args[1]
+        )
+        review.assert_not_called()
+        self.assertFalse(self.controller._self_update_install)
+
+    def test_a_menu_check_can_start_the_download(self):
+        self._start_patch(
+            "appector.ui.controllers.updates.detect_apt_self_update",
+            return_value=None,
+        )
+        self._start_patch(
+            "appector.ui.controllers.updates.check_for_update",
+            return_value=dict(self.RELEASE),
+        )
+        started = self._start_patch(
+            "appector.ui.controllers.updates."
+            "UpdatesController.start_self_update_download"
+        )
+        flow = self.window.begin_flow("appector update check")
+        self.assertIsNotNone(flow)
+        try:
+            self.controller._check_appector_updates_worker(flow)
+            self._pump_main_context()
+        finally:
+            self.window._release_flow(flow)
+
+        # The offer is cached and announced before it is acted on.
+        self.assertEqual(
+            settings.current()["available_self_update"],
+            {"version": "0.5.0", "url": self.RELEASE["url"]},
+        )
+        dialog = self._latest_dialog()
+        dialog.emit("response", "download")
+        started.assert_called_once()
 
     # -- the menu path prefers the signed repo ----------------------------
 

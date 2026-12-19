@@ -87,6 +87,10 @@ sha256sum --check SHA256SUMS
 sudo apt install ./appector_<version>_all.deb
 ```
 
+Appector can also fetch and verify that release itself from
+**Check for Appector updates…** — see
+[Appector updates and network use](#appector-updates-and-network-use).
+
 ### Upgrading an existing installation
 
 The recommended way to install and upgrade Appector is the APT repository
@@ -168,9 +172,11 @@ above fixes it, as does `sudo apt install ./appector_<version>_all.deb`.
 Appector checks for updates on demand from **Check for Appector updates…** in
 the main menu. It first asks the locally configured APT repository — a read of
 the package lists only, no network of its own and no authentication — and,
-when that source is not configured, falls back to GitHub's Releases API and
-opens the release page. It never downloads or installs anything by itself.
-Install the `.deb` manually as shown above.
+when that source is not configured, falls back to GitHub's Releases API. From
+there it can download and verify the release itself, or open the release page
+so you can fetch the files by hand (see
+[Appector updates and network use](#appector-updates-and-network-use)). It
+never installs anything without your confirmation.
 
 Note that GitHub does not return pre-releases from the "latest release"
 endpoint, so a version published as a pre-release will not be offered by the
@@ -287,9 +293,9 @@ latest stable release metadata from
 `https://api.github.com/repos/ell-shad/appector/releases/latest`.
 GitHub's `latest` endpoint excludes drafts and pre-releases, so versions
 published as pre-releases are not offered here. When a newer release is found,
-Appector opens that release page; it never downloads or installs the update
-itself.
-Install a downloaded package with `apt install ./file.deb` after reviewing the
+Appector offers to **download it itself** or to open that release page — it
+never installs anything on its own. Opening the page and fetching the files by
+hand still works: install with `apt install ./file.deb` after reviewing the
 release and package.
 
 When the newer version comes from the APT repository, the check instead offers
@@ -297,6 +303,30 @@ to run the upgrade through that repository. The install reuses the ordinary
 **Install/Update** flow, so it asks for your administrator password through
 polkit and installs nothing without your confirmation; apt verifies the
 package against the repository's own signature.
+
+**Downloading the release in-app** fetches `appector_<version>_all.deb`,
+`SHA256SUMS` and `SHA256SUMS.asc` — only those exact asset names, and only
+from the release's own asset URL — into a private cache directory
+(`$XDG_CACHE_HOME/appector/updates`, mode `0700`, files `0600`, partial
+downloads removed on failure or cancel, a 64 MiB size cap, and redirects
+accepted only for the release asset hosts). Before anything is offered for
+installation, Appector checks the package against `SHA256SUMS`, against
+GitHub's own `digest: sha256:` asset field, and — when `gpgv` and the
+shipped keyring are available — the `SHA256SUMS.asc` signature, then reads the
+package's name, architecture and version with `dpkg-deb` and requires it to be
+newer than the installed one. Any mismatch discards the downloaded files and
+fails closed. You are then shown the release notes, the size, the SHA-256
+digest and the install source, and only an explicit **Install** hands the
+verified package to the ordinary package review, which asks for your
+administrator password (polkit). Nothing is installed silently, and Appector
+never replaces its own running files.
+
+**Cache retention:** the verified package stays in that private cache until
+the next download replaces it (each download first prunes older update files
+and abandoned `.part` files), so declining the install costs no re-download.
+Nothing is ever executed from the cache: it is read only by the package
+review and by the privileged helper's own staging step. Delete the directory
+at any time — it holds only files you were offered.
 
 ### Background update checks (opt-in)
 
@@ -328,8 +358,13 @@ live in **Settings…** in the main menu and can be changed at any time:
   **Appector X is available** banner whose **Update** button re-detects first
   (a stale offer is dismissed) and then asks for confirmation before running
   the upgrade through the existing APT flow. With no APT source backing the
-  installed package the check is silent for now; the GitHub release fallback
-  arrives with the verified-download work.
+  installed package the check falls back to the GitHub release metadata above:
+  it reuses the last response's `ETag` so an unchanged release costs no quota,
+  it is skipped entirely on a metered connection, and it is offered as the
+  **Appector X.Y.Z is available — Download & install** banner whose
+  **Download** button starts the verified download described above. A failed
+  or skipped check keeps the last offer rather than clearing it, and the
+  offer survives a restart.
 
 With both toggles off — the default — Appector makes no background network
 requests of its own. Declining the first-run prompt changes nothing about
@@ -339,7 +374,13 @@ There is no telemetry or analytics. Package
 installation and update actions use the locally configured APT, Snap, or
 Flatpak services and their configured software sources; installing from
 Flathub may contact `https://dl.flathub.org/repo/flathub.flatpakrepo`.
-The GitHub Releases API is the only direct Appector update-check endpoint.
+The GitHub Releases API is the only direct Appector update-check endpoint;
+an in-app update download additionally fetches the release assets from the
+release's own `github.com/…/releases/download/…` URL and follows redirects
+only to GitHub's asset hosts (`objects.githubusercontent.com`,
+`release-assets.githubusercontent.com`). No other host is contacted for an
+update, and a download whose URL leaves that list is refused before a socket
+is opened.
 
 A `.deb` installed from a GitHub Release does **not** configure an APT
 repository and will not receive upgrades through `apt upgrade`. A tag matching

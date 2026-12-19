@@ -18,15 +18,26 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
+from pathlib import Path
+
 from gi.repository import Adw, Gio, GLib, Gtk
 
 from ...actions import (
+    _format_size,
     _refresh_apt_lists,
     check_available_updates,
     execute_available_updates,
 )
 from ... import settings
-from ...updater import check_for_update, detect_apt_self_update
+from ...updater import (
+    UpdateCancelled,
+    UpdateError,
+    check_for_update,
+    detect_apt_self_update,
+    discard_download,
+    download_release_update,
+    verify_release_update,
+)
 from ... import __version__
 from ..progress_dialog import TaskProgressDialog
 from ..tasks import CancelToken, run_async
@@ -44,6 +55,11 @@ class UpdatesController:
         # differently from a regular installed-apps update.
         self._self_update_install = False
         self._self_update_version = None
+        # Which offer the banner currently carries: "apt" routes a click
+        # through the signed repository's helper action, "github" through
+        # the 5.3 download. APT is the default so a click on a banner
+        # that was never shown can only reach the local preflight.
+        self._self_update_source = "apt"
 
     # -- background check presentation (phase 2) ------------------------
 
@@ -81,12 +97,16 @@ class UpdatesController:
     # -- self-update banner (roadmap 5.2) --------------------------------
 
     def show_self_update_banner(self, info):
-        """Offer the newer Appector found in the signed APT repository.
+        """Offer the newer Appector found by the background self check.
 
-        ``info`` is ``detect_apt_self_update()``'s result (or the
-        restored settings cache, which carries ``version`` instead of
-        ``candidate``). Informational until clicked: the Update button
-        re-detects first, so a stale offer can never start an install.
+        ``info`` is ``detect_apt_self_update()``'s result (a ``candidate``),
+        the GitHub release check's result (a ``version`` + ``url``), or the
+        restored settings cache — which carries the same two shapes, so a
+        restart re-announces the last offer without a new check.
+
+        Informational until clicked: the APT button re-detects first and
+        the GitHub button re-checks the release, so a stale offer can
+        never start an install.
         """
         banner = getattr(self.window, "self_update_banner", None)
         if banner is None:
@@ -96,8 +116,15 @@ class UpdatesController:
         ).strip()
         if not version:
             return
-        banner.set_title(f"Appector {version} is available.")
-        banner.set_button_label("Update")
+        self._self_update_source = "github" if info.get("url") else "apt"
+        if self._self_update_source == "github":
+            banner.set_title(
+                f"Appector {version} is available — Download & install"
+            )
+            banner.set_button_label("Download")
+        else:
+            banner.set_title(f"Appector {version} is available.")
+            banner.set_button_label("Update")
         banner.set_revealed(True)
 
     def hide_self_update_banner(self):
@@ -106,12 +133,16 @@ class UpdatesController:
             banner.set_revealed(False)
 
     def on_self_update_banner_clicked(self, *_args):
-        """Re-detect, then ask for consent; never install from a cache.
+        """Re-check, then ask for consent; never install from a cache.
 
-        The cached offer may be stale (the package could have been
-        upgraded outside Appector since the check), so the click runs
-        the local detection again before anything is offered.
+        The APT route re-detects (the cached offer may be stale — the
+        package could have been upgraded outside Appector since the
+        check); the GitHub route re-reads the release metadata and
+        downloads it fresh. Neither ever installs from a stored answer.
         """
+        if self._self_update_source == "github":
+            self.start_self_update_download()
+            return
         flow = self.window.begin_flow("Appector update")
         if flow is None:
             return
@@ -139,9 +170,7 @@ class UpdatesController:
         self.window._release_flow(flow)
         if not (isinstance(found, dict) and found.get("available")):
             # Stale cache: nothing newer from the signed repo right now.
-            self.hide_self_update_banner()
-            if settings.current()["available_self_update"] is not None:
-                settings.update(available_self_update=None)
+            self._clear_self_update_offer()
             if isinstance(found, dict):
                 self.window.show_toast("Appector is up to date.")
             return GLib.SOURCE_REMOVE
@@ -188,6 +217,246 @@ class UpdatesController:
                 }
             ]
         )
+
+    # -- the release download (roadmap 5.3) ------------------------------
+
+    def start_self_update_download(self, *_args):
+        """Re-check the release, download it and verify it (no install yet).
+
+        The download runs in a worker thread behind a cancellable
+        progress dialog; the files are only handed on to the package
+        review once :func:`verify_release_update` has passed, and the
+        install itself is a separate, explicit consent.
+        """
+        flow = self.window.begin_flow("Appector update download")
+        if flow is None:
+            return
+        token = CancelToken()
+        dialog = TaskProgressDialog(
+            self.window,
+            "Downloading the Appector update",
+            cancel_token=token,
+            flow=flow,
+        )
+        self.window.coordinator.attach_dialog(dialog)
+        dialog.connect("closed", lambda *_args: self.window._release_flow(flow))
+        dialog.present(self.window)
+        dialog.set_status("Checking for the latest release…")
+        run_async(
+            lambda: self._self_update_download_worker(dialog, token),
+            on_done=lambda result: self._on_self_update_download_done(
+                flow, dialog, result
+            ),
+            on_error=lambda error: self._on_self_update_download_error(
+                flow, dialog, error
+            ),
+            name="self-update-download",
+        )
+
+    def _report_download_progress(self, dialog, done, total, name):
+        dialog.set_status(f"Downloading {name}…")
+        if isinstance(total, int) and total > 0:
+            dialog.set_fraction(done, total)
+        return False
+
+    def _self_update_download_worker(self, dialog, token):
+        """Fresh metadata → download → verify, entirely off the main loop."""
+        try:
+            release = check_for_update(__version__)
+        except (RuntimeError, ValueError, OSError) as error:
+            return {"error": str(error)}
+        if release.get("not_modified") or not release.get("available"):
+            return {"up_to_date": True}
+
+        def progress(done, total, name):
+            GLib.idle_add(
+                self._report_download_progress, dialog, done, total, name
+            )
+
+        download = None
+        try:
+            download = download_release_update(
+                release["assets"],
+                release["version"],
+                tag=release.get("tag"),
+                cancel=lambda: token.cancelled,
+                progress=progress,
+            )
+            # Verification discards the files on any mismatch, so a
+            # failed check never leaves a suspect package in the cache.
+            verified = verify_release_update(download, release["version"])
+        except UpdateCancelled:
+            discard_download(download)
+            return {"cancelled": True}
+        except UpdateError as error:
+            discard_download(download)
+            return {"error": str(error)}
+        return {
+            "download": download,
+            "verified": verified,
+            "release": {
+                "version": release["version"],
+                "url": release.get("url", ""),
+                "notes": release.get("notes", ""),
+            },
+        }
+
+    def _on_self_update_download_done(self, flow, dialog, result):
+        if not isinstance(result, dict):
+            result = {"error": f"unexpected download result: {result!r}"}
+        if result.get("cancelled"):
+            outcome = "cancelled"
+        elif result.get("error") or result.get("up_to_date"):
+            outcome = "failed"
+        else:
+            outcome = "ok"
+        # Terminal first: the gate may only open from a finished flow.
+        self.window._finish_flow(flow, outcome)
+        # Released here rather than on the dialog's close: the consent
+        # dialog below must never meet a gate that is still closing (the
+        # later "closed" handler's release is a no-op — the flow is gone).
+        self.window._release_flow(flow)
+        if result.get("cancelled"):
+            dialog.finish_cancelled("Download cancelled.")
+            dialog.close()
+            return False
+        if result.get("up_to_date"):
+            dialog.finish_results("Appector is up to date.")
+            dialog.close()
+            self.window.show_toast("Appector is up to date.")
+            return False
+        if result.get("error"):
+            dialog.finish_failure(result["error"])
+            dialog.close()
+            self.window.show_message(
+                "Could not download the update",
+                str(result["error"]),
+                Gtk.MessageType.ERROR,
+            )
+            return False
+        dialog.finish_results("Downloaded and verified.")
+        dialog.close()
+        self._offer_self_update_install(result)
+        return False
+
+    def _on_self_update_download_error(self, flow, dialog, error):
+        # Only an unexpected crash lands here; every expected failure is
+        # reported by the worker itself with its own user-facing text.
+        self.window._finish_flow(flow, "failed")
+        self.window._release_flow(flow)
+        dialog.finish_failure(error)
+        dialog.close()
+        self.window.show_message(
+            "Could not download the update",
+            str(error),
+            Gtk.MessageType.ERROR,
+        )
+        return False
+
+    def _offer_self_update_install(self, result):
+        """Present what was downloaded, then ask before installing it.
+
+        Roadmap step 4: release notes, size, digest and install source
+        are all on screen before the button that leads to a system change
+        exists — and the install still goes through the ordinary package
+        review, so nothing here is a shortcut around it.
+        """
+        download = result["download"]
+        verified = result["verified"]
+        release = result["release"]
+        version = str(release["version"])
+        name = Path(download["deb"]).name
+        lines = [
+            f"Installed version: {__version__}",
+            f"Available version: {version}",
+            f"Package: {name} "
+            f"({_format_size(download.get('size') or 0)})",
+            f"SHA-256: {verified['sha256']}",
+            f"Source: {release['url']}",
+        ]
+        excerpt = str(release.get("notes") or "").strip()
+        if excerpt:
+            lines.append(f"\nRelease notes:\n{excerpt}")
+        notes = [str(note) for note in verified.get("notes") or []]
+        if notes:
+            lines.append("\n" + "\n".join(notes))
+        lines.append(
+            "\nInstall it now? Appector reviews the package and asks for "
+            "your administrator password (polkit). Nothing is installed "
+            "without your confirmation."
+        )
+        dialog = Adw.AlertDialog.new(
+            f"Install Appector {version}?", "\n".join(lines)
+        )
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("install", "Install")
+        dialog.set_response_appearance(
+            "install", Adw.ResponseAppearance.SUGGESTED
+        )
+        # The safe answer owns the keyboard default: a reflexive Enter
+        # must not start a system change, only a deliberate click may.
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+        dialog.connect("response", self._on_release_update_confirm, result)
+        dialog.present(self.window)
+
+    def _on_release_update_confirm(self, _dialog, response, result):
+        if response != "install":
+            # Declining keeps the verified download in the cache: it can
+            # only ever be installed through this consent, and it saves a
+            # re-download if the user changes their mind.
+            return
+        download = result["download"]
+        self._self_update_install = True
+        self._self_update_version = str(result["release"]["version"])
+        install_files = self.window.install_files
+        install_files.set_completion_hook(
+            self._on_self_update_install_finished
+        )
+        started = install_files.start_deb_install_review(
+            [str(download["deb"])], [], [], False, False
+        )
+        if started is None:
+            # The gate was busy: no install began, so no completion is
+            # coming and no restart toast may ever fire for it.
+            install_files.set_completion_hook(None)
+            self._self_update_install = False
+            self._self_update_version = None
+            self.window.show_toast(
+                "Another operation is running — try the update again."
+            )
+
+    def _on_self_update_install_finished(self, success, _message):
+        """One-shot completion hook from the deb install path (5.3 step 6)."""
+        version = self._self_update_version
+        self._self_update_install = False
+        self._self_update_version = None
+        if success and version:
+            self._report_self_update_installed(version)
+
+    def _report_self_update_installed(self, version):
+        """Clear the offer and say how the new version is picked up.
+
+        The running process keeps the old code until it is restarted —
+        there is no portable Gio restart (R1) — so the toast says so
+        instead of pretending the update already took effect.
+        """
+        self._clear_self_update_offer()
+        self.window.show_toast(
+            f"Appector updated to {version} — restart to use the "
+            "new version."
+        )
+
+    def _clear_self_update_offer(self):
+        """Drop a stale offer: nothing newer is on offer right now.
+
+        The banner and the settings cache travel together — a cached
+        offer restored on the next launch must not outlive the check
+        that just disproved it.
+        """
+        self.hide_self_update_banner()
+        if settings.current()["available_self_update"] is not None:
+            settings.update(available_self_update=None)
 
     def on_refresh_package_sources(self, button=None):
         """Refresh the APT package lists as its own action (R4 §5.1 step 7).
@@ -499,19 +768,12 @@ class UpdatesController:
         if self._self_update_install:
             # Roadmap 5.3 step 6, applied to the APT route: report the
             # outcome, clear the offer, and say how the new version is
-            # picked up (the running process keeps the old code until a
-            # restart — no portable Gio restart exists).
+            # picked up.
             self._self_update_install = False
             version = self._self_update_version
             self._self_update_version = None
             if success and version:
-                self.hide_self_update_banner()
-                if settings.current()["available_self_update"] is not None:
-                    settings.update(available_self_update=None)
-                self.window.show_toast(
-                    f"Appector updated to {version} — restart to use the "
-                    "new version."
-                )
+                self._report_self_update_installed(version)
         if dialog:
             if cancelled:
                 dialog.finish_cancelled(message)
@@ -562,6 +824,8 @@ class UpdatesController:
         self.window._finish_flow(flow, "ok")
         self.window._release_flow(flow)
         if not found.get("available"):
+            # The repository's answer disproves the cached offer.
+            self._clear_self_update_offer()
             self.window.show_toast(
                 "Appector is up to date in the configured APT repository."
             )
@@ -605,25 +869,31 @@ class UpdatesController:
             )
         elif result["available"]:
             version = result["version"]
+            # Same cache and banner the background check uses: the offer
+            # survives a restart, and the banner names the route (5.3).
+            cache = {"version": version, "url": result["url"]}
+            settings.update(available_self_update=cache)
+            if result.get("etag"):
+                settings.update(self_update_etag=str(result["etag"]))
+            self.show_self_update_banner(result)
             # G-09: an Adw alert instead of the mixed Gtk.MessageDialog.
             dialog = Adw.AlertDialog.new(
                 f"Appector {version} is available",
                 (
-                    f"Open the release page to download "
-                    f"appector_{version}_all.deb and SHA256SUMS.\n\n"
-                    "Install the upgrade with:\n"
-                    f"    sudo apt install ./appector_{version}_all.deb\n\n"
-                    "Use apt rather than Ubuntu Software Center: a release .deb "
-                    "is not registered as an APT source, so Software Center "
-                    "reports the installed Appector as \"already installed\" "
-                    "instead of offering the upgrade.\n\n"
-                    "Verify the download first:\n"
-                    "    sha256sum --check SHA256SUMS"
+                    f"Installed version: {__version__}\n"
+                    f"Available version: {version}\n\n"
+                    "Download it now and let Appector verify the package "
+                    "against the release's checksums before asking you to "
+                    "install it — or open the release page to fetch "
+                    f"appector_{version}_all.deb and SHA256SUMS yourself."
                 ),
             )
             dialog.add_response("close", "Close")
-            dialog.add_response("open", "Open Release")
-            dialog.set_response_appearance("open", Adw.ResponseAppearance.SUGGESTED)
+            dialog.add_response("open", "Release Page")
+            dialog.add_response("download", "Download")
+            dialog.set_response_appearance(
+                "download", Adw.ResponseAppearance.SUGGESTED
+            )
             dialog.set_default_response("close")
             dialog.set_close_response("close")
             dialog.connect(
@@ -631,11 +901,15 @@ class UpdatesController:
             )
             dialog.present(self.window)
         else:
+            self._clear_self_update_offer()
             self.window.show_toast("Appector is up to date.")
         return GLib.SOURCE_REMOVE
 
     def _on_appector_update_dialog_response(self, dialog, response, release_url):
         # Adw closes the alert itself when a response is chosen.
+        if response == "download":
+            self.start_self_update_download()
+            return
         if response != "open":
             return
 

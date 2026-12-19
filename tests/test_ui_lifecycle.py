@@ -1405,6 +1405,112 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             review.close.assert_called_once_with()
             flow.message.assert_not_called()
 
+    def test_a_completion_hook_sees_its_own_batch_outcome(self):
+        # The 5.3 self-update registers a hook so it can report the
+        # install it handed over: it must receive exactly this batch's
+        # result, exactly once — and nothing may be left registered for
+        # a later, unrelated install.
+        from appector.ui import review_dialogs
+
+        review = SimpleNamespace(
+            package_records=[{"filename": "hero.deb"}],
+            simulation="",
+            staged_paths=["/tmp/staging/hero.deb"],
+            original_paths=["/tmp/hero.deb"],
+            close=Mock(),
+        )
+        captured = {}
+        real_dialog = review_dialogs.DebReviewDialog
+
+        def _capture(*args, **kwargs):
+            dialog = real_dialog(*args, **kwargs)
+            captured["review_dialog"] = dialog
+            self.addCleanup(dialog.force_close)
+            return dialog
+
+        def _install(paths, output_callback=None, delete_source=False, review=None):
+            return True, "hero installed."
+
+        hook = Mock()
+        self.window.install_files.set_completion_hook(hook)
+
+        with self._install_workflow(Mock()), patch(
+            "appector.ui.controllers.install_files.review_deb_batch",
+            return_value=(review, None),
+        ), patch(
+            "appector.ui.review_dialogs.DebReviewDialog", side_effect=_capture
+        ), patch(
+            "appector.ui.controllers.install_files.install_deb_batch",
+            side_effect=_install,
+        ), patch(
+            "appector.ui.controllers.install_files.shutil.which",
+            return_value="/usr/bin/apt-get",
+        ):
+            self.window.install_files.start_deb_install_review(
+                ["/tmp/hero.deb"], [], [], True, False
+            )
+            self.assertTrue(_wait_until(lambda: "review_dialog" in captured))
+            captured["review_dialog"]._on_install_clicked(None)
+            self.assertTrue(
+                _wait_until(lambda: hook.called),
+                "the completion hook never fired for its own batch",
+            )
+
+        hook.assert_called_once()
+        self.assertTrue(hook.call_args.args[0])
+        self.assertIsNone(self.window.install_files._completion_hook)
+        self.assertIsNone(self.window.install_files._hook_flow)
+
+    def test_declining_the_review_tells_the_hook_that_nothing_ran(self):
+        # A declined review never reaches the batch, so the hook would
+        # otherwise wait for a completion that can never come — and the
+        # caller would keep its "install in progress" state forever.
+        from appector.ui import review_dialogs
+
+        review = SimpleNamespace(
+            package_records=[{"filename": "hero.deb"}],
+            simulation="",
+            staged_paths=["/tmp/staging/hero.deb"],
+            original_paths=["/tmp/hero.deb"],
+            close=Mock(),
+        )
+        captured = {}
+        real_dialog = review_dialogs.DebReviewDialog
+
+        def _capture(*args, **kwargs):
+            dialog = real_dialog(*args, **kwargs)
+            captured["review_dialog"] = dialog
+            self.addCleanup(dialog.force_close)
+            return dialog
+
+        hook = Mock()
+        self.window.install_files.set_completion_hook(hook)
+
+        with self._install_workflow(Mock()), patch(
+            "appector.ui.controllers.install_files.review_deb_batch",
+            return_value=(review, None),
+        ), patch(
+            "appector.ui.review_dialogs.DebReviewDialog", side_effect=_capture
+        ), patch(
+            "appector.ui.controllers.install_files.install_deb_batch"
+        ) as install:
+            self.window.install_files.start_deb_install_review(
+                ["/tmp/hero.deb"], [], [], True, False
+            )
+            self.assertTrue(_wait_until(lambda: "review_dialog" in captured))
+
+            captured["review_dialog"].close()
+            captured["review_dialog"].emit("closed")
+            self.assertTrue(
+                _wait_until(lambda: hook.called),
+                "the completion hook was never told the batch was abandoned",
+            )
+
+        hook.assert_called_once()
+        self.assertFalse(hook.call_args.args[0])
+        install.assert_not_called()
+        self.assertIsNone(self.window.install_files._completion_hook)
+
     def test_the_flatpakref_review_installs_the_staged_bytes(self):
         # S3: what Flatpak installs is the reviewed, staged copy — never the
         # original path, which could be replaced after the review.

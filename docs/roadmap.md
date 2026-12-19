@@ -142,6 +142,21 @@ Flow (merged from R1 §7.2 Option A + R2 §4.3 + R4 §5.3 — they agree; strict
 **Tests:** malformed JSON, oversized response, 404/429/5xx, timeout/offline, redirect off allowlist, tag/path mismatch, missing/duplicate assets, checksum mismatch (tamper bytes post-download), `gpgv` missing fallback, interrupted download/partial cleanup, disk-full, wrong package name/version/arch, root-side simulation drift refusal, end-to-end disposable-VM self-update. (R1 §7.4, R4 §5.5.)
 **Effort:** 5.1a ~1 day; 5.2 ~0.5 day; 5.3 ~3–4 days. **Sources:** R1 §7.2; R2 §4.3; R4 §5.2–5.5 Phase 2; R3 §6 (retained hardening points only).
 
+**Implementation status (Phase 3, landed on `main`):**
+
+| Item | State | Where |
+|---|---|---|
+| 5.1a sign `SHA256SUMS` | ✅ | `.github/workflows/release.yml` signs `SHA256SUMS` → `SHA256SUMS.asc` inside `public-release`; `scripts/build-deb.sh` ships `appector-archive-keyring.gpg`; `updater.verify_checksum_signature()` returns `VERIFY_OK/FAILED/UNAVAILABLE` (fail closed — the release-page fallback only when `gpgv` or the keyring is missing) |
+| 5.1b updater hardening | ✅ | bounded metadata read, `ETag`/`If-None-Match` + 304, `tag`/`notes` in the check result, `_validated_asset` URL checks, `DOWNLOAD_HOSTS` allowlist |
+| 5.2 signed APT repo (detect-only) | ✅ | local `detect_apt_self_update()` / `_parse_apt_policy()`, banner routed through the existing `apt-upgrade` helper, cached offer restored on restart |
+| 5.3 verified download | ✅ | `updater.download_release_update()` / `verify_release_update()` / `discard_download()` / `installed_deb_version()`, banner → consent (notes, size, SHA-256, source) → the ordinary plan-bound deb review; `tests/test_update_download.py` |
+
+The end-to-end disposable-VM self-update is a **manual release check**, not an
+automated test: it needs a published release and a throwaway machine. Every
+other item in the test list above is covered by unit tests
+(`tests/test_updater.py`, `tests/test_release_integrity.py`,
+`tests/test_update_download.py`, `tests/test_auto_updates.py`).
+
 ---
 
 ## 6. Phase 4 — Backup Layer 1: inventory manifest + restore plan

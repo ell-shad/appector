@@ -57,6 +57,9 @@ DEFAULTS = {
     "last_app_update_check": 0.0,  # unix timestamps
     "last_self_update_check": 0.0,
     "available_self_update": None,  # {"version": ..., "url": ...} cache
+    # GitHub's ETag for the background self check (roadmap 5.3): an empty
+    # string means "no conditional request yet".
+    "self_update_etag": "",
     "pending_app_updates": 0,  # count shown in the subtitle
     # Background-check status model (phase 2).
     "app_update_status": "not_checked",
@@ -90,6 +93,11 @@ def _is_update_cache(value):
 
 def _is_count(value):
     return type(value) is int and 0 <= value <= 10**6
+
+
+def _is_etag(value):
+    """A cached HTTP ETag: a bounded string, or nothing at all."""
+    return type(value) is str and len(value) <= 512
 
 
 def _is_status(value):
@@ -130,6 +138,7 @@ _VALIDATORS = {
     "last_app_update_check": _is_timestamp,
     "last_self_update_check": _is_timestamp,
     "available_self_update": _is_update_cache,
+    "self_update_etag": _is_etag,
     "pending_app_updates": _is_count,
     "app_update_status": _is_status,
     "app_update_last_checked_at": _is_timestamp,

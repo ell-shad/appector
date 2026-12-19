@@ -131,6 +131,27 @@ class SettingsStoreTests(unittest.TestCase):
         self.assertEqual(loaded["auto_check_interval_hours"], 24)
         self.assertTrue(loaded["auto_check_opt_in_shown"])
 
+    def test_a_bogus_cached_etag_is_dropped_and_a_real_one_survives(self):
+        # The background self-check stores GitHub's ETag for its next
+        # If-None-Match request; anything but a bounded string in that
+        # field must never be echoed back to the network.
+        self._write(
+            {
+                "schema": 1,
+                "self_update_etag": 42,
+                "auto_check_opt_in_shown": True,
+            }
+        )
+        loaded = settings.load()
+        self.assertEqual(loaded["self_update_etag"], "")
+        self.assertTrue(loaded["auto_check_opt_in_shown"])
+
+        settings.save({**loaded, "self_update_etag": '"abc123"'})
+        self.assertEqual(settings.load()["self_update_etag"], '"abc123"')
+
+        settings.save({**loaded, "self_update_etag": "x" * 513})
+        self.assertEqual(settings.load()["self_update_etag"], "")
+
     def test_an_unrecognised_schema_ignores_the_whole_file(self):
         self._write({"schema": 2, "auto_check_app_updates": True})
 

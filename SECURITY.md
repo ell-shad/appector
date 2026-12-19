@@ -40,11 +40,13 @@ the signing key is only used after a reviewer approves the release, and a
 release whose checksums cannot be signed is not published. The package ships
 the matching public key at
 `/usr/share/keyrings/appector-archive-keyring.gpg`: `verify_checksum_signature()`
-in `appector/updater.py` checks the manifest with `gpgv` against that keyring
-before a downloaded update may be installed, and falls back to the
-release-page instructions when `gpgv` is unavailable rather than pretending a
-payload was verified. (The download-and-install flow that calls it lands with
-the rest of the self-update feature.)
+in `appector/updater.py` checks the manifest with `gpgv` against that keyring.
+A signature that exists but does not verify fails the update closed; a host
+without `gpgv` or without the keyring (or a release published before signing
+existed) is reported as *unverified* instead of being passed off as verified —
+in that case the download still has to satisfy two independent SHA-256 checks
+(the manifest and GitHub's own asset `digest` field) plus the `dpkg-deb`
+metadata checks before a package is offered for installation at all.
 
 To verify manually:
 
@@ -58,8 +60,27 @@ sha256sum --check SHA256SUMS --ignore-missing
 SHA256SUMS.asc SHA256SUMS` from a source checkout). Users can additionally
 verify package provenance with
 `gh attestation verify ./appector_<version>_all.deb --repo ell-shad/appector`.
-The in-app checker only opens a release page; it does not download or install
-package files.
+
+## In-app download of a release
+
+When no APT source backs the installed package, the update check can download
+a newer release itself. The trust chain, in order:
+
+1. only the exact assets `appector_<version>_all.deb`, `SHA256SUMS` and
+   `SHA256SUMS.asc` are accepted, and only from the release's own
+   `github.com/…/releases/download/<tag>/…` URL — redirects are followed only
+   to GitHub's asset hosts, everything else is refused before a socket opens;
+2. the files stream into a private cache directory (`0700`, files `0600`,
+   symlink-safe, size-capped, partial files removed on failure or cancel);
+3. verification runs `SHA256SUMS` → `gpgv` → `dpkg-deb` as described above and
+   discards every downloaded file on any mismatch;
+4. the release notes, size, SHA-256 digest and install source are shown, and
+   only an explicit consent hands the package to the ordinary package review
+   and the Phase-0.3 plan-bound privileged install.
+
+There is no silent install, no command executed from the download, and no
+self-replacing binary: the running process keeps its own code until you
+restart it.
 
 ## APT repository signing key
 
