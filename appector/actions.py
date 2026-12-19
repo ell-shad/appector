@@ -823,18 +823,21 @@ def check_available_updates(
     }
 
 
-def prepare_available_updates(updates):
-    """Group selected updates per manager and preview the APT transaction (S4).
+def group_and_validate_updates(updates):
+    """Group selected updates per (manager, scope) with id validation.
 
-    Returns (plans, errors). The APT group is simulated now; an upgrade that
-    would REMOVE anything is refused before it can run.
+    Pure function: no subprocess, no side effects. Returns
+    ``{(manager, scope): {package_id, ...}}``. Invalid or unrecognized
+    entries are silently skipped.
     """
     grouped = {}
     for update in updates or []:
         manager = update.get("manager")
         scope = update.get("scope")
         package_id = str(update.get("id", ""))
-        if manager == "APT" and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+.:_-]*", package_id):
+        if manager == "APT" and re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9+.:_-]*", package_id
+        ):
             group = ("APT", None)
         elif manager == "Flatpak" and scope in {"user", "system"} and re.fullmatch(
             r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+",
@@ -846,6 +849,16 @@ def prepare_available_updates(updates):
         else:
             continue
         grouped.setdefault(group, set()).add(package_id)
+    return grouped
+
+
+def prepare_available_updates(updates):
+    """Group selected updates per manager and preview the APT transaction (S4).
+
+    Returns (plans, errors). The APT group is simulated now; an upgrade that
+    would REMOVE anything is refused before it can run.
+    """
+    grouped = group_and_validate_updates(updates)
 
     plans = []
     errors = []
@@ -918,23 +931,7 @@ def execute_available_updates(updates, output_callback=None, cancel=None):
     S4: the APT group is re-simulated immediately before running and must
     contain no removals ("an update must not remove packages").
     """
-    grouped = {}
-    for update in updates or []:
-        manager = update.get("manager")
-        scope = update.get("scope")
-        package_id = str(update.get("id", ""))
-        if manager == "APT" and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+.:_-]*", package_id):
-            group = ("APT", None)
-        elif manager == "Flatpak" and scope in {"user", "system"} and re.fullmatch(
-            r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+",
-            package_id,
-        ):
-            group = ("Flatpak", scope)
-        elif manager == "Snap" and re.fullmatch(r"[a-z0-9][a-z0-9-]*", package_id):
-            group = ("Snap", None)
-        else:
-            continue
-        grouped.setdefault(group, set()).add(package_id)
+    grouped = group_and_validate_updates(updates)
 
     if not grouped:
         return False, "No valid updates were selected."
