@@ -94,6 +94,7 @@ APP_FIELDS = (
     ("is_gui_app", _is_bool),
     ("category", _is_text),
     ("installed_at", _is_optional_text),
+    ("update_info", _is_optional_text),
 )
 
 
@@ -343,6 +344,9 @@ def _validate_app_entry(entry):
     row = {}
     for field, validator in APP_FIELDS:
         if field not in entry:
+            if field == "update_info":
+                row[field] = ""
+                continue
             raise BackupError(
                 f"The backup is missing the {field!r} field of an application entry."
             )

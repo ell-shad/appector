@@ -1258,6 +1258,96 @@ def scan_flatpak() -> list[AppEntry]:
 # ------------------------------------------------------------
 
 
+def _upd_info_from_elf(path: Path) -> str:
+    """Read the ``.upd_info`` ELF section from an AppImage.
+
+    Returns the update URL string, or ``""`` when the file is not an ELF,
+    has no ``.upd_info`` section, or cannot be read. The section contains
+    an update descriptor (e.g. ``zsync2|<url>``,
+    ``gh-releases-zsync|<user>/<repo>|<tag>|<arch>``) that Apprise can use
+    to discover newer versions without network access at scan time.
+    """
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return ""
+
+    # ELF magic check.
+    if data[:4] != b"\x7fELF":
+        return ""
+
+    ei_class = data[4]  # 1 = 32-bit, 2 = 64-bit
+    ei_data = data[5]   # 1 = little-endian, 2 = big-endian
+    if ei_class not in (1, 2) or ei_data not in (1, 2):
+        return ""
+
+    import struct
+
+    endian = "<" if ei_data == 1 else ">"
+
+    try:
+        if ei_class == 1:
+            # 32-bit ELF
+            e_shoff = struct.unpack_from(endian + "I", data, 0x20)[0]
+            e_shentsize = struct.unpack_from(endian + "H", data, 0x2E)[0]
+            e_shnum = struct.unpack_from(endian + "H", data, 0x30)[0]
+            e_shstrndx = struct.unpack_from(endian + "H", data, 0x32)[0]
+        else:
+            # 64-bit ELF
+            e_shoff = struct.unpack_from(endian + "Q", data, 0x28)[0]
+            e_shentsize = struct.unpack_from(endian + "H", data, 0x3A)[0]
+            e_shnum = struct.unpack_from(endian + "H", data, 0x3C)[0]
+            e_shstrndx = struct.unpack_from(endian + "H", data, 0x3E)[0]
+    except struct.error:
+        return ""
+
+    # Read the section header string table to find .upd_info's name.
+    try:
+        if ei_class == 1:
+            sh_offset = struct.unpack_from(endian + "I", data, e_shoff + e_shstrndx * e_shentsize + 0x10)[0]
+            sh_size = struct.unpack_from(endian + "I", data, e_shoff + e_shstrndx * e_shentsize + 0x14)[0]
+        else:
+            sh_offset = struct.unpack_from(endian + "Q", data, e_shoff + e_shstrndx * e_shentsize + 0x18)[0]
+            sh_size = struct.unpack_from(endian + "Q", data, e_shoff + e_shstrndx * e_shentsize + 0x20)[0]
+    except struct.error:
+        return ""
+
+    strtab = data[sh_offset:sh_offset + sh_size]
+
+    def strtab_name(offset: int) -> str:
+        end = strtab.find(b"\x00", offset)
+        if end < 0:
+            return ""
+        return strtab[offset:end].decode("utf-8", errors="replace")
+
+    # Scan section headers for .upd_info.
+    for i in range(e_shnum):
+        base = e_shoff + i * e_shentsize
+        try:
+            if ei_class == 1:
+                sh_name = struct.unpack_from(endian + "I", data, base)[0]
+                sh_offset_val = struct.unpack_from(endian + "I", data, base + 0x10)[0]
+                sh_size_val = struct.unpack_from(endian + "I", data, base + 0x14)[0]
+            else:
+                sh_name = struct.unpack_from(endian + "I", data, base)[0]
+                sh_offset_val = struct.unpack_from(endian + "Q", data, base + 0x18)[0]
+                sh_size_val = struct.unpack_from(endian + "Q", data, base + 0x20)[0]
+        except struct.error:
+            continue
+
+        name = strtab_name(sh_name)
+        if name == ".upd_info":
+            try:
+                raw = data[sh_offset_val:sh_offset_val + sh_size_val]
+                # .upd_info is NUL-terminated text.
+                value = raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
+                return value
+            except (OSError, ValueError):
+                return ""
+
+    return ""
+
+
 def _managed_appimage_roots() -> list[Path]:
     return [appimage_dir(), legacy_appimage_dir()]
 
@@ -1344,6 +1434,7 @@ def scan_appimage() -> list[AppEntry]:
                 icon=icon,
                 exec_name=appimage.stem.lower(),
                 removal_paths=[str(desktop_path), str(appimage)],
+                update_info=_upd_info_from_elf(appimage),
             )
         )
 
@@ -1392,6 +1483,7 @@ def scan_appimage() -> list[AppEntry]:
                         details=str(path),
                         icon="",
                         exec_name=exec_name,
+                        update_info=_upd_info_from_elf(path),
                     )
                 )
         except OSError:  # unreadable search directory
