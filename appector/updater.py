@@ -147,7 +147,7 @@ def _debian_version(version):
     if not re.fullmatch(r"[0-9][A-Za-z0-9.+:~\-]*", version):
         raise ValueError("GitHub release version is not a valid Debian package version.")
     try:
-        returncode, output = _run_command_raw(
+        returncode, _output = _run_command_raw(
             ["dpkg", "--validate-version", version],
             timeout=5,
             uses_apt=True,
@@ -171,7 +171,7 @@ def _is_newer(latest, current):
     latest_version = _debian_version(latest)
     current_version = _debian_version(current)
     try:
-        returncode, output = _run_command_raw(
+        returncode, _output = _run_command_raw(
             ["dpkg", "--compare-versions", latest_version, "gt", current_version],
             timeout=5,
             uses_apt=True,
@@ -1069,7 +1069,7 @@ def _versions_equal(first, second):
     if first == second:
         return True
     try:
-        returncode, output = _run_command_raw(
+        returncode, _output = _run_command_raw(
             ["dpkg", "--compare-versions", first, "eq", second],
             timeout=5,
             uses_apt=True,

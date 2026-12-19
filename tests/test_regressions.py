@@ -449,8 +449,8 @@ class F4AptStatusTests(unittest.TestCase):
             )
             with (
                 patch(
-                    "appector.scanners.subprocess.check_output",
-                    return_value=dpkg_output,
+                    "appector.scanners._run_command_raw",
+                    return_value=(0, dpkg_output),
                 ),
                 patch.object(
                     scanners,
@@ -783,17 +783,16 @@ class ScannerOwnershipParserTests(unittest.TestCase):
 
     def test_parser_output_shapes(self):
         with patch(
-            "appector.scanners.subprocess.run"
+            "appector.scanners._run_command_raw"
         ) as run:
-            run.return_value = SimpleNamespace(
-                returncode=0,
-                stdout=(
+            run.return_value = (
+                0,
+                (
                     "dpkg: /usr/bin/dpkg\n"
                     "vim-tiny:vim, vim-tiny: /usr/bin/vim.tiny\n"
                     "diversion by vim-tiny from: /usr/bin/vim\n"
                     "local: /usr/local/bin/tool\n"
                 ),
-                stderr="",
             )
             owners = scanners.get_package_owners(["/usr/bin/dpkg"])
         self.assertEqual(owners.get("/usr/bin/dpkg"), "dpkg")

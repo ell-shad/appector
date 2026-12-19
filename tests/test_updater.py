@@ -46,7 +46,7 @@ class DpkgFallbackTests(unittest.TestCase):
     """A-06: update checks work without dpkg, and say so at WARNING."""
 
     def test_missing_dpkg_falls_back_to_the_in_process_comparator(self):
-        with patch("appector.updater.subprocess.run", side_effect=FileNotFoundError):
+        with patch("appector.updater._run_command_raw", side_effect=FileNotFoundError):
             with self.assertLogs("appector.updater", level="WARNING") as logs:
                 self.assertTrue(_is_newer("1:1.0", "2.0"))
                 self.assertTrue(_is_newer("1.0+git1", "1.0"))
@@ -57,8 +57,7 @@ class DpkgFallbackTests(unittest.TestCase):
         )
 
     def test_other_dpkg_failures_still_fail_loudly(self):
-        failure = subprocess.TimeoutExpired(["dpkg"], 5)
-        with patch("appector.updater.subprocess.run", side_effect=failure):
+        with patch("appector.updater._run_command_raw", side_effect=subprocess.TimeoutExpired(["dpkg"], 5)):
             with self.assertRaisesRegex(RuntimeError, "Could not validate"):
                 _is_newer("1.0", "0.9")
 
@@ -381,10 +380,11 @@ class AptSelfUpdateDetectionTests(unittest.TestCase):
 
     def _detect(self, output, returncode=0, error=None):
         if error is not None:
-            with patch("appector.updater.subprocess.run", side_effect=error):
+            with patch("appector.updater._run_command_raw", side_effect=error):
                 return detect_apt_self_update()
-        result = subprocess.CompletedProcess([], returncode, output, "")
-        with patch("appector.updater.subprocess.run", return_value=result):
+        with patch(
+            "appector.updater._run_command_raw", return_value=(returncode, output)
+        ):
             return detect_apt_self_update()
 
     def test_a_newer_version_from_the_signed_repo_is_offered(self):
@@ -414,7 +414,7 @@ class AptSelfUpdateDetectionTests(unittest.TestCase):
 
     def test_an_unconfigured_source_never_reaches_apt_cache(self):
         # Detection short-circuits: no apt-cache run at all.
-        run = patch("appector.updater.subprocess.run")
+        run = patch("appector.updater._run_command_raw")
         mocked = run.start()
         self.addCleanup(run.stop)
 
@@ -440,10 +440,8 @@ class AptSelfUpdateDetectionTests(unittest.TestCase):
             encoding="utf-8",
         )
         with patch(
-            "appector.updater.subprocess.run",
-            return_value=subprocess.CompletedProcess(
-                [], 0, self.POLICY_CURRENT, ""
-            ),
+            "appector.updater._run_command_raw",
+            return_value=(0, self.POLICY_CURRENT),
         ):
             found = detect_apt_self_update()
 
@@ -481,10 +479,10 @@ class AptSelfUpdateDetectionTests(unittest.TestCase):
             seen.append(list(argv))
             if argv[0] == "dpkg":
                 # dpkg --validate-version, used by the in-process compare.
-                return subprocess.CompletedProcess([], 0, "", "")
-            return subprocess.CompletedProcess([], 0, self.POLICY_NEWER, "")
+                return (0, "")
+            return (0, self.POLICY_NEWER)
 
-        with patch("appector.updater.subprocess.run", side_effect=_record):
+        with patch("appector.updater._run_command_raw", side_effect=_record):
             detect_apt_self_update()
 
         self.assertTrue(seen)
