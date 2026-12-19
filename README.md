@@ -25,7 +25,7 @@ Flatpak, AppImage, and detected manual installs; install local `.deb`,
 
 ## Features
 
-- Uninstall existing apps those were installed form different sources, manually, APT, snap, AppiIage, FLatpak. Batch uninstall is also supported.
+- Uninstall existing apps installed from different sources: manually, APT, snap, AppImage, Flatpak. Batch uninstall is also supported.
 - Install applications from .deb, .AppImage, .flatpakref files or directly from FlatHub URL/ID. Batch install is also supported, as well as drag & drop.
 - Find duplicate application in the system.
 - Check for application updates in one place. (Except manually installed apps)
@@ -133,14 +133,17 @@ The `signed-by` option is what makes this safe: apt will refuse the repository
 unless its metadata is signed by exactly that key. To confirm what you trusted:
 
 ```bash
-apt-key --fingerprint            # older apt
 gpg --show-keys --with-fingerprint \
   /etc/apt/keyrings/appector-archive-keyring.asc
 ```
 
+`apt-key` is deprecated and removed from newer releases; use the `gpg`
+command above instead.
+
 That fingerprint must match the one printed at the end of
-`scripts/generate-apt-signing-key.sh` and committed at
-[`apt/keys/appector-archive-keyring.asc`](apt/keys/appector-archive-keyring.asc).
+`scripts/generate-apt-signing-key.sh`. (The keyring file is provided only
+for use with older `apt-key` installations — on newer `apt` the
+`signed-by` directive is used instead.)
 
 To upgrade later:
 
@@ -399,9 +402,8 @@ live in **Settings…** in the main menu and can be changed at any time:
   or skipped check keeps the last offer rather than clearing it, and the
   offer survives a restart.
 
-With both toggles off — the default — Appector makes no background network
-requests of its own. Declining the first-run prompt changes nothing about
-this: it only stops the prompt from reappearing.
+With both toggles off — the default — Appector makes no background network requests of its own.
+The opt-in prompt is off by default too; declining it only stops the prompt from reappearing.
 
 There is no telemetry or analytics. Package
 installation and update actions use the locally configured APT, Snap, or

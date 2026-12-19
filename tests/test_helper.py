@@ -1381,6 +1381,7 @@ class HelperClientTests(unittest.TestCase):
             return FakeProcess()
 
         with (
+            patch("os.geteuid", return_value=1000),
             patch("secrets.token_hex", return_value="a" * 32),
             patch.object(helper_client, "require_helper",
                          return_value=Path("/usr/lib/appector/appector-helper")),

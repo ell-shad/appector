@@ -232,6 +232,21 @@ Ongoing (not scheduled): incremental decomposition of `actions.py` (extract `man
 
 ---
 
+## 7. Phase 5 — Performance, hygiene & refactoring batch (implementation status, landed on `main`)
+
+| # | Item | State | Where |
+|---|---|---|---|
+| 5.9 | Remove leftover script | ✅ | `scripts/patch_phase2_helper.py` deleted |
+| 5.10 | README/docs fixes | ✅ | `README.md` typo fixes (form→from, AppiIage→AppImage, FLatpak→Flatpak), `apt-key`→`gpg` guidance, background opt-in claim |
+| 5.11 | `APECTOR_HELPER` loud logging | ✅ | `helper_client.py:helper_path()` → `_log_action` on override |
+| 5.12 | Bandit B603/B607 defense | ✅ | `residual.py:_dpkg_query_command()` + both call sites use resolved absolute path |
+| 5.13 | Test-environment fix | ✅ | `test_pkexec_argv_carries_env_for_older_runner` patches `os.geteuid` |
+| 5.5 | Error-logging hygiene | ✅ | `ui_state.load_ui_state` `except (OSError, ValueError)` + log; `flow.py` two `InvalidTransition` catches → log instead of silent `pass` |
+
+Not done (larger scope): 5.1 (parallel update checks), 5.2 (incremental scan display), 5.3 (scan cache), 5.4 (consent dialog extraction), 5.6 (root-side backup helper), 5.7 (stray subprocess → `_proc.run`), 5.8 (shared update grouping). These remain for a later pass.
+
+---
+
 ## 8. Phase 6 — Deferred / later (explicit backlog)
 
 - **Backup Layer 2 — selected user application data:** explicit app picker with path/size preview; Flatpak `~/.var/app/`, Snap `~/snap/`, selected XDG dirs; exclude caches by default; secret warnings; pre-restore backup; conflict choices (skip / backup-then-replace / restore-elsewhere); encryption via a mature backend (restic/age) **before** any off-device security claim; tar fallback must not claim encryption. (R4 Phase 4 + §6.2 Layer 2; R2 Phase 2/Option 2; R3 Option 3.)

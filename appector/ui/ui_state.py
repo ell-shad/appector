@@ -38,8 +38,8 @@ class UiState:
 
             if isinstance(data, dict):
                 return data
-        except Exception:
-            pass
+        except (OSError, ValueError) as error:
+            _log_action(f"UI_STATE_LOAD_FAILED error={error}")
 
         return {}
 

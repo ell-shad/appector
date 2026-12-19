@@ -18,6 +18,7 @@ gi.require_version("Gtk", "4.0")
 
 from gi.repository import Gtk
 
+from ..._proc import _log_action
 from ...flow import InvalidTransition
 
 
@@ -99,7 +100,7 @@ class FlowController:
             else:
                 flow.fail()
         except InvalidTransition:
-            pass
+            _log_action("FLOW_STATE_IGNORED transition=InvalidTransition")
 
     def _worker_failed(self, what, error):
         """U3: a crashed worker must never leave a modal window behind."""
@@ -145,6 +146,7 @@ class FlowController:
             # A live flow here means a finish path was skipped; ending it
             # as failed reopens the gate rather than wedging every later
             # operation behind a dialog nobody will see again.
+            _log_action("FLOW_RELEASE_IGNORED transition=InvalidTransition")
             flow = self.window.coordinator.flow
             if flow is not None and not flow.terminal:
                 flow.fail()

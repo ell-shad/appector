@@ -23,6 +23,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from collections.abc import Callable
 
+from ._proc import _log_action
+
 from .plans import Plan
 
 HELPER_PATH = Path("/usr/lib/appector/appector-helper")
@@ -97,6 +99,8 @@ class HelperResult:
 def helper_path() -> Path | None:
     """Locate the helper: the APECTOR_HELPER override, then the system path."""
     override = os.environ.get(HELPER_ENV_OVERRIDE)
+    if override:
+        _log_action(f"APECTOR_HELPER override used: {override}")
     if override:
         candidate = Path(override)
         if candidate.is_file() and os.access(candidate, os.X_OK):

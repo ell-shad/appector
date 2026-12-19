@@ -84,15 +84,28 @@ CONFFILE_LINE_RE = re.compile(
 )
 
 
+def _dpkg_query_command():
+    """The absolute ``dpkg-query`` path, or ``None`` when it is missing.
+
+    S-5: this module also runs inside the privileged helper, where pkexec
+    has reset PATH to its secure default — resolve the tool once instead
+    of letting ``execvpe`` guess, and fail closed when it is absent.
+    """
+    return shutil.which("dpkg-query")
+
+
 def _dpkg_status_map(timeout=30):
     """Return ``{name:arch: status-abbrev}`` for every dpkg entry.
 
     Architecture-qualified (S2): this is the shared basis for the residual
     set and for the multiarch cross-instance check.
     """
+    dpkg_query = _dpkg_query_command()
+    if not dpkg_query:
+        raise OSError("dpkg-query is not available.")
     result = subprocess.run(
         [
-            "dpkg-query",
+            dpkg_query,
             "-W",
             "-f=${db:Status-Abbrev}\t${binary:Package}\n",
         ],
@@ -149,8 +162,11 @@ def _dpkg_conffile_entries(package_id, timeout=30):
     """Return validated (path, md5) conffile entries for one package."""
     if not _is_safe_package_id(package_id):
         raise OSError(f"Refusing unsafe package name: {package_id}")
+    dpkg_query = _dpkg_query_command()
+    if not dpkg_query:
+        raise OSError("dpkg-query is not available.")
     result = subprocess.run(
-        ["dpkg-query", "-W", "-f=${Conffiles}\n", "--", package_id],
+        [dpkg_query, "-W", "-f=${Conffiles}\n", "--", package_id],
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
