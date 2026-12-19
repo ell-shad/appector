@@ -242,8 +242,9 @@ Ongoing (not scheduled): incremental decomposition of `actions.py` (extract `man
 | 5.12 | Bandit B603/B607 defense | ✅ | `residual.py:_dpkg_query_command()` + both call sites use resolved absolute path |
 | 5.13 | Test-environment fix | ✅ | `test_pkexec_argv_carries_env_for_older_runner` patches `os.geteuid` |
 | 5.5 | Error-logging hygiene | ✅ | `ui_state.load_ui_state` `except (OSError, ValueError)` + log; `flow.py` two `InvalidTransition` catches → log instead of silent `pass` |
+| 5.4 | Shared confirm dialog helper | ✅ | `appector/ui/dialogs.py:confirm_flow()` — consolidated 4 duplicate consent/flow bookkeeping patterns in `removal.py`, `install_files.py`, `maintenance.py`, `details_window.py` |
 
-Not done (larger scope): 5.1 (parallel update checks), 5.2 (incremental scan display), 5.3 (scan cache), 5.4 (consent dialog extraction), 5.6 (root-side backup helper), 5.7 (stray subprocess → `_proc.run`), 5.8 (shared update grouping). These remain for a later pass.
+Not done (larger scope): 5.1 (parallel update checks), 5.2 (incremental scan display), 5.3 (scan cache), 5.6 (root-side backup helper), 5.7 (stray subprocess → `_proc.run`), 5.8 (shared update grouping). These remain for a later pass.
 
 ---
 

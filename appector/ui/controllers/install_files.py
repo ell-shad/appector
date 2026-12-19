@@ -31,7 +31,6 @@ from ...managers.appimage import install_appimage_batch
 from ...managers.flatpak import install_flatpak_app_id_batch
 from ...managers.deb import install_deb_batch, review_deb_batch
 from ..dialogs import confirm_flow
-from ..dialogs import confirm_flow
 from ..progress_dialog import TaskProgressDialog
 from ..review_dialogs import FlatpakRefReviewDialog
 from ..tasks import run_async
