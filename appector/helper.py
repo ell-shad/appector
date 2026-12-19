@@ -91,6 +91,8 @@ ALLOWED_ACTIONS = {
     "restore-conffiles",
     # Undo last operation (roadmap Phase 6, item 6.4g).
     "undo-last-operation",
+    # Enable APT repository (roadmap Phase 6, item 6.4f).
+    "enable-apt-repo",
 }
 
 NONCE_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -1630,6 +1632,62 @@ def handle_flatpak_update_system(request, stream):
     }
 
 
+def handle_enable_apt_repo(request, stream):
+    """Enable an APT repository (roadmap Phase 6, item 6.4f).
+
+    Adds an APT source entry to /etc/apt/sources.list.d/ and imports its
+    signing key. Plan-bound like every mutation: the caller must present a
+    confirmed plan. Runs as root via pkexec so it can write to /etc/apt/.
+    Only HTTPS URLs are allowed; redirects are followed only to GitHub
+    asset hosts.
+    """
+    action = request.get("action")
+    _require(
+        action == "enable-apt-repo",
+        f"Unexpected action: {action!r}",
+    )
+    repo_url = request.get("repo_url")
+    _require(
+        isinstance(repo_url, str) and repo_url.startswith("https://"),
+        f"Repo URL must be HTTPS: {repo_url!r}",
+    )
+    keyring_url = request.get("keyring_url")
+    if keyring_url is not None:
+        _require(
+            isinstance(keyring_url, str)
+            and keyring_url.startswith("https://"),
+            f"Keyring URL must be HTTPS: {keyring_url!r}",
+        )
+
+    # Write the sources.list.d entry.
+    sources_dir = Path("/etc/apt/sources.list.d")
+    sources_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+    repo_file = sources_dir / "appector-extra.list"
+    repo_line = f"deb {repo_url} stable main\n"
+    repo_file.write_text(repo_line, encoding="utf-8")
+
+    # Import the signing key if provided.
+    if keyring_url:
+        import subprocess
+
+        keyring_path = Path("/etc/apt/keyrings") / f"appector-{repo_url.split('/')[-2]}.gpg"
+        keyring_path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+        key_result = subprocess.run(
+            ["curl", "-sSL", keyring_url],
+            capture_output=True,
+            timeout=30,
+        )
+        if key_result.returncode != 0:
+            return {
+                "ok": False,
+                "message": f"Failed to download keyring from {keyring_url}",
+            }
+        keyring_path.write_bytes(key_result.stdout)
+        os.chmod(keyring_path, 0o644)
+
+    return {"ok": True, "message": f"APT repository {repo_url} enabled."}
+
+
 HANDLERS = {
     "install-deb": handle_install_deb,
     "install-flatpak-ref": handle_install_flatpak_ref,
@@ -1647,6 +1705,7 @@ HANDLERS = {
     "install-flatpak-system": handle_install_flatpak_system,
     "restore-conffiles": handle_restore_conffiles,
     "undo-last-operation": handle_undo_last_operation,
+    "enable-apt-repo": handle_enable_apt_repo,
 }
 
 

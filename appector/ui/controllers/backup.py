@@ -396,6 +396,19 @@ class BackupController:
                 f"○  {entry['name']} — {entry['reason']}", css="dim-label"
             )
 
+        # App data note (roadmap Phase 6, item 6.4c): show AppData info
+        # from the backup so users know what app data will be restored.
+        app_data = backup_data.get("app_data", [])
+        if app_data:
+            add_heading(f"App data to restore · {len(app_data)}")
+            for ad in app_data:
+                label_text = f"• {ad.get('name', ad.get('package_id', '?'))}"
+                if ad.get("size"):
+                    label_text += f" ({ad['size']} bytes)"
+                if ad.get("exclude_caches"):
+                    label_text += " (caches excluded)"
+                add_label(label_text, css="dim-label")
+
         if backup_data.get("settings") or backup_data.get("marks"):
             add_label(
                 "Restoring also applies the backup's settings and replaces "

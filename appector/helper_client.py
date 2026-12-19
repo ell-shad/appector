@@ -619,3 +619,17 @@ def restore_conffiles(packages, plan, backup_dir=None) -> HelperResult:
         backup_dir=backup_dir,
         output_callback=None, cancel=None,
     )
+
+
+def enable_apt_repo(repo_url, keyring_url=None) -> HelperResult:
+    """Enable an APT repository as root (roadmap Phase 6, item 6.4f)."""
+    return run_helper(
+        "enable-apt-repo",
+        packages=[],
+        plan=None,
+        options={
+            "repo_url": repo_url,
+            "keyring_url": keyring_url,
+        },
+        output_callback=None, cancel=None,
+    )

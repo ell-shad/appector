@@ -247,4 +247,18 @@
     </defaults>
   </action>
 
+  <action id="com.appector.appector.enable-apt-repo">
+    <description>Enable an APT repository</description>
+    <description xml:lang="de">Ein APT-Repository aktivieren</description>
+    <message>Appector needs root rights to add an APT repository and import its signing key.</message>
+    <message xml:lang="de">Appector benötigt Root-Rechte, um ein APT-Repository hinzuzufügen und dessen Signierschlüssel zu importieren.</message>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">enable-apt-repo</annotate>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+
 </policyconfig>
