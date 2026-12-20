@@ -251,6 +251,9 @@ class MainWindow(Adw.ApplicationWindow):
         updates_section.append(
             "Refresh package sources…", "win.refresh-apt-lists"
         )
+        updates_section.append(
+            "Enable APT repository…", "win.enable-apt-repo"
+        )
         primary_menu_model.append_section("Updates", updates_section)
 
         # Export: CSV and JSON share a parent instead of two loose items.
@@ -654,6 +657,10 @@ class MainWindow(Adw.ApplicationWindow):
     def on_restore_backup_clicked(self, button=None):
         """A-01: the restore workflow lives in its controller (roadmap §6)."""
         self.backup.on_restore_backup_clicked(button)
+
+    def on_enable_apt_repo_clicked(self, button=None):
+        """Roadmap Phase 6, item 6.4f: lives in the maintenance controller."""
+        self.maintenance.on_enable_apt_repo_clicked(button)
 
     def _export_installed_apps(self, path, file_format="csv"):
         """A-01: the export write + report lives in the dialog controller."""

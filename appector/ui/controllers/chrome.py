@@ -170,6 +170,7 @@ class ChromeController:
         add_window_action("show-log", "on_show_log_clicked")
         add_window_action("refresh", "on_reload_clicked")
         add_window_action("refresh-apt-lists", "on_refresh_package_sources")
+        add_window_action("enable-apt-repo", "on_enable_apt_repo_clicked")
 
         add_window_action("mark-all", "mark_all_visible")
         add_window_action("clear-marks", "clear_all_marks")

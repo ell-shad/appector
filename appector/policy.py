@@ -249,6 +249,14 @@ APT_MAX_REMOVALS = 100
 # as shell syntax rather than a name. Single definition (F15).
 SAFE_PACKAGE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+:-]*$")
 
+# An APT source line is written verbatim into a root-owned file, so the URL
+# must be a plain HTTPS URL: no whitespace (a space would split the line),
+# no newline (it would inject a second source entry), no control characters.
+# Shared by the root-side helper and the GUI preview (roadmap 6.4f).
+APT_SOURCE_URL_RE = re.compile(
+    r"^https://[A-Za-z0-9.\-]+(?::[0-9]+)?(?:/[A-Za-z0-9._~\-]*)*$"
+)
+
 # The Snap and Flatpak rules sit next to the APT rule so the root-side
 # helper and the client cannot drift apart — the backup loader (roadmap
 # §6.1) re-validates a file that never reaches root, but with these same

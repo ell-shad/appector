@@ -29,11 +29,13 @@ from ...actions import (
     get_removal_size_estimate,
 )
 from ...flow import FlowState
+from ...helper_client import HelperUnavailable, enable_apt_repo, restore_conffiles, undo_last_operation
+from ...plans import Plan
 from ...managers.flatpak import (
     execute_flatpak_unused_cleanup,
     get_flatpak_unused_preview,
 )
-from ...policy import is_critical_apt_package_name
+from ...policy import APT_SOURCE_URL_RE, is_critical_apt_package_name
 from ...residual import (
     RESIDUAL_PURGE_BACKUP_KEEP,
     backup_root_dir,
@@ -1010,13 +1012,24 @@ class MaintenanceController:
                     "Prune failed", str(error), Gtk.MessageType.ERROR
                 )
 
+        undo_button = Gtk.Button(label="Undo last purge…")
+        undo_button.set_tooltip_text(
+            "Restore the configuration files of the most recent purge from "
+            "its pre-purge backup (as root, after confirmation)."
+        )
+        undo_button.set_sensitive(backup_count > 0)
+
         prune_button.connect("clicked", on_prune_clicked)
         browse_button.connect(
             "clicked",
             lambda _button: self.on_show_purge_backups_clicked(dialog),
         )
+        undo_button.connect(
+            "clicked", lambda _button: self.on_undo_last_purge_clicked()
+        )
         backup_row.append(backup_label)
         backup_row.append(browse_button)
+        backup_row.append(undo_button)
         backup_row.append(prune_button)
         content.append(backup_row)
 
@@ -1094,11 +1107,13 @@ class MaintenanceController:
 
         note = Gtk.Label(
             label=(
-                "Read-only view of backups Appector made before purging residual "
-                "APT configuration. Appector does not restore files for you. To "
-                "restore one manually, check the manifest record, confirm the "
-                "target path is correct, and copy the saved file back with the "
-                "recorded ownership and mode."
+                "Backups Appector made before purging residual APT "
+                "configuration. Each complete backup below can restore its "
+                "configuration files back to their original system paths "
+                "(as root, after confirmation). To inspect one manually, "
+                "check the manifest record, confirm the target path is "
+                "correct, and copy the saved file back with the recorded "
+                "ownership and mode."
             )
         )
         note.set_wrap(True)
@@ -1240,5 +1255,523 @@ class MaintenanceController:
                     )
                 )
 
+        if status == "complete" and packages:
+            restore_button = Gtk.Button(label="Restore conffiles…")
+            restore_button.set_tooltip_text(
+                "Copy the configuration files saved by this backup back to "
+                "their original system paths (as root, after confirmation). "
+                "Only allowlisted system paths are written."
+            )
+            restore_button.connect(
+                "clicked",
+                lambda _button, s=summary: self.on_restore_purge_backup_clicked(
+                    s
+                ),
+            )
+            box.append(restore_button)
+
         expander.set_child(box)
         return expander
+
+    # ------------------------------------------------------------
+    # Conffile restore / undo / repository enable (roadmap Phase 6,
+    # items 6.4e, 6.4g and 6.4f): the GUI half of the three plan-bound
+    # helper actions. Each previews the exact transaction, waits for
+    # consent behind the flow gate, then runs the helper off the main
+    # loop — the same pipeline every other mutation uses.
+    # ------------------------------------------------------------
+
+    def on_restore_purge_backup_clicked(self, summary, parent=None):
+        """Restore one pre-purge backup's conffiles (helper 6.4e).
+
+        Reached from the backup browser. The plan binds the package set;
+        the helper resolves the backup directory and writes only into the
+        allowlisted system paths.
+        """
+        packages = [str(p) for p in (summary.get("packages") or []) if p]
+        path = summary.get("path")
+        if not packages or not path:
+            self.window.show_message(
+                "Nothing to restore",
+                "This backup records no packages, so there is nothing to "
+                "restore from it.",
+                Gtk.MessageType.INFO,
+            )
+            return False
+
+        flow = self.window.begin_flow("conffile restore")
+        if flow is None:
+            return False
+
+        plan = Plan(
+            action="restore-conffiles",
+            package_ids=list(packages),
+            removed_preview=[],
+            text=f"Restore conffiles from {summary.get('name') or path}",
+        )
+        self._show_conffile_restore_plan(flow, summary, packages, str(path), plan)
+        return False
+
+    def _show_conffile_restore_plan(self, flow, summary, packages, backup_dir,
+                                    plan):
+        files = summary.get("files") or []
+        paths = [str(r.get("path")) for r in files if r.get("path")]
+        notes = [
+            f"Backup: {summary.get('name') or backup_dir}",
+            f"Created: {summary.get('created_at') or 'unknown'}",
+            "",
+            "Appector (as root) copies the saved configuration files back to "
+            "the paths recorded in this backup. Only paths under /etc/, "
+            "/usr/share/, /usr/lib/, /lib/, /bin/ and /sbin/ are written; "
+            "anything else is skipped.",
+            "",
+            f"{len(packages)} package(s), {len(paths)} file(s) recorded:",
+            "",
+            *[f"• {path}" for path in paths[:40]],
+        ]
+        if len(paths) > 40:
+            notes.append(f"• …and {len(paths) - 40} more")
+
+        dialog = ConfirmPlanDialog(
+            self.window,
+            f"Restore conffiles from {summary.get('name') or 'backup'}?",
+            heading=(
+                "The configuration files saved by this pre-purge backup will "
+                "be copied back to their original system paths."
+            ),
+            selected=packages,
+            warnings=[
+                "Files already at those paths will be overwritten with the "
+                "backed-up versions."
+            ],
+            notes=notes,
+            confirm_label="Restore",
+            destructive=True,
+            on_confirm=None,
+        )
+        on_confirm, connect_closed = confirm_flow(
+            self.window,
+            flow,
+            on_confirmed=lambda: self.start_restore_conffiles(
+                flow, packages, plan, backup_dir
+            ),
+        )
+        dialog._on_confirm = on_confirm
+        connect_closed(dialog)
+        dialog.present(self.window)
+
+    def start_restore_conffiles(self, flow, packages, plan, backup_dir):
+        if not flow.terminal and flow.state is FlowState.AWAITING_CONFIRMATION:
+            flow.start_running()
+
+        dialog = TaskProgressDialog(
+            self.window, "Restoring configuration files", flow=flow
+        )
+        self.window.coordinator.attach_dialog(dialog)
+        # The summary stays on screen for review: the gate releases when
+        # the user closes the dialog.
+        dialog.connect("closed", lambda *_args: self.window._release_flow(flow))
+        dialog.present(self.window)
+        dialog.set_status("Restoring conffiles from the pre-purge backup…")
+
+        run_async(
+            lambda: self.restore_conffiles_worker(
+                flow, dialog, packages, plan, backup_dir
+            ),
+            on_error=lambda error: self.window._worker_failed(
+                "conffile restore", error
+            ),
+            name="restore-conffiles",
+        )
+
+    def restore_conffiles_worker(self, flow, dialog, packages, plan,
+                                 backup_dir):
+        def output_callback(line):
+            if dialog is not None:
+                GLib.idle_add(dialog.append_output, line)
+
+        error_message = ""
+        try:
+            result = restore_conffiles(
+                packages,
+                plan,
+                backup_dir=backup_dir,
+                output_callback=output_callback,
+            )
+        except HelperUnavailable as error:
+            result = None
+            error_message = str(error)
+
+        GLib.idle_add(
+            self.on_restore_conffiles_finished, flow, dialog, result,
+            error_message,
+        )
+
+    def on_restore_conffiles_finished(self, flow, dialog, result,
+                                      error_message):
+        success = result is not None and result.ok
+        self.window._finish_flow(flow, "ok" if success else "failed")
+        _log_action(
+            f"CONFFILE_RESTORE ok={success} "
+            f"message={(result.message if result else error_message)[:200]}"
+        )
+        if dialog is not None:
+            if result is None:
+                dialog.finish_failure(f"Restore failed:\n{error_message}")
+            elif result.ok:
+                dialog.finish_results(result.message)
+            else:
+                dialog.finish_failure(f"Restore failed:\n{result.message}")
+        return False
+
+    # -- undo the last purge (roadmap Phase 6, item 6.4g) ---------------
+
+    def on_undo_last_purge_clicked(self, button=None):
+        """Undo the newest purge from its pre-purge backup (helper 6.4g).
+
+        The helper resolves the newest root-owned backup containing the
+        packages root-side, so no user-writable setting decides where root
+        reads from; the GUI only previews which packages that is.
+        """
+        try:
+            summaries = get_purge_backup_summaries()
+        except Exception as error:
+            self.window.show_message(
+                "Undo unavailable", str(error), Gtk.MessageType.ERROR
+            )
+            return False
+
+        newest = next(
+            (s for s in summaries if s.get("packages") and s.get("path")),
+            None,
+        )
+        if newest is None:
+            self.window.show_message(
+                "Nothing to undo",
+                "No pre-purge backup with packages is available, so there "
+                "is nothing to undo.",
+                Gtk.MessageType.INFO,
+            )
+            return False
+
+        packages = [str(p) for p in newest["packages"] if p]
+        flow = self.window.begin_flow("undo purge")
+        if flow is None:
+            return False
+
+        plan = Plan(
+            action="undo-last-operation",
+            package_ids=list(packages),
+            removed_preview=[],
+            text=f"Undo last purge ({newest.get('name') or 'backup'})",
+        )
+        self._show_undo_plan(flow, newest, packages, plan)
+        return False
+
+    def _show_undo_plan(self, flow, summary, packages, plan):
+        files = summary.get("files") or []
+        paths = [str(r.get("path")) for r in files if r.get("path")]
+        notes = [
+            f"Backup: {summary.get('name') or summary.get('path')}",
+            f"Created: {summary.get('created_at') or 'unknown'}",
+            "",
+            "Appector (as root) restores the configuration files saved by "
+            "this purge's pre-purge backup to their original system paths. "
+            "Only allowlisted system paths are written.",
+            "",
+            f"{len(packages)} package(s), {len(paths)} file(s) recorded:",
+            "",
+            *[f"• {path}" for path in paths[:40]],
+        ]
+        if len(paths) > 40:
+            notes.append(f"• …and {len(paths) - 40} more")
+
+        dialog = ConfirmPlanDialog(
+            self.window,
+            "Undo the last purge?",
+            heading=(
+                "The configuration files saved before the most recent purge "
+                "will be copied back to their original system paths."
+            ),
+            selected=packages,
+            warnings=[
+                "Files already at those paths will be overwritten with the "
+                "backed-up versions.",
+                "Packages purged after this backup are not affected.",
+            ],
+            notes=notes,
+            confirm_label="Undo purge",
+            destructive=True,
+            on_confirm=None,
+        )
+        on_confirm, connect_closed = confirm_flow(
+            self.window,
+            flow,
+            on_confirmed=lambda: self.start_undo_last_purge(
+                flow, packages, plan
+            ),
+        )
+        dialog._on_confirm = on_confirm
+        connect_closed(dialog)
+        dialog.present(self.window)
+
+    def start_undo_last_purge(self, flow, packages, plan):
+        if not flow.terminal and flow.state is FlowState.AWAITING_CONFIRMATION:
+            flow.start_running()
+
+        dialog = TaskProgressDialog(
+            self.window, "Undoing the last purge", flow=flow
+        )
+        self.window.coordinator.attach_dialog(dialog)
+        dialog.connect("closed", lambda *_args: self.window._release_flow(flow))
+        dialog.present(self.window)
+        dialog.set_status("Restoring conffiles from the last purge backup…")
+
+        run_async(
+            lambda: self.undo_last_purge_worker(flow, dialog, packages, plan),
+            on_error=lambda error: self.window._worker_failed(
+                "undo purge", error
+            ),
+            name="undo-last-purge",
+        )
+
+    def undo_last_purge_worker(self, flow, dialog, packages, plan):
+        def output_callback(line):
+            if dialog is not None:
+                GLib.idle_add(dialog.append_output, line)
+
+        error_message = ""
+        try:
+            result = undo_last_operation(
+                packages, plan, output_callback=output_callback
+            )
+        except HelperUnavailable as error:
+            result = None
+            error_message = str(error)
+
+        GLib.idle_add(
+            self.on_undo_last_purge_finished, flow, dialog, result,
+            error_message,
+        )
+
+    def on_undo_last_purge_finished(self, flow, dialog, result,
+                                    error_message):
+        success = result is not None and result.ok
+        self.window._finish_flow(flow, "ok" if success else "failed")
+        _log_action(
+            f"UNDO_PURGE ok={success} "
+            f"message={(result.message if result else error_message)[:200]}"
+        )
+        if dialog is not None:
+            if result is None:
+                dialog.finish_failure(f"Undo failed:\n{error_message}")
+            elif result.ok:
+                dialog.finish_results(result.message)
+            else:
+                dialog.finish_failure(f"Undo failed:\n{result.message}")
+        return False
+
+    # -- enable an APT repository (roadmap Phase 6, item 6.4f) ----------
+
+    @staticmethod
+    def _validate_repo_url(value, field):
+        """Client-side mirror of the helper's URL rule (6.4f).
+
+        Returns an error sentence, or None when the URL is acceptable. The
+        helper re-validates root-side; this only saves the user a polkit
+        prompt for a URL that could never run.
+        """
+        if not value:
+            return f"The {field} is required."
+        if len(value) > 512:
+            return f"The {field} is too long (512 characters maximum)."
+        if not APT_SOURCE_URL_RE.match(value):
+            return (
+                f"The {field} must be an HTTPS URL without spaces or "
+                f"newlines: {value!r}"
+            )
+        return None
+
+    def on_enable_apt_repo_clicked(self, button=None):
+        """Ask for a repository URL, preview it, then enable it (helper 6.4f)."""
+        dialog = Gtk.Dialog(
+            transient_for=self.window,
+            modal=True,
+            title="Enable APT repository",
+            default_width=560,
+            default_height=340,
+        )
+        dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dialog.add_button("Continue", Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.CANCEL)
+
+        content = dialog.get_content_area()
+        content.set_spacing(10)
+        content.set_margin_top(14)
+        content.set_margin_bottom(14)
+        content.set_margin_start(14)
+        content.set_margin_end(14)
+
+        hint = Gtk.Label(
+            label=(
+                "Appector writes one entry to "
+                "/etc/apt/sources.list.d/appector-extra.list as root. Only "
+                "HTTPS URLs are accepted. Enabling another repository "
+                "overwrites this entry. Refresh the package lists "
+                "afterwards so the new source is used."
+            )
+        )
+        hint.set_wrap(True)
+        hint.set_xalign(0)
+        hint.add_css_class("dim-label")
+        content.append(hint)
+
+        repo_entry = Gtk.Entry()
+        repo_entry.set_placeholder_text("https://example.com/deb")
+        repo_entry.set_hexpand(True)
+        repo_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        repo_row.append(Gtk.Label(label="Repository URL"))
+        repo_row.append(repo_entry)
+        content.append(repo_row)
+
+        key_entry = Gtk.Entry()
+        key_entry.set_placeholder_text("https://example.com/key.asc (optional)")
+        key_entry.set_hexpand(True)
+        key_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        key_row.append(Gtk.Label(label="Signing key URL"))
+        key_row.append(key_entry)
+        content.append(key_row)
+
+        def on_response(current, response):
+            repo = repo_entry.get_text().strip()
+            key = key_entry.get_text().strip()
+            if response == Gtk.ResponseType.OK:
+                error = self._validate_repo_url(repo, "repository URL")
+                if error is None and key:
+                    error = self._validate_repo_url(key, "signing key URL")
+                if error is not None:
+                    # Keep the dialog open so the URL can be corrected.
+                    self.window.show_message(
+                        "Invalid URL", error, Gtk.MessageType.ERROR
+                    )
+                    return
+            current.destroy()
+            if response == Gtk.ResponseType.OK:
+                self._confirm_enable_apt_repo(repo, key or None)
+
+        dialog.connect("response", on_response)
+        dialog.present()
+        return False
+
+    def _confirm_enable_apt_repo(self, repo_url, keyring_url):
+        flow = self.window.begin_flow("enable apt repo")
+        if flow is None:
+            return
+
+        notes = [
+            f"Repository: {repo_url}",
+        ]
+        if keyring_url:
+            notes.append(f"Signing key: {keyring_url}")
+        notes.extend([
+            "",
+            "Appector (as root) writes:",
+            "",
+            (
+                f"deb [signed-by=/etc/apt/keyrings/…] {repo_url} stable main"
+                if keyring_url
+                else f"deb {repo_url} stable main"
+            ),
+            "",
+            "to /etc/apt/sources.list.d/appector-extra.list. The signing key, "
+            "when given, is downloaded before anything is written and both "
+            "files are replaced atomically.",
+        ])
+
+        dialog = ConfirmPlanDialog(
+            self.window,
+            "Enable this APT repository?",
+            heading=(
+                "The repository above will be added to the system's APT "
+                "sources as root."
+            ),
+            selected=[repo_url],
+            warnings=[
+                "Packages from this repository can then be installed with "
+                "full system privileges.",
+            ],
+            notes=notes,
+            confirm_label="Enable",
+            destructive=True,
+            on_confirm=None,
+        )
+        on_confirm, connect_closed = confirm_flow(
+            self.window,
+            flow,
+            on_confirmed=lambda: self.start_enable_apt_repo(
+                flow, repo_url, keyring_url
+            ),
+        )
+        dialog._on_confirm = on_confirm
+        connect_closed(dialog)
+        dialog.present(self.window)
+
+    def start_enable_apt_repo(self, flow, repo_url, keyring_url):
+        if not flow.terminal and flow.state is FlowState.AWAITING_CONFIRMATION:
+            flow.start_running()
+
+        dialog = TaskProgressDialog(
+            self.window, "Enabling APT repository", flow=flow
+        )
+        self.window.coordinator.attach_dialog(dialog)
+        dialog.connect("closed", lambda *_args: self.window._release_flow(flow))
+        dialog.present(self.window)
+        dialog.set_status("Writing the repository as root…")
+
+        run_async(
+            lambda: self.enable_apt_repo_worker(
+                flow, dialog, repo_url, keyring_url
+            ),
+            on_error=lambda error: self.window._worker_failed(
+                "enable APT repository", error
+            ),
+            name="enable-apt-repo",
+        )
+
+    def enable_apt_repo_worker(self, flow, dialog, repo_url, keyring_url):
+        def output_callback(line):
+            if dialog is not None:
+                GLib.idle_add(dialog.append_output, line)
+
+        error_message = ""
+        try:
+            result = enable_apt_repo(
+                repo_url, keyring_url, output_callback=output_callback
+            )
+        except HelperUnavailable as error:
+            result = None
+            error_message = str(error)
+
+        GLib.idle_add(
+            self.on_enable_apt_repo_finished, flow, dialog, result,
+            error_message,
+        )
+
+    def on_enable_apt_repo_finished(self, flow, dialog, result,
+                                    error_message):
+        success = result is not None and result.ok
+        self.window._finish_flow(flow, "ok" if success else "failed")
+        _log_action(
+            f"ENABLE_APT_REPO ok={success} "
+            f"message={(result.message if result else error_message)[:200]}"
+        )
+        if dialog is not None:
+            if result is None:
+                dialog.finish_failure(f"Could not enable the repository:\n{error_message}")
+            elif result.ok:
+                dialog.finish_results(result.message)
+            else:
+                dialog.finish_failure(
+                    f"Could not enable the repository:\n{result.message}"
+                )
+        return False

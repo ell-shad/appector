@@ -44,6 +44,7 @@ from .plans import (
 from .result import describe_exit
 from .policy import (
     APT_MAX_REMOVALS,
+    APT_SOURCE_URL_RE,
     APT_SPEC_RE,
     FLATPAK_REF_RE,
     SNAP_NAME_RE,
@@ -76,14 +77,6 @@ ALLOWED_OPTIONS = {
     # handler reads them back from the normalized request.
     "enable-apt-repo": frozenset({"repo_url", "keyring_url"}),
 }
-
-# An APT source line is written verbatim into a root-owned file, so the URL
-# must be a plain HTTPS URL: no whitespace (a space would split the line),
-# no newline (it would inject a second source entry), no control characters.
-APT_SOURCE_URL_RE = re.compile(
-    r"^https://[A-Za-z0-9.\-]+(?::[0-9]+)?(?:/[A-Za-z0-9._~\-]*)*$"
-)
-KEYRING_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 ALLOWED_ACTIONS = {
     "install-deb",
