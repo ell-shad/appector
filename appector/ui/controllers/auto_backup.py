@@ -14,6 +14,8 @@ next interval; nothing is ever deleted except by the retention policy.
 
 import secrets
 import time
+from datetime import datetime
+from pathlib import Path
 
 import gi
 
@@ -24,7 +26,7 @@ from gi.repository import GLib
 
 from ... import settings
 from ..._proc import _log_action
-from ...backup import backup_default_name, build_backup, write_backup
+from ...backup import build_backup, write_backup
 from ...paths import state_dir
 from ..tasks import run_async
 
@@ -37,6 +39,20 @@ RETRY_SECONDS = 600
 
 # Extra delay on every arm so installed copies do not all back up at once.
 JITTER_SECONDS = 300
+
+# Scheduled backups get their own name family (``appector-auto-backup-…``)
+# and a timestamp, not the manual backup's dated name: retention keeps the
+# newest N of *these*, and two scheduled backups on the same day must not
+# overwrite each other.
+AUTO_BACKUP_PREFIX = "appector-auto-backup-"
+
+
+def auto_backup_name(now=None):
+    """``appector-auto-backup-YYYYMMDD-HHMMSS.json`` — timestamped."""
+    moment = now or datetime.now().astimezone()
+    return (
+        f"{AUTO_BACKUP_PREFIX}{moment.strftime('%Y%m%d-%H%M%S')}.json"
+    )
 
 # Never race the scan that armed us.
 SETTLE_SECONDS = 30
@@ -142,7 +158,7 @@ class AutoBackupController:
         backup_dir = self._backup_dir()
         backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
 
-        name = backup_default_name()
+        name = auto_backup_name()
         path = backup_dir / name
         write_backup(path, payload)
 
@@ -151,27 +167,27 @@ class AutoBackupController:
 
         return path, len(payload["apps"])
 
-    def _backup_dir(self) -> str:
+    def _backup_dir(self) -> Path:
         """Resolve the destination directory from settings."""
         value = settings.current().get("auto_backup_dir") or ""
         if value:
-            return value
-        return str(state_dir() / DEFAULT_BACKUP_DIR_NAME)
+            return Path(value)
+        return state_dir() / DEFAULT_BACKUP_DIR_NAME
 
-    def _prune_retention(self, backup_dir: str) -> None:
+    def _prune_retention(self, backup_dir) -> None:
         """Keep only the newest ``auto_backup_keep`` backups."""
         values = settings.current()
         keep = values["auto_backup_keep"]
         if keep <= 0:
             return
 
-        directory = __import__("pathlib").Path(backup_dir)
+        directory = Path(backup_dir)
         backups = sorted(
             (
                 p
                 for p in directory.iterdir()
                 if p.is_file()
-                and p.name.startswith("appector-auto-backup-")
+                and p.name.startswith(AUTO_BACKUP_PREFIX)
                 and p.suffix == ".json"
             ),
             key=lambda p: p.stat().st_mtime,
