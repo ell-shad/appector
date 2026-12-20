@@ -17,8 +17,6 @@ phase holds the flow gate like the update installation does.
 import time
 
 import gi
-import shutil
-from pathlib import Path
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
@@ -30,16 +28,18 @@ from ..._proc import _log_action
 from ...actions import install_appimage_batch, install_flatpak_app_id_batch
 from ...backup import (
     BackupError,
+    archive_app_data,
     backup_default_name,
     build_backup,
     classify_against_live,
+    extract_app_data,
     host_warnings,
     load_backup,
     write_backup,
 )
 from ...helper_client import HelperUnavailable
 from ...restore import plan_restore
-from ...scanners import scan_all
+from ...scanners import collect_app_data, scan_all
 from ...settings import RESTOREABLE
 from ..progress_dialog import TaskProgressDialog
 from ..tasks import CancelToken, run_async
@@ -117,44 +117,20 @@ class BackupController:
         values = dict(settings.current())
         run_async(
             lambda: self._create_worker(path, apps, marks, values),
-            on_done=lambda count: self._create_done(path, count),
+            on_done=lambda result: self._create_done(path, result),
             on_error=self._create_failed,
             name="create-backup",
         )
 
     @staticmethod
     def _create_worker(path, apps, marks, values):
-        # Collect app data directories for Flatpak/Snap installs (Layer 2).
-        app_data = []
-        for app in apps:
-            manager = str(getattr(app, "manager", "") or "")
-            package_id = str(getattr(app, "package_id", "") or "")
-            if manager == "Flatpak":
-                app_data.append(
-                    {
-                        "name": str(getattr(app, "name", "") or package_id),
-                        "manager": "Flatpak",
-                        "scope": str(getattr(app, "installation", "") or "user"),
-                        "package_id": package_id,
-                        "path": f"/home/{__import__('os').getenv('USER', 'user')}/.var/app/{package_id}",
-                        "size": 0,  # filled in below
-                        "exclude_caches": True,
-                        "source": "Flatpak user data",
-                    }
-                )
-            elif manager == "Snap":
-                app_data.append(
-                    {
-                        "name": str(getattr(app, "name", "") or package_id),
-                        "manager": "Snap",
-                        "scope": None,
-                        "package_id": package_id,
-                        "path": f"/home/{__import__('os').getenv('USER', 'user')}/snap/{package_id}/current",
-                        "size": 0,
-                        "exclude_caches": True,
-                        "source": "Snap user data",
-                    }
-                )
+        # App data (roadmap Phase 6, item 6.4b): inventory the user-data
+        # directories of the Flatpak/Snap rows that exist, then archive
+        # each one into the manifest's `<name>.data` sidecar. Only
+        # directories that are actually there are recorded — never a path
+        # built from a guessed $HOME, never a directory that is not there.
+        app_data = collect_app_data(apps)
+        app_data, data_warnings = archive_app_data(app_data, path)
         payload = build_backup(
             apps,
             settings_values=values,
@@ -162,12 +138,19 @@ class BackupController:
             app_data=app_data,
         )
         write_backup(path, payload)
-        return len(payload["apps"])
+        return len(payload["apps"]), data_warnings
 
-    def _create_done(self, path, count):
+    def _create_done(self, path, result):
         settings.update(last_backup=time.time())
+        count, data_warnings = result
+        suffix = (
+            f" ({len(data_warnings)} data director"
+            f"{'y' if len(data_warnings) == 1 else 'ies'} not archived)"
+            if data_warnings
+            else ""
+        )
         self.window.show_toast(
-            f"Backup saved — {count} app(s) written to {path}"
+            f"Backup saved — {count} app(s) written to {path}{suffix}"
         )
         return False
 
@@ -498,6 +481,7 @@ class BackupController:
             selected,
             launchers=backup_data.get("appimage_launchers") or (),
             app_data=app_data or (),
+            backup_path=path,
         )
         if errors:
             GLib.idle_add(
@@ -572,26 +556,32 @@ class BackupController:
                         paths, output_callback=output_callback
                     )
                 elif manager == "AppData":
-                    # User application data: copy directories unprivileged.
-                    extra_paths = group.get("extra_paths") or []
-                    all_paths = list(paths) + list(extra_paths)
-                    copied = 0
+                    # User application data: unpack the archived copies
+                    # unprivileged into the directories the backup
+                    # recorded. An existing, non-empty directory is never
+                    # overwritten — conflict handling is a later item.
+                    destinations = group.get("destinations") or []
+                    restored = 0
                     failed = []
-                    for src in all_paths:
-                        try:
-                            src_path = Path(src)
-                            if src_path.is_dir():
-                                dest = Path.home() / src_path.name
-                                if dest.exists():
-                                    shutil.rmtree(dest)
-                                shutil.copytree(src_path, dest)
-                                copied += 1
+                    left_alone = 0
+                    for archive, dest in zip(paths, destinations, strict=True):
+                        ok, detail = extract_app_data(archive, dest)
+                        if ok:
+                            if detail.startswith("already present"):
+                                left_alone += 1
                             else:
-                                failed.append(f"{src}: not a directory")
-                        except OSError as error:
-                            failed.append(f"{src}: {error}")
+                                restored += 1
+                        else:
+                            failed.append(f"{dest}: {detail}")
                     success = not failed
-                    message = f"Copied {copied} of {len(all_paths)} directory(ies)."
+                    message = (
+                        f"Restored {restored} of {len(paths)} app data "
+                        f"director{'y' if len(paths) == 1 else 'ies'}."
+                    )
+                    if left_alone:
+                        message += (
+                            f" {left_alone} left untouched (already present)."
+                        )
                     if failed:
                         message += " " + "; ".join(failed[:3])
             except (HelperUnavailable, OSError) as error:

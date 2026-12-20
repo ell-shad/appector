@@ -38,7 +38,8 @@ APT_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+:~-]*$")
 PROBE_LIMIT = 40
 
 # Execution order: package managers first (they are the bulk), local
-# files last.
+# files last, and the archived application data of those apps last of all
+# (it belongs to apps that have just been installed).
 _GROUP_ORDER = {"APT": 0, "Flatpak": 1, "Snap": 2, "AppImage": 3, "Manual": 4}
 
 
@@ -202,44 +203,80 @@ def _plan_local(members, launchers):
     }, warnings
 
 
-def _plan_app_data(members):
-    """App data group: copy from an existing local directory.
+def _plan_app_data(members, backup_path=None):
+    """App data group: unpack the archived copy of each data directory.
 
-    App data entries reference directories (Flatpak ~/.var/app/<id>,
-    Snap ~/snap/<name>/current, etc.). They are copied unprivileged since
-    they live in the user's home directory.
+    App data entries reference the directories a backup captured (Flatpak
+    ``~/.var/app/<id>``, Snap ``~/snap/<name>/current`` and ``common``).
+    The bytes live inside the backup's ``<name>.data`` sidecar, so a
+    restore writes them back to the *recorded* destination — never to a
+    guessed path, and never over a directory that is already there
+    (conflict handling is a later roadmap item).
     """
     warnings = []
-    sources = []
-    unresolved = []
+    archives = []
+    destinations = []
+    archive_root = None
+    if backup_path:
+        archive_root = Path(f"{backup_path}.data")
+    home = Path.home().resolve()
+
     for entry in members:
-        path = str(entry.get("path") or "")
-        if path and Path(path).is_dir():
-            sources.append((entry, path))
-        else:
-            unresolved.append(entry)
+        name = str(entry.get("name") or entry.get("package_id") or "app data")
+        destination = str(entry.get("path") or "")
+        archive_name = str(entry.get("archive") or "")
+        note = str(entry.get("note") or "")
+
+        archive = None
+        if archive_root is not None and archive_name:
+            candidate = archive_root / archive_name
+            if candidate.is_file():
+                archive = candidate
+
+        if archive is None or not destination:
+            reason = note or "this backup carries no archived copy"
             warnings.append(
-                f"{entry.get('name') or entry.get('package_id')}: the app "
-                f"data directory no longer exists locally: {path}"
+                f"{name}: app data not restored ({reason}); "
+                f"it would be written to {destination or 'an unknown path'}."
             )
-    if not sources:
+            continue
+
+        # App data always lives in the user's home; an untrusted backup
+        # must not be able to aim the unpack at another directory.
+        try:
+            resolved = Path(destination).resolve()
+        except OSError:
+            resolved = None
+        if resolved is None or not resolved.is_relative_to(home):
+            warnings.append(
+                f"{name}: app data not restored — the recorded path "
+                f"{destination} is outside your home directory."
+            )
+            continue
+
+        archives.append(archive)
+        destinations.append(destination)
+
+    if not archives:
         return None, warnings
     return {
         "manager": "AppData",
         "scope": None,
         "package_ids": [],
-        "paths": [source for _entry, source in sources],
+        "paths": archives,
+        "destinations": destinations,
         "plan": None,
-        "extra_paths": [
-            extra
-            for entry in sources
-            for extra in entry[0].get("extra_paths", [])
-        ],
     }, warnings
 
 
-def plan_restore(entries, *, launchers=(), simulate=None):
+def plan_restore(entries, *, launchers=(), app_data=(), backup_path=None,
+                 simulate=None):
     """Group selected entries and build the plans execution runs against.
+
+    ``entries`` are the selected inventory rows (installed applications),
+    ``app_data`` the backup's archived application-data records and
+    ``backup_path`` the manifest file they were loaded from, which is what
+    locates the ``<name>.data`` sidecar holding the archives.
 
     Returns ``(groups, warnings, errors)``. Non-empty ``errors`` means
     nothing may run: the caller aborts the whole restore.
@@ -298,9 +335,6 @@ def plan_restore(entries, *, launchers=(), simulate=None):
                 group = None
         elif manager in {"AppImage", "Manual"}:
             group, group_warnings = _plan_local(members, launchers)
-        elif manager in {"Flatpak user data", "Snap user data"}:
-            # User application data: copy from an existing local directory.
-            group, group_warnings = _plan_app_data(members)
         else:
             # Unreachable through load_backup (the loader only admits the
             # known managers) — fail closed if it ever happens anyway.
@@ -312,4 +346,14 @@ def plan_restore(entries, *, launchers=(), simulate=None):
         errors.extend(group_errors)
         if group is not None:
             groups.append(group)
+
+    # Application data goes last: it belongs to applications that the
+    # groups above have just installed, and it is unpacked unprivileged
+    # into the user's own home directory.
+    if app_data:
+        data_group, data_warnings = _plan_app_data(app_data, backup_path)
+        warnings.extend(data_warnings)
+        if data_group is not None:
+            groups.append(data_group)
+
     return groups, warnings, errors

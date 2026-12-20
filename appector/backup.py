@@ -40,6 +40,16 @@ BACKUP_SCHEMA = 1
 MAX_BACKUP_BYTES = 16 * 1024 * 1024
 MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
 
+# Application-data archives (roadmap Phase 6, item 6.4b). Archives are
+# tarballs written next to the manifest in a `<name>.data` sidecar
+# directory, one per data directory. Limits are per-archive and total so
+# a home directory that happens to be mostly cache can never exhaust the
+# disk while a backup is being created.
+APPDATA_DIR_SUFFIX = ".data"
+APPDATA_ARCHIVE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.tar\.gz$")
+APPDATA_MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
+APPDATA_MAX_TOTAL_BYTES = 1024 * 1024 * 1024
+
 # Control characters (tab allowed) would corrupt a dialog, a log line or a
 # terminal if echoed back; a package id with a newline is the hostile-entry
 # case the roadmap calls out.
@@ -451,33 +461,76 @@ def validate_backup(data):
             record[field] = value
         normalized_launchers.append(record)
 
-    # App data entries: user data directories to back up (Layer 2).
+    # App data entries: the directories this backup archived for a later
+    # restore (Layer 2, roadmap Phase 6, item 6.4b).
     app_data = data.get("app_data", [])
     if not isinstance(app_data, list):
         raise BackupError("The backup's app data list is unreadable.")
     normalized_app_data = []
+    seen_archives = set()
     for entry in app_data:
         if not isinstance(entry, dict):
             raise BackupError("The backup contains an unreadable app data entry.")
         record = {}
-        for field in ("name", "manager", "scope", "package_id", "path", "size", "exclude_caches", "source"):
+        for field in ("name", "manager", "package_id", "path", "source"):
             value = entry.get(field, "")
-            if field in ("exclude_caches",) and not isinstance(value, bool):
+            if not _is_text(value):
                 raise BackupError(
-                    f"The backup contains an invalid {field!r} value in an app data entry."
-                )
-            if field in ("name", "manager", "scope", "package_id", "path", "source") and not _is_text(value):
-                raise BackupError(
-                    f"The backup contains an invalid {field!r} value in an app data entry."
+                    f"The backup contains an invalid {field!r} value in an "
+                    "app data entry."
                 )
             record[field] = value
-        # extra_paths is optional
-        extra_paths = entry.get("extra_paths", [])
-        if not isinstance(extra_paths, list) or any(not _is_text(p) for p in extra_paths):
+
+        # Snap has no installation column; its records carry no scope.
+        scope = entry.get("scope")
+        if scope is not None and not _is_text(scope):
             raise BackupError(
-                "The backup contains an invalid extra_paths value in an app data entry."
+                "The backup contains an invalid 'scope' value in an app "
+                "data entry."
             )
-        record["extra_paths"] = extra_paths
+        record["scope"] = scope
+
+        size = entry.get("size", 0)
+        if type(size) is not int or size < 0:
+            raise BackupError(
+                "The backup contains an invalid 'size' value in an app "
+                "data entry."
+            )
+        record["size"] = size
+
+        exclude_caches = entry.get("exclude_caches")
+        if type(exclude_caches) is not bool:
+            raise BackupError(
+                "The backup contains an invalid 'exclude_caches' value in "
+                "an app data entry."
+            )
+        record["exclude_caches"] = exclude_caches
+
+        # The archive is a plain file name inside the manifest's own
+        # `<name>.data` sidecar directory: no separators, no traversal.
+        archive = entry.get("archive", "")
+        if archive:
+            if not isinstance(archive, str) or not APPDATA_ARCHIVE_RE.match(archive):
+                raise BackupError(
+                    "The backup contains an invalid archive name in an app "
+                    "data entry."
+                )
+            if archive in seen_archives:
+                raise BackupError(
+                    "The backup contains a duplicate app data archive."
+                )
+            seen_archives.add(archive)
+        record["archive"] = archive
+
+        # Why an entry is present without bytes (too large, unreadable…).
+        note = entry.get("note", "")
+        if note and (not _is_text(note) or len(note) > 512):
+            raise BackupError(
+                "The backup contains an invalid 'note' value in an app "
+                "data entry."
+            )
+        record["note"] = note
+
         normalized_app_data.append(record)
 
     # Rebuilt key by key: unknown fields from a newer minor version are
@@ -495,6 +548,171 @@ def validate_backup(data):
         "appimage_launchers": normalized_launchers,
         "app_data": normalized_app_data,
     }
+
+
+def appdata_sidecar_dir(backup_path):
+    """The ``<name>.data`` directory that holds a backup's archives."""
+    return Path(f"{Path(backup_path)}{APPDATA_DIR_SUFFIX}")
+
+
+def archive_app_data(records, backup_path, *, max_archive_bytes=None,
+                     max_total_bytes=None):
+    """Archive each app-data record's directory into the sidecar.
+
+    Mutates ``records`` in place: entries whose directory exists and fits
+    within the size caps gain an ``archive`` file name; entries that are
+    missing, cache-only, unreadable or too large gain a ``note`` and stay
+    without bytes. Nothing is ever overwritten in the *directory* — only
+    the sidecar is written, and only for the names the manifest carries.
+
+    Returns ``(records, warnings)``.
+    """
+    import tarfile
+
+    max_archive_bytes = (
+        APPDATA_MAX_ARCHIVE_BYTES if max_archive_bytes is None
+        else max_archive_bytes
+    )
+    max_total_bytes = (
+        APPDATA_MAX_TOTAL_BYTES if max_total_bytes is None
+        else max_total_bytes
+    )
+
+    sidecar = appdata_sidecar_dir(backup_path)
+    warnings = []
+    total = 0
+
+    for record in records:
+        record["archive"] = ""
+        record["note"] = ""
+        source = Path(str(record.get("path") or ""))
+        name = str(record.get("name") or record.get("package_id") or "app data")
+
+        if not str(record.get("path") or ""):
+            record["note"] = "no directory was recorded"
+            continue
+        if not source.is_dir():
+            record["note"] = f"the directory no longer exists ({source})"
+            continue
+        size = int(record.get("size") or 0)
+        if size > max_archive_bytes:
+            record["note"] = (
+                f"too large to archive ({size} bytes > {max_archive_bytes})"
+            )
+            warnings.append(f"{name}: {record['note']}")
+            continue
+        if total + size > max_total_bytes:
+            record["note"] = (
+                "the backup's data budget is used up by other applications"
+            )
+            warnings.append(f"{name}: {record['note']}")
+            continue
+
+        archive_name = _archive_name_for(record)
+        try:
+            sidecar.mkdir(parents=True, exist_ok=True, mode=0o700)
+            archive_path = sidecar / archive_name
+            temporary = archive_path.with_suffix(".tmp")
+            with tarfile.open(temporary, "w:gz") as tar:
+                tar.add(source, arcname=".", filter=_appdata_tar_filter(record))
+            os.replace(temporary, archive_path)
+        except (OSError, tarfile.TarError) as error:
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+            record["note"] = f"could not be archived: {error}"
+            warnings.append(f"{name}: {record['note']}")
+            continue
+
+        record["archive"] = archive_name
+        total += size
+
+    return records, warnings
+
+
+def _archive_name_for(record):
+    """Deterministic, sidecar-safe file name for one record."""
+    manager = str(record.get("manager") or "app")
+    package_id = str(record.get("package_id") or "data")
+    stem = f"{manager}-{package_id}"
+    stem = re.sub(r"[^A-Za-z0-9._-]", "_", stem)[:120] or "app"
+    return f"{stem}.tar.gz"
+
+
+def _appdata_tar_filter(record):
+    """tarfile add-filter: skip cache directories when requested."""
+    exclude = (
+        set(_BACKUP_EXCLUDE_DIR_NAMES)
+        if record.get("exclude_caches", True)
+        else set()
+    )
+
+    def _filter(tarinfo):
+        if exclude:
+            parts = tarinfo.name.split("/")
+            for part in parts:
+                if part.lower() in exclude:
+                    return None
+        return tarinfo
+
+    return _filter
+
+
+# Kept in sync with ``scanners._BACKUP_EXCLUDE_DIRS`` — duplicated here so
+# that backup.py stays importable without the scanner module (it is used by
+# the root-side helper, which must not import the UI stack).
+_BACKUP_EXCLUDE_DIR_NAMES = {
+    "cache",
+    ".cache",
+    "tmp",
+    ".tmp",
+    "runtime",
+    "logs",
+    "log",
+    "mesa_shader_cache",
+    "webkitgtk",
+}
+
+
+def extract_app_data(archive_path, destination):
+    """Extract one app-data archive into *destination*.
+
+    Refuses to touch a destination that already exists and is not empty:
+    conflict handling (merge / overwrite / choose) is a later roadmap item,
+    so an existing directory is never destroyed silently. Extraction is
+    unprivileged — app data lives in the user's home — and uses Python's
+    hardened ``data`` filter, which rejects absolute paths, traversal,
+    and anything outside the archive's root.
+
+    Returns ``(ok, message)``.
+    """
+    import tarfile
+
+    archive = Path(archive_path)
+    dest = Path(destination)
+
+    if not archive.is_file():
+        return False, f"the archive {archive.name} is missing"
+    if dest.exists() and any(dest.iterdir()):
+        return True, "already present; left untouched"
+
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(archive, "r:gz") as tar:
+            # Fail closed on anything that is not a plain relative path:
+            # the archives Appector writes never contain absolute paths or
+            # traversal, so a backup carrying them is not ours to unpack.
+            for member in tar.getmembers():
+                parts = member.name.replace("\\", "/").split("/")
+                if member.name.startswith(("/", "\\")) or ".." in parts:
+                    return False, (
+                        f"the archive contains an unsafe path: {member.name}"
+                    )
+            tar.extractall(dest, filter="data")
+    except (OSError, tarfile.TarError) as error:
+        return False, f"could not be unpacked: {error}"
+    return True, f"restored to {dest}"
 
 
 def load_backup(path):

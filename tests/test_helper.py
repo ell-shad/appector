@@ -1400,5 +1400,457 @@ class HelperClientTests(unittest.TestCase):
         )
 
 
+class Phase6ActionValidationTests(unittest.TestCase):
+    """restore-conffiles / undo-last-operation / enable-apt-repo (6.4e/f/g).
+
+    These three actions were added to the protocol in Phase 6; their
+    requests must validate like every other mutation — a plan is
+    mandatory, its action must match, and hostile fields are refused
+    before anything privileged runs.
+    """
+
+    def _restore_request(self, plan=None, **overrides):
+        plan = plan or _plan(action="restore-conffiles",
+                             package_ids=("demo-pkg",), removed=())
+        request = {
+            "version": 1,
+            "action": "restore-conffiles",
+            "nonce": _nonce(),
+            "packages": ["demo-pkg"],
+            "plan": {
+                "action": plan.action,
+                "package_ids": plan.package_ids,
+                "removed_preview": plan.removed_preview,
+                "text": "",
+                "plan_hash": plan.plan_hash,
+            },
+            "plan_hash": plan.plan_hash,
+        }
+        request.update(overrides)
+        return request
+
+    def test_a_valid_restore_conffiles_request_passes(self):
+        normalized = validate_request(self._restore_request())
+        self.assertEqual(normalized["packages"], ["demo-pkg"])
+        self.assertEqual(normalized["plan"].action, "restore-conffiles")
+
+    def test_a_restore_conffiles_plan_must_match_the_packages(self):
+        other = _plan(action="restore-conffiles", package_ids=("other-pkg",),
+                      removed=())
+        with self.assertRaises(RequestError) as caught:
+            validate_request(self._restore_request(plan=other))
+        self.assertIn("do not match", str(caught.exception))
+
+    def test_a_restore_conffiles_plan_must_not_preview_removals(self):
+        plan = _plan(action="restore-conffiles", package_ids=("demo-pkg",),
+                     removed=("demo-pkg",))
+        with self.assertRaises(RequestError):
+            validate_request(self._restore_request(plan=plan))
+
+    def test_a_restore_conffiles_backup_dir_must_be_under_the_root(self):
+        with (
+            patch("appector.residual.backup_root_dir",
+                  return_value=Path("/var/backups/appector/0")),
+        ):
+            with self.assertRaises(RequestError):
+                validate_request(
+                    self._restore_request(backup_dir="/etc/evil")
+                )
+            normalized = validate_request(
+                self._restore_request(
+                    backup_dir="/var/backups/appector/0/20261220-1"
+                )
+            )
+        self.assertEqual(
+            normalized["backup_dir"], "/var/backups/appector/0/20261220-1"
+        )
+
+    def test_an_undo_request_validates_and_binds_its_plan(self):
+        plan = _plan(action="undo-last-operation", package_ids=("demo-pkg",),
+                     removed=())
+        request = self._restore_request(
+            plan=plan, action="undo-last-operation"
+        )
+        normalized = validate_request(request)
+        self.assertEqual(normalized["plan"].action, "undo-last-operation")
+
+        wrong = _plan(action="restore-conffiles", package_ids=("demo-pkg",),
+                      removed=())
+        with self.assertRaises(RequestError):
+            validate_request(self._restore_request(plan=wrong,
+                                                   action="undo-last-operation"))
+
+    def test_an_undo_plan_must_name_the_packages(self):
+        plan = _plan(action="undo-last-operation", package_ids=("other",),
+                     removed=())
+        with self.assertRaises(RequestError):
+            validate_request(
+                self._restore_request(plan=plan, action="undo-last-operation")
+            )
+
+    def test_enable_apt_repo_validates_with_its_options(self):
+        repo = "https://example.com/deb"
+        plan = _plan(action="enable-apt-repo", package_ids=(repo,), removed=())
+        request = {
+            "version": 1,
+            "action": "enable-apt-repo",
+            "nonce": _nonce(),
+            "options": {"repo_url": repo, "keyring_url": repo + "/key.asc"},
+            "plan": {
+                "action": plan.action,
+                "package_ids": plan.package_ids,
+                "removed_preview": plan.removed_preview,
+                "text": "",
+                "plan_hash": plan.plan_hash,
+            },
+            "plan_hash": plan.plan_hash,
+        }
+        normalized = validate_request(request)
+        self.assertEqual(normalized["repo_url"], repo)
+        self.assertEqual(normalized["keyring_url"], repo + "/key.asc")
+
+    def test_enable_apt_repo_refuses_a_non_https_url(self):
+        for url in ("http://example.com/deb", "ftp://example.com/deb",
+                    "https://example.com/deb evil", "https://exa mple.com"):
+            with self.subTest(url=url):
+                plan = _plan(action="enable-apt-repo", package_ids=(url,),
+                             removed=())
+                request = {
+                    "version": 1,
+                    "action": "enable-apt-repo",
+                    "nonce": _nonce(),
+                    "options": {"repo_url": url},
+                    "plan": {
+                        "action": plan.action,
+                        "package_ids": plan.package_ids,
+                        "removed_preview": plan.removed_preview,
+                        "text": "",
+                        "plan_hash": plan.plan_hash,
+                    },
+                    "plan_hash": plan.plan_hash,
+                }
+                with self.assertRaises(RequestError):
+                    validate_request(request)
+
+    def test_enable_apt_repo_refuses_a_newline_injection(self):
+        repo = "https://example.com/deb\nOptions foo=bar"
+        plan = _plan(action="enable-apt-repo", package_ids=(repo,), removed=())
+        request = {
+            "version": 1,
+            "action": "enable-apt-repo",
+            "nonce": _nonce(),
+            "options": {"repo_url": repo},
+            "plan": {
+                "action": plan.action,
+                "package_ids": plan.package_ids,
+                "removed_preview": plan.removed_preview,
+                "text": "",
+                "plan_hash": plan.plan_hash,
+            },
+            "plan_hash": plan.plan_hash,
+        }
+        with self.assertRaises(RequestError):
+            validate_request(request)
+
+    def test_enable_apt_repo_plan_must_name_the_same_url(self):
+        repo = "https://example.com/deb"
+        plan = _plan(action="enable-apt-repo",
+                     package_ids=("https://evil.example/x",), removed=())
+        request = {
+            "version": 1,
+            "action": "enable-apt-repo",
+            "nonce": _nonce(),
+            "options": {"repo_url": repo},
+            "plan": {
+                "action": plan.action,
+                "package_ids": plan.package_ids,
+                "removed_preview": plan.removed_preview,
+                "text": "",
+                "plan_hash": plan.plan_hash,
+            },
+            "plan_hash": plan.plan_hash,
+        }
+        with self.assertRaises(RequestError) as caught:
+            validate_request(request)
+        self.assertIn("repository", str(caught.exception))
+
+    def test_unknown_options_are_still_refused_everywhere(self):
+        request = _request()
+        request["options"] = {"surprise": True}
+        with self.assertRaises(RequestError):
+            validate_request(request)
+
+    def test_options_are_not_accepted_for_actions_without_them(self):
+        request = _request()
+        request["options"] = {"skip_unreadable_backup": True}
+        with self.assertRaises(RequestError):
+            validate_request(request)
+
+    def test_purge_options_still_validate(self):
+        plan = _plan(action="purge", package_ids=("demo-pkg",),
+                     removed=("demo-pkg",))
+        request = _request_with_plan(
+            plan, action="purge-residual", purge=True,
+            options={"skip_unreadable_backup": True},
+        )
+        normalized = validate_request(request)
+        self.assertTrue(normalized["skip_unreadable_backup"])
+
+
+class _PurgeBackupFixture(unittest.TestCase):
+    """A root-owned backup tree in a temp directory, with the conffile
+    allowlist relaxed to the temp tree so the handler can run unprivileged."""
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.backup_root = self.root / "backups"
+        self.backup_root.mkdir()
+
+        root_patcher = patch(
+            "appector.residual.backup_root_dir", return_value=self.backup_root
+        )
+        root_patcher.start()
+        self.addCleanup(root_patcher.stop)
+
+        allow_patcher = patch(
+            "appector.residual._is_allowlisted_system_path",
+            side_effect=lambda path: Path(path).is_relative_to(self.root),
+        )
+        allow_patcher.start()
+        self.addCleanup(allow_patcher.stop)
+
+    def make_backup(self, name="20261220-1", packages=("demo-pkg",),
+                    status="complete", extra_files=()):
+        backup_dir = self.backup_root / name
+        (backup_dir / "files").mkdir(parents=True)
+        conffile = self.root / "etc" / "demo.conf"
+        conffile.parent.mkdir(parents=True, exist_ok=True)
+        conffile.write_text("live=changed\n", encoding="utf-8")
+        (backup_dir / "files" / "demo.conf").write_text(
+            "live=original\n", encoding="utf-8"
+        )
+        manifest = {
+            "status": status,
+            "packages": list(packages),
+            "files": [
+                {
+                    "path": str(conffile),
+                    "packages": list(packages),
+                    "backup": "files/demo.conf",
+                },
+                *extra_files,
+            ],
+        }
+        (backup_dir / "manifest.json").write_text(
+            json.dumps(manifest), encoding="utf-8"
+        )
+        return backup_dir, conffile
+
+
+class RestoreConffilesHandlerTests(_PurgeBackupFixture):
+    def test_the_handler_restores_from_the_named_backup(self):
+        backup_dir, conffile = self.make_backup()
+        result = helper.handle_restore_conffiles(
+            {"packages": ["demo-pkg"], "backup_dir": str(backup_dir)}, None
+        )
+        self.assertTrue(result["ok"], result["message"])
+        self.assertEqual(conffile.read_text(), "live=original\n")
+
+    def test_the_handler_falls_back_to_the_latest_backup(self):
+        backup_dir, conffile = self.make_backup()
+        with patch(
+            "appector.residual._find_latest_backup_with_packages",
+            return_value=backup_dir,
+        ):
+            result = helper.handle_restore_conffiles(
+                {"packages": ["demo-pkg"]}, None
+            )
+        self.assertTrue(result["ok"], result["message"])
+        self.assertEqual(conffile.read_text(), "live=original\n")
+
+    def test_no_backup_for_the_packages_is_reported(self):
+        with patch(
+            "appector.residual._find_latest_backup_with_packages",
+            return_value=None,
+        ):
+            result = helper.handle_restore_conffiles(
+                {"packages": ["demo-pkg"]}, None
+            )
+        self.assertFalse(result["ok"])
+        self.assertIn("No pre-purge backup", result["message"])
+
+    def test_an_incomplete_backup_is_refused(self):
+        backup_dir, conffile = self.make_backup(status="partial")
+        result = helper.handle_restore_conffiles(
+            {"packages": ["demo-pkg"], "backup_dir": str(backup_dir)}, None
+        )
+        self.assertFalse(result["ok"])
+        self.assertIn("incomplete", result["message"])
+        self.assertEqual(conffile.read_text(), "live=changed\n")
+
+    def test_a_traversal_backup_path_is_refused(self):
+        backup_dir, _conffile = self.make_backup()
+        manifest_path = backup_dir / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["files"][0]["backup"] = "../../etc/passwd"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+        result = helper.handle_restore_conffiles(
+            {"packages": ["demo-pkg"], "backup_dir": str(backup_dir)}, None
+        )
+        self.assertFalse(result["ok"])
+        self.assertIn("unsafe backup path", result["message"])
+
+    def test_a_backup_dir_outside_the_root_is_refused(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        result = helper.handle_restore_conffiles(
+            {"packages": ["demo-pkg"], "backup_dir": str(outside)}, None
+        )
+        self.assertFalse(result["ok"])
+        self.assertIn("must be under", result["message"])
+
+    def test_the_undo_handler_uses_the_latest_backup(self):
+        backup_dir, conffile = self.make_backup()
+        with patch(
+            "appector.residual._find_latest_backup_with_packages",
+            return_value=backup_dir,
+        ):
+            result = helper.handle_undo_last_operation(
+                {"packages": ["demo-pkg"]}, None
+            )
+        self.assertTrue(result["ok"], result["message"])
+        self.assertEqual(conffile.read_text(), "live=original\n")
+
+    def test_the_undo_handler_reports_a_missing_backup(self):
+        with patch(
+            "appector.residual._find_latest_backup_with_packages",
+            return_value=None,
+        ):
+            result = helper.handle_undo_last_operation(
+                {"packages": ["demo-pkg"]}, None
+            )
+        self.assertFalse(result["ok"])
+        self.assertIn("No previous backup", result["message"])
+
+
+class EnableAptRepoHandlerTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.sources = self.root / "sources.list.d"
+        self.keyrings = self.root / "keyrings"
+        for name, value in (
+            ("APT_SOURCES_DIR", self.sources),
+            ("APT_KEYRINGS_DIR", self.keyrings),
+        ):
+            patcher = patch.object(helper, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_a_repository_without_a_keyring_writes_one_source_line(self):
+        request = {
+            "action": "enable-apt-repo",
+            "repo_url": "https://example.com/deb",
+        }
+        result = helper.handle_enable_apt_repo(request, None)
+        self.assertTrue(result["ok"], result["message"])
+        line = (self.sources / "appector-extra.list").read_text()
+        self.assertEqual(line, "deb https://example.com/deb stable main\n")
+
+    def test_a_keyring_is_written_before_the_source_line(self):
+        request = {
+            "action": "enable-apt-repo",
+            "repo_url": "https://example.com/deb",
+            "keyring_url": "https://example.com/key.asc",
+        }
+        with patch(
+            "appector.helper._download_keyring",
+            return_value=(b"key-bytes", None),
+        ):
+            result = helper.handle_enable_apt_repo(request, None)
+        self.assertTrue(result["ok"], result["message"])
+        keyring = self.keyrings / "appector-https___example.com_deb.gpg"
+        self.assertTrue(keyring.is_file())
+        line = (self.sources / "appector-extra.list").read_text()
+        self.assertIn(f"[signed-by={keyring}]", line)
+        self.assertIn("https://example.com/deb", line)
+
+    def test_a_failed_keyring_download_writes_nothing(self):
+        request = {
+            "action": "enable-apt-repo",
+            "repo_url": "https://example.com/deb",
+            "keyring_url": "https://example.com/key.asc",
+        }
+        with patch(
+            "appector.helper._download_keyring",
+            return_value=(None, "download failed"),
+        ):
+            result = helper.handle_enable_apt_repo(request, None)
+        self.assertFalse(result["ok"])
+        self.assertFalse(self.sources.exists())
+
+    def test_the_handler_refuses_a_non_https_url(self):
+        request = {"action": "enable-apt-repo", "repo_url": "http://x/y"}
+        with self.assertRaises(helper.RequestError):
+            helper.handle_enable_apt_repo(request, None)
+
+    def test_the_handler_refuses_a_wrong_action(self):
+        request = {"action": "purge-residual", "repo_url": "https://x/y"}
+        with self.assertRaises(helper.RequestError):
+            helper.handle_enable_apt_repo(request, None)
+
+
+class Phase6ClientWrapperTests(unittest.TestCase):
+    """The client wrappers send what the helper validates."""
+
+    def test_restore_conffiles_sends_the_backup_dir(self):
+        plan = Plan(action="restore-conffiles", package_ids=["demo-pkg"])
+        with patch.object(helper_client, "run_helper") as run:
+            helper_client.restore_conffiles(
+                ["demo-pkg"], plan, backup_dir="/var/backups/appector/0/x"
+            )
+        kwargs = run.call_args.kwargs
+        self.assertEqual(run.call_args.args[0], "restore-conffiles")
+        self.assertEqual(kwargs["packages"], ["demo-pkg"])
+        self.assertIs(kwargs["plan"], plan)
+        self.assertEqual(kwargs["backup_dir"], "/var/backups/appector/0/x")
+
+    def test_undo_last_operation_sends_its_plan(self):
+        plan = Plan(action="undo-last-operation", package_ids=["demo-pkg"])
+        with patch.object(helper_client, "run_helper") as run:
+            helper_client.undo_last_operation(["demo-pkg"], plan)
+        self.assertEqual(run.call_args.args[0], "undo-last-operation")
+        self.assertEqual(run.call_args.kwargs["packages"], ["demo-pkg"])
+        self.assertIs(run.call_args.kwargs["plan"], plan)
+
+    def test_enable_apt_repo_binds_the_reviewed_url(self):
+        with patch.object(helper_client, "run_helper") as run:
+            helper_client.enable_apt_repo(
+                "https://example.com/deb", "https://example.com/key.asc"
+            )
+        kwargs = run.call_args.kwargs
+        self.assertEqual(run.call_args.args[0], "enable-apt-repo")
+        plan = kwargs["plan"]
+        self.assertEqual(plan.action, "enable-apt-repo")
+        self.assertEqual(plan.package_ids, ["https://example.com/deb"])
+        self.assertEqual(plan.removed_preview, [])
+        self.assertEqual(
+            kwargs["options"],
+            {"repo_url": "https://example.com/deb",
+             "keyring_url": "https://example.com/key.asc"},
+        )
+
+    def test_enable_apt_repo_omits_a_missing_keyring(self):
+        with patch.object(helper_client, "run_helper") as run:
+            helper_client.enable_apt_repo("https://example.com/deb")
+        self.assertEqual(
+            run.call_args.kwargs["options"], {"repo_url": "https://example.com/deb"}
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

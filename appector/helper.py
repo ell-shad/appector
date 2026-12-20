@@ -52,7 +52,6 @@ from .policy import (
     _parse_apt_simulation_removed_packages,
 )
 from . import residual
-from . import settings
 
 PROTOCOL_VERSION = 1
 
@@ -68,6 +67,23 @@ MAX_PACKAGES = {
     "snap-install": 100,
     "install-flatpak-system": 100,
 }
+
+# Per-action `options` surface (P1-A). An action absent from this map must
+# not send `options` at all.
+ALLOWED_OPTIONS = {
+    "purge-residual": frozenset({"skip_unreadable_backup"}),
+    # The repository URL and its keyring travel as options because the
+    # handler reads them back from the normalized request.
+    "enable-apt-repo": frozenset({"repo_url", "keyring_url"}),
+}
+
+# An APT source line is written verbatim into a root-owned file, so the URL
+# must be a plain HTTPS URL: no whitespace (a space would split the line),
+# no newline (it would inject a second source entry), no control characters.
+APT_SOURCE_URL_RE = re.compile(
+    r"^https://[A-Za-z0-9.\-]+(?::[0-9]+)?(?:/[A-Za-z0-9._~\-]*)*$"
+)
+KEYRING_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 ALLOWED_ACTIONS = {
     "install-deb",
@@ -110,7 +126,18 @@ MAX_OUTPUT_EVENTS = 100000
 # anything larger is a mistake or an attempt to exhaust the helper.
 MAX_REQUEST_BYTES = 1024 * 1024
 
+# A purge backup manifest is a handful of KB; anything much larger is
+# not something a conffile restore should read into memory.
+PURGE_MANIFEST_MAX_BYTES = 4 * 1024 * 1024
+
 HELPER_STAGING_ROOT = Path("/var/lib/appector/staging")
+
+# Where enable-apt-repo writes (root-owned). Module-level so tests can
+# point them at a temporary directory instead of the live system.
+APT_SOURCES_DIR = Path("/etc/apt/sources.list.d")
+APT_KEYRINGS_DIR = Path("/etc/apt/keyrings")
+APT_REPO_FILE_NAME = "appector-extra.list"
+KEYRING_MAX_BYTES = 1024 * 1024
 
 
 class RequestError(Exception):
@@ -160,7 +187,8 @@ def validate_request(request):
     _require(isinstance(request, dict), "Request must be a JSON object.")
 
     allowed_keys = {"version", "action", "nonce", "packages", "purge",
-                    "plan", "plan_hash", "files", "installation", "options"}
+                    "plan", "plan_hash", "files", "installation", "options",
+                    "backup_dir"}
     unknown = set(request) - allowed_keys
     _require(not unknown, f"Unknown request fields: {', '.join(sorted(unknown))}.")
 
@@ -222,7 +250,13 @@ def validate_request(request):
 
     if action in {"remove-apt", "purge-residual", "apt-autoremove",
                   "apt-upgrade", "install-deb", "apt-install",
-                  "snap-install", "install-flatpak-system"}:
+                  "snap-install", "install-flatpak-system",
+                  # Roadmap Phase 6: the three restore/undo/repo actions are
+                  # plan-bound like every other mutation (ADR-0003). They
+                  # must be parsed here or the per-action plan checks below
+                  # raise KeyError instead of a clean RequestError.
+                  "restore-conffiles", "undo-last-operation",
+                  "enable-apt-repo"}:
         # The plan binds execution to the previewed transaction (S4).
         plan_payload = request.get("plan")
         _require(isinstance(plan_payload, dict), "A confirmed plan is required.")
@@ -386,21 +420,23 @@ def validate_request(request):
     # rejected instead of silently ignored, and every value's type is
     # checked — a truthy string must never flip a behavioural switch.
     options = request.get("options")
-    if action != "purge-residual":
+    if options is None:
+        options = {}
+    _require(isinstance(options, dict), "Field 'options' must be a JSON object.")
+    allowed_options = ALLOWED_OPTIONS.get(action, frozenset())
+    if not allowed_options:
         _require(
-            options is None or options == {},
+            options == {},
             "Field 'options' is not accepted for this action.",
         )
-
-    if action == "purge-residual":
-        if options is None:
-            options = {}
-        _require(isinstance(options, dict), "Field 'options' must be a JSON object.")
-        unknown_options = set(options) - {"skip_unreadable_backup"}
+    else:
+        unknown_options = set(options) - set(allowed_options)
         _require(
             not unknown_options,
             f"Unknown options: {', '.join(sorted(unknown_options))}.",
         )
+
+    if action == "purge-residual":
         skip = options.get("skip_unreadable_backup", False)
         _require(
             type(skip) is bool,
@@ -434,6 +470,12 @@ def validate_request(request):
             not normalized["plan"].removed_preview,
             "A restore plan must not preview any removals.",
         )
+        # The plan must name exactly the packages being restored, so a
+        # reviewed plan cannot be replayed against a different set.
+        _require(
+            sorted(normalized["plan"].package_ids) == sorted(packages),
+            "Plan packages do not match the packages being restored.",
+        )
         # The backup directory is optional: when absent, restore from the
         # most recent matching backup.
         backup_dir = request.get("backup_dir")
@@ -464,6 +506,49 @@ def validate_request(request):
         _require(
             not normalized["plan"].removed_preview,
             "An undo plan must not preview any removals.",
+        )
+        _require(
+            sorted(normalized["plan"].package_ids) == sorted(packages),
+            "Plan packages do not match the packages being restored.",
+        )
+
+    if action == "enable-apt-repo":
+        # Roadmap Phase 6, item 6.4f: enable an APT repository. The plan
+        # binds the reviewed URL to the URL that is written, so the
+        # previewed repository is the one root configures.
+        repo_url = options.get("repo_url")
+        _require(
+            isinstance(repo_url, str)
+            # 512 matches the plan's per-package string cap, so a URL that
+            # validates here also survives plan parsing.
+            and len(repo_url) <= 512
+            and APT_SOURCE_URL_RE.match(repo_url),
+            f"Repo URL must be an HTTPS URL without whitespace: {repo_url!r}",
+        )
+        normalized["repo_url"] = repo_url
+
+        keyring_url = options.get("keyring_url")
+        if keyring_url is not None:
+            _require(
+                isinstance(keyring_url, str)
+                and len(keyring_url) <= 512
+                and APT_SOURCE_URL_RE.match(keyring_url),
+                f"Keyring URL must be an HTTPS URL without whitespace: "
+                f"{keyring_url!r}",
+            )
+            normalized["keyring_url"] = keyring_url
+
+        _require(
+            normalized["plan"].action == "enable-apt-repo",
+            "Plan action does not match a repository enable.",
+        )
+        _require(
+            not normalized["plan"].removed_preview,
+            "A repository plan must not preview any removals.",
+        )
+        _require(
+            normalized["plan"].package_ids == [repo_url],
+            "Plan package does not match the requested repository.",
         )
 
     return normalized
@@ -1122,21 +1207,190 @@ def handle_purge_residual(request, stream):
     }
 
 
+def _atomic_write(path, payload, mode=0o644):
+    """Write *payload* to *path* via a same-directory temp file + rename.
+
+    A crash or a failed download must never leave a half-written file in a
+    root-owned configuration directory.
+    """
+    path = Path(path)
+    if isinstance(payload, str):
+        payload = payload.encode("utf-8")
+    descriptor, temp_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_name, mode)
+        os.replace(temp_name, path)
+    except OSError:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _resolve_purge_backup(backup_dir_name):
+    """Resolve a purge-backup directory to a root-owned backup dir.
+
+    Returns ``(backup_dir, error_message)``. The directory must live under
+    the root-owned backup root (S-2), which also rejects ``..`` traversal
+    out of ``/var/backups/appector``.
+    """
+    root = residual.backup_root_dir().resolve()
+    candidate = Path(str(backup_dir_name))
+    try:
+        resolved = candidate.resolve()
+    except OSError as error:
+        return None, f"Backup directory is unreadable: {error}"
+    if resolved == root or not resolved.is_relative_to(root):
+        return None, (
+            f"Backup directory must be under {root}; refusing {candidate}."
+        )
+    return resolved, None
+
+
+def _safe_backup_file(backup_dir, rel_path):
+    """Join a manifest-relative backup file onto *backup_dir*.
+
+    Returns ``None`` for absolute paths and for anything that resolves
+    outside the backup directory: an untrusted manifest must not be able
+    to point root at an arbitrary file.
+    """
+    if not isinstance(rel_path, str) or not rel_path:
+        return None
+    if rel_path.startswith(("/", "\\")):
+        return None
+    parts = rel_path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    try:
+        resolved = (backup_dir / rel_path).resolve()
+    except OSError:
+        return None
+    if not resolved.is_relative_to(backup_dir):
+        return None
+    return resolved
+
+
+def _restore_conffiles_from_backup(backup_dir, packages):
+    """Restore conffiles for *packages* from one pre-purge backup.
+
+    Shared by ``restore-conffiles`` and ``undo-last-operation``: the two
+    actions differ only in how the backup directory is chosen. Writes go
+    only into allowlisted system paths (S-2), and only from files that are
+    inside *backup_dir*.
+    """
+    manifest_path = backup_dir / "manifest.json"
+    try:
+        if manifest_path.stat().st_size > PURGE_MANIFEST_MAX_BYTES:
+            return {
+                "ok": False,
+                "message": "Backup manifest is too large to trust; "
+                           "nothing restored.",
+            }
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        return {
+            "ok": False,
+            "message": f"Backup manifest is unreadable: {error}",
+        }
+
+    if manifest.get("status") != "complete":
+        return {
+            "ok": False,
+            "message": (
+                f"Backup at {backup_dir} is incomplete "
+                f"(status={manifest.get('status')!r}). Nothing restored."
+            ),
+        }
+
+    backed_up_packages = set(manifest.get("packages", []))
+
+    restored = 0
+    skipped = []
+    errors = []
+
+    for package_id in packages:
+        if package_id not in backed_up_packages:
+            skipped.append(package_id)
+            continue
+
+        package_records = [
+            record
+            for record in manifest.get("files", [])
+            if package_id in record.get("packages", [])
+        ]
+        if not package_records:
+            skipped.append(package_id)
+            continue
+
+        for record in package_records:
+            source_value = record.get("path", "")
+            if not source_value:
+                continue
+
+            source_path = Path(source_value)
+
+            # Only restore to allowlisted system paths (S-2).
+            if not residual._is_allowlisted_system_path(source_path):
+                skipped.append(f"{package_id}: {source_value} not restorable")
+                continue
+
+            backup_file = _safe_backup_file(backup_dir, record.get("backup", ""))
+            if backup_file is None:
+                errors.append(
+                    f"{package_id}: {source_value} has an unsafe backup path"
+                )
+                continue
+            if not backup_file.is_file():
+                errors.append(
+                    f"{package_id}: {source_value} backup file "
+                    f"missing at {record.get('backup', '')}"
+                )
+                continue
+
+            try:
+                source_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(str(backup_file), str(source_path))
+                restored += 1
+            except OSError as error:
+                errors.append(f"{package_id}: {source_value}: {error}")
+
+    message_parts = []
+    if restored:
+        message_parts.append(f"Restored {restored} conffile(s).")
+    if skipped:
+        message_parts.append(f"Skipped {len(skipped)} (no backup or missing).")
+    if errors:
+        message_parts.append(f"Errors: {'; '.join(errors[:3])}.")
+
+    message = " ".join(message_parts) if message_parts else "Nothing to restore."
+
+    return {"ok": bool(restored) and not errors, "message": message}
+
+
 def handle_restore_conffiles(request, stream):
     """Restore conffiles from a pre-purge backup (roadmap Phase 6, 6.4e).
 
     Plan-bound like every mutation: the caller must present a confirmed
     plan whose package set matches the packages being restored. Only
     packages whose backup record still exists are restored; packages whose
-    backup was discarded (e.g. reinstalled during backup) are skipped.
-    Runs as root via pkexec, so conffile paths under /etc/ can be written.
-    Only paths under allowlisted system directories are written (S-2).
+    backup was discarded are skipped. Runs as root via pkexec, so conffile
+    paths under /etc/ can be written — only into allowlisted system
+    directories (S-2), and only from inside a root-owned backup directory.
     """
     packages = request["packages"]
 
     backup_dir_name = request.get("backup_dir")
     if backup_dir_name:
-        backup_dir = Path(backup_dir_name)
+        backup_dir, error = _resolve_purge_backup(backup_dir_name)
+        if backup_dir is None:
+            return {"ok": False, "message": error}
     else:
         backup_dir = residual._find_latest_backup_with_packages(packages)
         if backup_dir is None:
@@ -1149,200 +1403,37 @@ def handle_restore_conffiles(request, stream):
                 ),
             }
 
-    manifest_path = backup_dir / "manifest.json"
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        return {
-            "ok": False,
-            "message": f"Backup manifest is unreadable: {error}",
-        }
-
-    if manifest.get("status") != "complete":
-        return {
-            "ok": False,
-            "message": (
-                f"Backup at {backup_dir} is incomplete "
-                f"(status={manifest.get('status')!r}). Nothing restored."
-            ),
-        }
-
-    # Build a set of package IDs backed up in this manifest.
-    backed_up_packages = set(manifest.get("packages", []))
-
-    restored = 0
-    skipped = []
-    errors = []
-
-    for package_id in packages:
-        if package_id not in backed_up_packages:
-            skipped.append(package_id)
-            continue
-
-        # Find the conffile records for this package in the manifest.
-        package_records = [
-            r
-            for r in manifest.get("files", [])
-            if package_id in r.get("packages", [])
-        ]
-
-        if not package_records:
-            skipped.append(package_id)
-            continue
-
-        for record in package_records:
-            source_value = record.get("path", "")
-            if not source_value:
-                continue
-
-            source_path = Path(source_value)
-
-            # Only restore to allowlisted system paths (S-2).
-            if not residual._is_allowlisted_system_path(source_path):
-                skipped.append(f"{package_id}: {source_value} not restorable")
-                continue
-
-            # Find the backup file copy.
-            rel_path = record.get("backup", "")
-            if not rel_path:
-                errors.append(
-                    f"{package_id}: {source_value} has no backup path"
-                )
-                continue
-
-            backup_file = backup_dir / rel_path
-            if not backup_file.is_file():
-                errors.append(
-                    f"{package_id}: {source_value} backup file "
-                    f"missing at {rel_path}"
-                )
-                continue
-
-            # Copy the backed-up conffile to the system path.
-            try:
-                # Ensure parent directory exists.
-                source_path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(str(backup_file), str(source_path))
-                restored += 1
-            except OSError as error:
-                errors.append(f"{package_id}: {source_value}: {error}")
-
-    message_parts = []
-    if restored:
-        message_parts.append(f"Restored {restored} conffile(s).")
-    if skipped:
-        message_parts.append(f"Skipped {len(skipped)} (no backup or missing).")
-    if errors:
-        message_parts.append(f"Errors: {'; '.join(errors[:3])}.")
-
-    message = " ".join(message_parts) if message_parts else "Nothing to restore."
-
-    return {"ok": bool(restored) and not errors, "message": message}
+    return _restore_conffiles_from_backup(backup_dir, packages)
 
 
 def handle_undo_last_operation(request, stream):
-    """Undo last destructive operation (roadmap Phase 6, item 6.4g).
+    """Undo the last destructive operation (roadmap Phase 6, 6.4g).
 
-    Reads the last pre-purge backup (from settings undo_backup_dir) and
-    restores the conffiles that were backed up. This is best-effort: if a
-    package was reinstalled since the backup, its conffiles may already be
-    present and won't be re-restored. Runs as root via pkexec so it can
-    write to root-owned conffile paths under allowlisted directories.
+    Restores the conffiles of *packages* from the most recent pre-purge
+    backup that contains them — the backup the purge itself wrote — which
+    is what "undo" means for a conffile purge. The backup is resolved
+    root-side from the root-owned backup root, so no user-writable setting
+    decides where root reads from (S-2). Best-effort: a conffile outside
+    the allowlist, or a backup already pruned by retention, is reported as
+    skipped instead of failing the operation.
     """
-    backup_dir_name = settings.current().get("undo_backup_dir")
-    if not backup_dir_name:
-        return {
-            "ok": False,
-            "message": "No previous backup available to undo. Nothing to do.",
-        }
+    packages = request["packages"]
 
-    backup_dir = Path(backup_dir_name)
-    manifest_path = backup_dir / "manifest.json"
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        return {
-            "ok": False,
-            "message": f"Backup manifest is unreadable: {error}",
-        }
-
-    if manifest.get("status") != "complete":
+    backup_dir = residual._find_latest_backup_with_packages(packages)
+    if backup_dir is None:
         return {
             "ok": False,
             "message": (
-                f"Backup at {backup_dir} is incomplete "
-                f"(status={manifest.get('status')!r}). Nothing restored."
+                "No previous backup available to undo for package(s): "
+                + ", ".join(packages)
+                + "\nNothing to do."
             ),
         }
+    backup_dir, error = _resolve_purge_backup(backup_dir)
+    if backup_dir is None:
+        return {"ok": False, "message": error}
 
-    backed_up_packages = set(manifest.get("packages", []))
-    if not backed_up_packages:
-        return {
-            "ok": True,
-            "message": "Backup contains no packages. Nothing to restore.",
-        }
-
-    restored = 0
-    skipped = []
-    errors = []
-
-    for package_id in backed_up_packages:
-        package_records = [
-            r
-            for r in manifest.get("files", [])
-            if package_id in r.get("packages", [])
-        ]
-
-        if not package_records:
-            skipped.append(package_id)
-            continue
-
-        for record in package_records:
-            source_value = record.get("path", "")
-            if not source_value:
-                continue
-
-            source_path = Path(source_value)
-
-            # Only restore to allowlisted system paths (S-2).
-            if not residual._is_allowlisted_system_path(source_path):
-                skipped.append(f"{package_id}: {source_value} not restorable")
-                continue
-
-            rel_path = record.get("backup", "")
-            if not rel_path:
-                errors.append(
-                    f"{package_id}: {source_value} has no backup path"
-                )
-                continue
-
-            backup_file = backup_dir / rel_path
-            if not backup_file.is_file():
-                errors.append(
-                    f"{package_id}: {source_value} backup file "
-                    f"missing at {rel_path}"
-                )
-                continue
-
-            try:
-                source_path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(str(backup_file), str(source_path))
-                restored += 1
-            except OSError as error:
-                errors.append(f"{package_id}: {source_value}: {error}")
-
-    message_parts = []
-    if restored:
-        message_parts.append(f"Restored {restored} conffile(s).")
-    if skipped:
-        message_parts.append(f"Skipped {len(skipped)} (no backup or missing).")
-    if errors:
-        message_parts.append(f"Errors: {'; '.join(errors[:3])}.")
-
-    message = " ".join(message_parts) if message_parts else "Nothing to restore."
-
-    return {"ok": bool(restored) and not errors, "message": message}
-
+    return _restore_conffiles_from_backup(backup_dir, packages)
 
 def handle_remove_snap(request, stream):
     snap = shutil.which("snap")
@@ -1632,60 +1723,124 @@ def handle_flatpak_update_system(request, stream):
     }
 
 
+def _keyring_file_name(repo_url):
+    """Deterministic, filesystem-safe name for a repository's keyring."""
+    stem = re.sub(r"[^A-Za-z0-9._-]", "_", repo_url)[:80].strip("._-")
+    return f"appector-{stem or 'repo'}.gpg"
+
+
+def _download_keyring(keyring_url):
+    """Fetch a signing key over HTTPS, bounded in size and redirects.
+
+    Returns ``(bytes, None)`` or ``(None, message)``. The key is only
+    accepted as a keyring candidate here; the source line that references
+    it is written afterwards, so a failed download leaves the previous
+    configuration untouched.
+    """
+    _require(
+        APT_SOURCE_URL_RE.match(keyring_url),
+        f"Keyring URL must be an HTTPS URL without whitespace: "
+        f"{keyring_url!r}",
+    )
+    try:
+        result = subprocess.run(
+            [
+                "curl",
+                "--proto", "=https",
+                "--proto-redir", "=https",
+                "--max-redirs", "5",
+                "--tlsv1.2",
+                "--silent",
+                "--show-error",
+                "--location",
+                "--max-time", "30",
+                "--", keyring_url,
+            ],
+            capture_output=True,
+            timeout=45,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return None, f"Failed to download keyring from {keyring_url}: {error}"
+    if result.returncode != 0:
+        detail = (result.stderr or b"").decode("utf-8", "replace").strip()
+        return None, (
+            f"Failed to download keyring from {keyring_url}"
+            + (f": {detail}" if detail else "")
+        )
+    payload = result.stdout
+    if not payload:
+        return None, f"Keyring download from {keyring_url} was empty."
+    if len(payload) > KEYRING_MAX_BYTES:
+        return None, (
+            f"Keyring from {keyring_url} is too large "
+            f"({len(payload)} bytes)."
+        )
+    return payload, None
+
+
 def handle_enable_apt_repo(request, stream):
     """Enable an APT repository (roadmap Phase 6, item 6.4f).
 
-    Adds an APT source entry to /etc/apt/sources.list.d/ and imports its
-    signing key. Plan-bound like every mutation: the caller must present a
-    confirmed plan. Runs as root via pkexec so it can write to /etc/apt/.
-    Only HTTPS URLs are allowed; redirects are followed only to GitHub
-    asset hosts.
+    Writes one ``sources.list.d`` entry and, when a keyring URL was
+    reviewed, its signing key — plan-bound like every mutation, so the
+    repository that runs is the repository the plan named. Runs as root
+    via pkexec. The URL is re-validated here (it becomes part of a
+    root-owned apt configuration, so whitespace and newlines are refused),
+    the keyring is downloaded before anything is written, and both files
+    are written atomically. A single repository is supported: enabling
+    another overwrites ``appector-extra.list``.
     """
-    action = request.get("action")
     _require(
-        action == "enable-apt-repo",
-        f"Unexpected action: {action!r}",
+        request.get("action") == "enable-apt-repo",
+        f"Unexpected action: {request.get('action')!r}",
     )
+
     repo_url = request.get("repo_url")
     _require(
-        isinstance(repo_url, str) and repo_url.startswith("https://"),
-        f"Repo URL must be HTTPS: {repo_url!r}",
+        isinstance(repo_url, str) and APT_SOURCE_URL_RE.match(repo_url),
+        f"Repo URL must be an HTTPS URL without whitespace: {repo_url!r}",
     )
+
     keyring_url = request.get("keyring_url")
+    keyring_path = None
     if keyring_url is not None:
         _require(
-            isinstance(keyring_url, str)
-            and keyring_url.startswith("https://"),
-            f"Keyring URL must be HTTPS: {keyring_url!r}",
+            isinstance(keyring_url, str) and APT_SOURCE_URL_RE.match(keyring_url),
+            f"Keyring URL must be an HTTPS URL without whitespace: "
+            f"{keyring_url!r}",
         )
+        keyring_path = APT_KEYRINGS_DIR / _keyring_file_name(repo_url)
 
-    # Write the sources.list.d entry.
-    sources_dir = Path("/etc/apt/sources.list.d")
-    sources_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
-    repo_file = sources_dir / "appector-extra.list"
-    repo_line = f"deb {repo_url} stable main\n"
-    repo_file.write_text(repo_line, encoding="utf-8")
+    keyring_payload = None
+    if keyring_path is not None:
+        keyring_payload, error = _download_keyring(keyring_url)
+        if error is not None:
+            return {"ok": False, "message": error}
 
-    # Import the signing key if provided.
-    if keyring_url:
-        import subprocess
+    try:
+        if keyring_payload is not None:
+            APT_KEYRINGS_DIR.mkdir(parents=True, exist_ok=True, mode=0o755)
+            _atomic_write(
+                keyring_path, keyring_payload, mode=0o644
+            )
 
-        keyring_path = Path("/etc/apt/keyrings") / f"appector-{repo_url.split('/')[-2]}.gpg"
-        keyring_path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-        key_result = subprocess.run(
-            ["curl", "-sSL", keyring_url],
-            capture_output=True,
-            timeout=30,
+        signed_by = (
+            f"[signed-by={keyring_path}] " if keyring_path is not None else ""
         )
-        if key_result.returncode != 0:
-            return {
-                "ok": False,
-                "message": f"Failed to download keyring from {keyring_url}",
-            }
-        keyring_path.write_bytes(key_result.stdout)
-        os.chmod(keyring_path, 0o644)
+        repo_line = f"deb {signed_by}{repo_url} stable main\n"
+        APT_SOURCES_DIR.mkdir(parents=True, exist_ok=True, mode=0o755)
+        _atomic_write(
+            APT_SOURCES_DIR / APT_REPO_FILE_NAME,
+            repo_line.encode("utf-8"),
+            mode=0o644,
+        )
+    except OSError as error:
+        return {"ok": False, "message": f"Could not write repository: {error}"}
 
-    return {"ok": True, "message": f"APT repository {repo_url} enabled."}
+    message = f"APT repository {repo_url} enabled."
+    if keyring_path is not None:
+        message += f" Signing key installed at {keyring_path}."
+    return {"ok": True, "message": message}
 
 
 HANDLERS = {

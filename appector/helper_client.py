@@ -216,6 +216,7 @@ def run_helper(
     purge: bool = False,
     files: list[dict] | None = None,
     installation: str | None = None,
+    backup_dir: str | None = None,
     options: dict | None = None,
     output_callback: Callable[[str], None] | None = None,
     cancel: threading.Event | None = None,
@@ -247,6 +248,8 @@ def run_helper(
         request["files"] = files
     if installation is not None:
         request["installation"] = installation
+    if backup_dir is not None:
+        request["backup_dir"] = backup_dir
     if options:
         request["options"] = options
 
@@ -612,24 +615,53 @@ def install_flatpak_system(
     )
 
 
-def restore_conffiles(packages, plan, backup_dir=None) -> HelperResult:
-    """Restore conffiles from a pre-purge backup as root (roadmap Phase 6, item 6.4e)."""
+def restore_conffiles(
+    packages, plan, backup_dir=None, output_callback=None, cancel=None
+) -> HelperResult:
+    """Restore conffiles from a pre-purge backup as root (roadmap Phase 6, item 6.4e).
+
+    ``backup_dir`` is optional: without it the helper restores from the
+    newest root-owned backup that contains *packages*.
+    """
     return run_helper(
         "restore-conffiles", packages=packages, plan=plan,
         backup_dir=backup_dir,
-        output_callback=None, cancel=None,
+        output_callback=output_callback, cancel=cancel,
     )
 
 
-def enable_apt_repo(repo_url, keyring_url=None) -> HelperResult:
-    """Enable an APT repository as root (roadmap Phase 6, item 6.4f)."""
+def undo_last_operation(packages, plan, output_callback=None, cancel=None) -> HelperResult:
+    """Undo the last destructive operation (roadmap Phase 6, item 6.4g).
+
+    The helper resolves the newest pre-purge backup root-side, so the
+    location is never taken from user-writable state.
+    """
+    return run_helper(
+        "undo-last-operation", packages=packages, plan=plan,
+        output_callback=output_callback, cancel=cancel,
+    )
+
+
+def enable_apt_repo(repo_url, keyring_url=None, output_callback=None, cancel=None) -> HelperResult:
+    """Enable an APT repository as root (roadmap Phase 6, item 6.4f).
+
+    The plan binds the reviewed repository: the helper refuses a plan
+    whose package set is not exactly this URL, so what the caller
+    reviewed is what root writes.
+    """
+    options = {"repo_url": repo_url}
+    if keyring_url is not None:
+        options["keyring_url"] = keyring_url
+    plan = Plan(
+        action="enable-apt-repo",
+        package_ids=[repo_url],
+        removed_preview=[],
+        text=f"Enable APT repository {repo_url}",
+    )
     return run_helper(
         "enable-apt-repo",
-        packages=[],
-        plan=None,
-        options={
-            "repo_url": repo_url,
-            "keyring_url": keyring_url,
-        },
-        output_callback=None, cancel=None,
+        plan=plan,
+        options=options,
+        output_callback=output_callback,
+        cancel=cancel,
     )
