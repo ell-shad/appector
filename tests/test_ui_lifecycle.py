@@ -2570,6 +2570,20 @@ class AboutDialogAndMenuTests(_MainWindowHarness, unittest.TestCase):
             child = child.get_next_sibling()
         return None
 
+    @classmethod
+    def _find_buttons_by_action(cls, root, actions):
+        found = []
+        if (
+            isinstance(root, Gtk.Button)
+            and root.get_action_name() in actions
+        ):
+            found.append(root)
+        child = root.get_first_child()
+        while child is not None:
+            found.extend(cls._find_buttons_by_action(child, actions))
+            child = child.get_next_sibling()
+        return found
+
     def test_the_menu_no_longer_offers_the_appector_update_check(self):
         labels = self._menu_labels(
             self.window.primary_menu_btn.get_menu_model()
@@ -2597,10 +2611,19 @@ class AboutDialogAndMenuTests(_MainWindowHarness, unittest.TestCase):
                 dialog, "Check for Appector updates…"
             )
             self.assertIsNotNone(button, "no update check in the About dialog")
-            # Adw.Dialog has no built-in chrome; About provides its own
-            # close affordance like the Settings dialog does.
-            self.assertIsNotNone(
-                self._find_by_icon(dialog, "window-close-symbolic")
+            # Adw.HeaderBar supplies the dialog title; libadwaita adds
+            # the one close control itself (sheet.close in the floating
+            # sheet / window.close in a borderless window). Adding our
+            # own beside it showed two close buttons.
+            close_controls = self._find_buttons_by_action(
+                dialog, ("window.close", "sheet.close")
+            )
+            self.assertEqual(
+                len(close_controls), 1, "expected one framework close control"
+            )
+            self.assertIsNone(
+                self._find_by_icon(dialog, "window-close-symbolic"),
+                "dialog must not carry a hand-built close button",
             )
 
             with patch.object(dialog, "close") as close:
@@ -2613,9 +2636,8 @@ class AboutDialogAndMenuTests(_MainWindowHarness, unittest.TestCase):
 
     @classmethod
     def _find_injected_back_button(cls, root):
-        # Adw.HeaderBar injects its own back/close button (an internal
-        # AdwBackButton) unless show-back-button is turned off; the
-        # dialogs suppress it so exactly one close button shows.
+        # Adw.HeaderBar can inject its own back button (an internal
+        # AdwBackButton) unless show-back-button is turned off.
         if type(root).__name__ == "AdwBackButton":
             return root
         child = root.get_first_child()
@@ -2628,10 +2650,7 @@ class AboutDialogAndMenuTests(_MainWindowHarness, unittest.TestCase):
 
     def test_the_about_dialog_suppresses_the_injected_back_button(self):
         dialog = self.window.dialogs.show_about_dialog()
-        self.assertIsNone(
-            self._find_injected_back_button(dialog),
-            "Adw.HeaderBar's injected back button duplicates the close button",
-        )
+        self.assertIsNone(self._find_injected_back_button(dialog))
 
 
 @unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")

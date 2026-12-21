@@ -18,7 +18,6 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gtk
 
 from ... import __version__
-from ..a11y import _set_accessible_label
 from ..shortcuts import (
     SHORTCUT_ACCELERATORS,
     SHORTCUT_GROUPS,
@@ -169,20 +168,12 @@ class DialogsController:
         dialog = Adw.Dialog(title="About Appector")
         dialog.set_content_width(460)
 
-        # Adw.Dialog has no built-in chrome: the header carries the
-        # title and the only close affordance (Escape also works).
-        # Adw.HeaderBar's own injected back button is suppressed so the
-        # dialog shows exactly one close button.
+        # Adw.Dialog has no built-in chrome: Adw.HeaderBar displays the
+        # dialog title, and libadwaita adds the close control itself when
+        # the dialog is presented (floating sheet close button or window
+        # controls). Adding one here as well duplicated it.
         header = Adw.HeaderBar()
         header.set_show_back_button(False)
-        title_widget = Gtk.Label(label="About Appector")
-        title_widget.add_css_class("title")
-        header.set_title_widget(title_widget)
-        close_button = Gtk.Button(icon_name="window-close-symbolic")
-        close_button.set_tooltip_text("Close")
-        _set_accessible_label(close_button, "Close")
-        close_button.connect("clicked", lambda *_button: dialog.close())
-        header.pack_end(close_button)
 
         content = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL, spacing=8

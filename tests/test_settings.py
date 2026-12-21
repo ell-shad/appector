@@ -277,16 +277,19 @@ class SettingsDialogTests(unittest.TestCase):
         # Populating from the store must not write it back or notify.
         self.on_change.assert_not_called()
 
-    def test_the_dialog_has_a_header_with_a_title_and_a_close_button(self):
+    def test_the_dialog_has_a_header_title_and_one_close_control(self):
         # Adw.Dialog ships no chrome: without the header the dialog had
         # no visible title and no way to close it but the Escape key.
-        # The chrome is built on present(), so present first (no parent
-        # needed — the dialog is its own toplevel until attached).
+        # Adw.HeaderBar supplies the title, and libadwaita adds the one
+        # close control itself when presented (window.close in a
+        # borderless window or sheet.close in a floating sheet). A
+        # hand-built close button next to it duplicated the button.
         dialog = self._dialog()
         dialog.present()
 
         titles = []
-        close_buttons = []
+        close_actions = []
+        custom_close_buttons = []
         injected_backs = []
 
         def walk(widget):
@@ -295,13 +298,13 @@ class SettingsDialogTests(unittest.TestCase):
                 and widget.get_text() == "Settings"
             ):
                 titles.append(widget)
-            if (
-                isinstance(widget, Gtk.Button)
-                and widget.get_icon_name() == "window-close-symbolic"
-            ):
-                close_buttons.append(widget)
-            # Adw.HeaderBar injects its own back/close button unless
-            # show-back-button is off — it would duplicate ours.
+            if isinstance(widget, Gtk.Button):
+                if widget.get_action_name() in ("window.close", "sheet.close"):
+                    close_actions.append(widget)
+                if widget.get_icon_name() == "window-close-symbolic":
+                    custom_close_buttons.append(widget)
+            # Adw.HeaderBar can inject its own back button unless
+            # show-back-button is off.
             if type(widget).__name__ == "AdwBackButton":
                 injected_backs.append(widget)
             child = widget.get_first_child()
@@ -312,14 +315,15 @@ class SettingsDialogTests(unittest.TestCase):
         walk(dialog)
 
         self.assertTrue(titles, "no visible Settings title")
-        self.assertEqual(len(close_buttons), 1, "expected one close button")
         self.assertEqual(
-            injected_backs, [], "injected back button duplicates the close"
+            len(close_actions), 1, "expected one framework close control"
         )
-
-        with patch.object(dialog, "close") as close:
-            close_buttons[0].emit("clicked")
-        close.assert_called_once_with()
+        self.assertEqual(
+            custom_close_buttons,
+            [],
+            "dialog must not add its own close button next to the framework one",
+        )
+        self.assertEqual(injected_backs, [])
 
     def test_the_dialog_reflects_stored_values(self):
         settings.update(

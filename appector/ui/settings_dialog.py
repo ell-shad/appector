@@ -22,7 +22,6 @@ from datetime import datetime
 from gi.repository import Adw, Gtk
 
 from .. import settings as settings_store
-from .a11y import _set_accessible_label
 
 # Label + hours for the interval combo. Daily and Weekly only (roadmap §3);
 # the value, not the index, is what gets stored.
@@ -115,20 +114,13 @@ class SettingsDialog(Adw.Dialog):
 
         # Adw.Dialog ships no chrome of its own: without a header bar the
         # dialog showed neither its title nor any way to close it except
-        # the Escape key. Add both, the way Adw.PreferencesDialog does.
-        # Adw.HeaderBar would inject its own back/close button next to
-        # ours (show-back-button defaults to True), so turn that off —
-        # one clear close button, not two.
+        # the Escape key. Adw.HeaderBar shows the dialog title from the
+        # Adw.Dialog, and libadwaita adds its own close control when the
+        # dialog is presented (the floating sheet's sheet.close button,
+        # or the window controls borderless-window fallback). Do not add
+        # a close button here — that gave the dialog two of them.
         header = Adw.HeaderBar()
         header.set_show_back_button(False)
-        title_widget = Gtk.Label(label="Settings")
-        title_widget.add_css_class("title")
-        header.set_title_widget(title_widget)
-        close_button = Gtk.Button(icon_name="window-close-symbolic")
-        close_button.set_tooltip_text("Close")
-        _set_accessible_label(close_button, "Close")
-        close_button.connect("clicked", lambda *_button: self.close())
-        header.pack_end(close_button)
 
         toolbar = Adw.ToolbarView()
         toolbar.add_top_bar(header)
