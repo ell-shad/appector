@@ -35,6 +35,10 @@ class SettingsDialog(Adw.Dialog):
         super().__init__()
         self._on_change = on_change
         self.set_title("Settings")
+        # Adw.Dialog sizes itself to its content, which made the settings
+        # window wrap every subtitle into a cramped column. Pin a readable
+        # width like the other dialogs do.
+        self.set_content_width(600)
 
         values = settings_store.current()
 

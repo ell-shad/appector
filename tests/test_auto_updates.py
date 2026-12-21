@@ -578,6 +578,12 @@ class AutoUpdateControllerTests(unittest.TestCase):
         """Reuse the tests/test_regressions.py:1116 harness, end to end."""
         settings.update(auto_check_app_updates=True)
 
+        # Hermetic home: the AppImage source scans ~/Applications and
+        # ~/Downloads for real, so a stray .upd_info descriptor in the
+        # developer's download folder would flip the status to
+        # "updates_available" and fail this test for no reason.
+        empty_home = Path(self.state_home) / "home"
+
         with (
             patch(
                 "appector.actions.shutil.which",
@@ -589,6 +595,7 @@ class AutoUpdateControllerTests(unittest.TestCase):
                 "appector.actions._run_command_raw", return_value=(0, "")
             ),
             patch("appector.actions.apt_lists_age_days", return_value=9.0),
+            patch.object(Path, "home", return_value=empty_home),
             patch("appector.helper_client.apt_update") as refresh,
             patch(
                 "appector.ui.controllers.auto_updates.run_async",

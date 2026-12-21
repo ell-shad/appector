@@ -1266,84 +1266,121 @@ def _upd_info_from_elf(path: Path) -> str:
     an update descriptor (e.g. ``zsync2|<url>``,
     ``gh-releases-zsync|<user>/<repo>|<tag>|<arch>``) that Apprise can use
     to discover newer versions without network access at scan time.
+
+    Only the ELF header, the section header table, the section-name
+    string table and the ``.upd_info`` payload are read: an AppImage is
+    often hundreds of megabytes (or gigabytes) and this runs on every
+    background update check, so the whole file is never slurped into
+    memory. Every read is bounded — anything that does not fit the
+    expected shape is reported as "no update info".
     """
-    try:
-        data = path.read_bytes()
-    except OSError:
-        return ""
-
-    # ELF magic check.
-    if data[:4] != b"\x7fELF":
-        return ""
-
-    ei_class = data[4]  # 1 = 32-bit, 2 = 64-bit
-    ei_data = data[5]   # 1 = little-endian, 2 = big-endian
-    if ei_class not in (1, 2) or ei_data not in (1, 2):
-        return ""
-
     import struct
 
-    endian = "<" if ei_data == 1 else ">"
+    # Upper bounds for the pieces we read. Real binaries are far below
+    # these; anything larger is treated as "no update info" rather than
+    # trusted (and rather than read).
+    max_table_bytes = 4 << 20    # section header table
+    max_strtab_bytes = 1 << 20   # section-name string table
+    max_payload_bytes = 1 << 20  # the descriptor itself
 
     try:
-        if ei_class == 1:
-            # 32-bit ELF
-            e_shoff = struct.unpack_from(endian + "I", data, 0x20)[0]
-            e_shentsize = struct.unpack_from(endian + "H", data, 0x2E)[0]
-            e_shnum = struct.unpack_from(endian + "H", data, 0x30)[0]
-            e_shstrndx = struct.unpack_from(endian + "H", data, 0x32)[0]
-        else:
-            # 64-bit ELF
-            e_shoff = struct.unpack_from(endian + "Q", data, 0x28)[0]
-            e_shentsize = struct.unpack_from(endian + "H", data, 0x3A)[0]
-            e_shnum = struct.unpack_from(endian + "H", data, 0x3C)[0]
-            e_shstrndx = struct.unpack_from(endian + "H", data, 0x3E)[0]
-    except struct.error:
-        return ""
-
-    # Read the section header string table to find .upd_info's name.
-    try:
-        if ei_class == 1:
-            sh_offset = struct.unpack_from(endian + "I", data, e_shoff + e_shstrndx * e_shentsize + 0x10)[0]
-            sh_size = struct.unpack_from(endian + "I", data, e_shoff + e_shstrndx * e_shentsize + 0x14)[0]
-        else:
-            sh_offset = struct.unpack_from(endian + "Q", data, e_shoff + e_shstrndx * e_shentsize + 0x18)[0]
-            sh_size = struct.unpack_from(endian + "Q", data, e_shoff + e_shstrndx * e_shentsize + 0x20)[0]
-    except struct.error:
-        return ""
-
-    strtab = data[sh_offset:sh_offset + sh_size]
-
-    def strtab_name(offset: int) -> str:
-        end = strtab.find(b"\x00", offset)
-        if end < 0:
-            return ""
-        return strtab[offset:end].decode("utf-8", errors="replace")
-
-    # Scan section headers for .upd_info.
-    for i in range(e_shnum):
-        base = e_shoff + i * e_shentsize
-        try:
-            if ei_class == 1:
-                sh_name = struct.unpack_from(endian + "I", data, base)[0]
-                sh_offset_val = struct.unpack_from(endian + "I", data, base + 0x10)[0]
-                sh_size_val = struct.unpack_from(endian + "I", data, base + 0x14)[0]
-            else:
-                sh_name = struct.unpack_from(endian + "I", data, base)[0]
-                sh_offset_val = struct.unpack_from(endian + "Q", data, base + 0x18)[0]
-                sh_size_val = struct.unpack_from(endian + "Q", data, base + 0x20)[0]
-        except struct.error:
-            continue
-
-        name = strtab_name(sh_name)
-        if name == ".upd_info":
-            try:
-                raw = data[sh_offset_val:sh_offset_val + sh_size_val]
-                # .upd_info is NUL-terminated text.
-                value = raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
-                return value
-            except (OSError, ValueError):
+        with path.open("rb") as handle:
+            ident = handle.read(16)
+            if len(ident) < 16 or ident[:4] != b"\x7fELF":
                 return ""
+
+            ei_class = ident[4]  # 1 = 32-bit, 2 = 64-bit
+            ei_data = ident[5]   # 1 = little-endian, 2 = big-endian
+            if ei_class not in (1, 2) or ei_data not in (1, 2):
+                return ""
+
+            endian = "<" if ei_data == 1 else ">"
+            is_64 = ei_class == 2
+
+            # The rest of the ELF header ends at 52 bytes (32-bit) or 64
+            # bytes (64-bit); e_shoff/e_shentsize/e_shnum/e_shstrndx live
+            # at fixed offsets inside it.
+            rest_size = 48 if is_64 else 36
+            rest = handle.read(rest_size)
+            if len(rest) < rest_size:
+                return ""
+            if is_64:
+                (e_shoff,) = struct.unpack_from(endian + "Q", rest, 0x18)
+                (e_shentsize,) = struct.unpack_from(endian + "H", rest, 0x2A)
+                (e_shnum,) = struct.unpack_from(endian + "H", rest, 0x2C)
+                (e_shstrndx,) = struct.unpack_from(endian + "H", rest, 0x2E)
+            else:
+                (e_shoff,) = struct.unpack_from(endian + "I", rest, 0x10)
+                (e_shentsize,) = struct.unpack_from(endian + "H", rest, 0x1E)
+                (e_shnum,) = struct.unpack_from(endian + "H", rest, 0x20)
+                (e_shstrndx,) = struct.unpack_from(endian + "H", rest, 0x22)
+
+            # No section table, or the extended-numbering form (real
+            # count in section 0): nothing we can scan.
+            if e_shoff == 0 or e_shnum == 0 or e_shstrndx == 0xFFFF:
+                return ""
+            sh_min_size = 64 if is_64 else 40
+            if (
+                e_shentsize < sh_min_size
+                or e_shstrndx >= e_shnum
+                or e_shnum * e_shentsize > max_table_bytes
+            ):
+                return ""
+
+            handle.seek(e_shoff)
+            table = handle.read(e_shnum * e_shentsize)
+            if len(table) < e_shnum * e_shentsize:
+                return ""
+
+            def sh_offset_size(index):
+                """``(sh_offset, sh_size)`` of section ``index``."""
+                base = index * e_shentsize
+                if is_64:
+                    return (
+                        struct.unpack_from(endian + "Q", table, base + 0x18)[0],
+                        struct.unpack_from(endian + "Q", table, base + 0x20)[0],
+                    )
+                return (
+                    struct.unpack_from(endian + "I", table, base + 0x10)[0],
+                    struct.unpack_from(endian + "I", table, base + 0x14)[0],
+                )
+
+            # Read the section header string table to find .upd_info's name.
+            strtab_off, strtab_size = sh_offset_size(e_shstrndx)
+            if strtab_size > max_strtab_bytes:
+                return ""
+            handle.seek(strtab_off)
+            strtab = handle.read(strtab_size)
+            if len(strtab) < strtab_size:
+                return ""
+
+            def strtab_name(offset: int) -> str:
+                end = strtab.find(b"\x00", offset)
+                if end < 0:
+                    return ""
+                return strtab[offset:end].decode("utf-8", errors="replace")
+
+            # Scan section headers for .upd_info.
+            for index in range(e_shnum):
+                base = index * e_shentsize
+                try:
+                    (sh_name,) = struct.unpack_from(endian + "I", table, base)
+                    sh_offset_val, sh_size_val = sh_offset_size(index)
+                except struct.error:
+                    continue
+                if strtab_name(sh_name) != ".upd_info":
+                    continue
+                if sh_size_val > max_payload_bytes:
+                    return ""
+                handle.seek(sh_offset_val)
+                raw = handle.read(sh_size_val)
+                # .upd_info is NUL-terminated text.
+                return raw.split(b"\x00", 1)[0].decode(
+                    "utf-8", errors="replace"
+                ).strip()
+
+    except (OSError, struct.error, ValueError):
+        return ""
 
     return ""
 

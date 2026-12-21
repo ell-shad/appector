@@ -26,6 +26,12 @@ def _section(name, sh_type, offset, size):
                        0, 0, 0, 0)
 
 
+def _section32(name, sh_type, offset, size):
+    """One ELF32 section header (40 bytes)."""
+    return struct.pack("<IIIIIIIIII", name, sh_type, 0, 0, offset, size,
+                       0, 0, 0, 0)
+
+
 def _elf(upd_info: bytes | None) -> bytes:
     """A minimal 64-bit little-endian ELF, optionally with ``.upd_info``.
 
@@ -65,6 +71,37 @@ def _elf(upd_info: bytes | None) -> bytes:
     return bytes(data)
 
 
+def _elf32(upd_info: bytes | None) -> bytes:
+    """A minimal 32-bit little-endian ELF, optionally with ``.upd_info``."""
+    strtab = b"\x00.shstrtab\x00.upd_info\x00"
+    shstrtab_name = 1
+    upd_name = 11
+    header_size = 52
+    shstrtab_off = header_size
+    info = upd_info if upd_info is not None else b""
+    info_off = shstrtab_off + len(strtab)
+    shoff = info_off + len(info)
+    shnum = 3 if upd_info is not None else 2
+
+    data = bytearray()
+    data += b"\x7fELF"
+    # e_ident[16]: class=1 (32-bit), data=1 (little-endian), version,
+    # osabi, abiversion, then padding.
+    data += bytes([1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    data += struct.pack("<HHI", 1, 3, 1)         # e_type, e_machine, e_version
+    data += struct.pack("<III", 0, 0, shoff)     # e_entry, e_phoff, e_shoff
+    data += struct.pack("<I", 0)                 # e_flags
+    data += struct.pack("<HHHHHH", 52, 0, 0, 40, shnum, 1)
+    assert len(data) == header_size
+    data += strtab
+    data += info
+    data += _section32(0, 0, 0, 0)
+    data += _section32(shstrtab_name, 3, shstrtab_off, len(strtab))
+    if upd_info is not None:
+        data += _section32(upd_name, 1, info_off, len(info))
+    return bytes(data)
+
+
 class UpdInfoElfTests(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -87,6 +124,17 @@ class UpdInfoElfTests(unittest.TestCase):
         path = self._write("plain.AppImage", _elf(None))
         self.assertEqual(_upd_info_from_elf(path), "")
 
+    def test_a_32_bit_elf_is_read_too(self):
+        path = self._write("old.AppImage", _elf32(_UPD_INFO))
+        self.assertEqual(
+            _upd_info_from_elf(path),
+            "zsync2|https://example.com/app.AppImage.zsync",
+        )
+
+    def test_a_32_bit_elf_without_the_section_returns_empty(self):
+        path = self._write("old-plain.AppImage", _elf32(None))
+        self.assertEqual(_upd_info_from_elf(path), "")
+
     def test_a_non_elf_file_returns_empty(self):
         path = self._write("notes.txt", b"this is not an ELF file")
         self.assertEqual(_upd_info_from_elf(path), "")
@@ -105,6 +153,65 @@ class UpdInfoElfTests(unittest.TestCase):
         payload[4] = 3  # invalid ei_class
         path = self._write("weird.AppImage", bytes(payload))
         self.assertEqual(_upd_info_from_elf(path), "")
+
+    def test_a_section_table_past_the_end_of_the_file_returns_empty(self):
+        payload = bytearray(_elf(_UPD_INFO))
+        struct.pack_into("<Q", payload, 0x28, 1 << 40)  # e_shoff: bogus
+        path = self._write("liar.AppImage", bytes(payload))
+        self.assertEqual(_upd_info_from_elf(path), "")
+
+    def test_an_impossible_section_count_returns_empty(self):
+        # 65535 sections would be a 4 MiB table from a ~150 byte file;
+        # the reader must refuse it instead of trusting the header.
+        payload = bytearray(_elf(_UPD_INFO))
+        struct.pack_into("<H", payload, 0x3C, 0xFFFF)  # e_shnum: bogus
+        path = self._write("huge.AppImage", bytes(payload))
+        self.assertEqual(_upd_info_from_elf(path), "")
+
+    def test_only_the_headers_are_read_not_the_whole_appimage(self):
+        """An AppImage is hundreds of MB; this must not slurp it.
+
+        The background update check calls this on every pass, so reading
+        the whole file (the first implementation did) meant gigabytes of
+        I/O. Count the bytes the reader actually pulls through ``read``:
+        it must stay far below the file size.
+        """
+        path = self._write(
+            "big.AppImage", _elf(_UPD_INFO) + b"\0" * (8 << 20)
+        )
+        self.assertGreater(path.stat().st_size, 8 << 20)
+
+        real_open = Path.open
+        bytes_read = []
+
+        def counting_open(self, *args, **kwargs):
+            handle = real_open(self, *args, **kwargs)
+
+            class Counting:
+                def __enter__(inner):
+                    handle.__enter__()
+                    return inner
+
+                def __exit__(inner, *exc):
+                    return handle.__exit__(*exc)
+
+                def read(inner, amount=-1):
+                    chunk = handle.read(amount)
+                    bytes_read.append(len(chunk))
+                    return chunk
+
+                def seek(inner, *args):
+                    return handle.seek(*args)
+
+            return Counting()
+
+        with patch.object(Path, "open", counting_open):
+            value = _upd_info_from_elf(path)
+
+        self.assertEqual(
+            value, "zsync2|https://example.com/app.AppImage.zsync"
+        )
+        self.assertLess(sum(bytes_read), 64 * 1024)
 
 
 class AppImageUpdateCheckTests(unittest.TestCase):
