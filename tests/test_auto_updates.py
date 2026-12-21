@@ -572,16 +572,69 @@ class AutoUpdateControllerTests(unittest.TestCase):
             settings.current()["app_update_status"], "failed"
         )
 
+    def test_restore_drops_stale_appimage_updates_from_old_reports(self):
+        # Pre-fix reports could leave an AppImage "update" in settings;
+        # it must not reappear as a banner that still cannot be updated.
+        settings.update(
+            pending_app_updates=1,
+            app_update_status="partial",
+            app_update_ids=[
+                "AppImage:/home/user/Downloads/ElixirOffice-x86_64.AppImage"
+            ],
+            app_update_sources=[
+                {"source": "AppImage", "count": 1, "status": "ok"},
+                {"source": "APT", "count": 0, "status": "ok"},
+            ],
+        )
+
+        self.controller.restore()
+
+        self.assertFalse(self.window.updates_banner.get_revealed())
+        self.assertEqual(self.window.update_ids, set())
+        values = settings.current()
+        self.assertEqual(values["pending_app_updates"], 0)
+        self.assertEqual(values["app_update_ids"], [])
+        self.assertEqual(
+            values["app_update_sources"],
+            [{"source": "APT", "count": 0, "status": "ok"}],
+        )
+        self.assertEqual(values["app_update_status"], "not_checked")
+
+    def test_restore_keeps_supported_updates_alongside_stale_appimage_ones(self):
+        settings.update(
+            pending_app_updates=2,
+            app_update_status="updates_available",
+            app_update_ids=[
+                "APT:firefox",
+                "AppImage:/home/user/Downloads/Tool.AppImage",
+            ],
+            app_update_sources=[
+                {"source": "APT", "count": 1, "status": "ok"},
+                {"source": "AppImage", "count": 1, "status": "ok"},
+            ],
+        )
+
+        self.controller.restore()
+
+        values = settings.current()
+        self.assertEqual(values["pending_app_updates"], 1)
+        self.assertEqual(values["app_update_ids"], ["APT:firefox"])
+        self.assertEqual(
+            values["app_update_sources"],
+            [{"source": "APT", "count": 1, "status": "ok"}],
+        )
+        self.assertTrue(self.window.updates_banner.get_revealed())
+        self.assertIn("1 update", self.window.updates_banner.get_title())
+        self.assertEqual(self.window.update_ids, {"APT:firefox"})
+
     # -- never prompts polkit ----------------------------------------------
 
     def test_the_background_check_never_asks_polkit_for_root(self):
         """Reuse the tests/test_regressions.py:1116 harness, end to end."""
         settings.update(auto_check_app_updates=True)
 
-        # Hermetic home: the AppImage source scans ~/Applications and
-        # ~/Downloads for real, so a stray .upd_info descriptor in the
-        # developer's download folder would flip the status to
-        # "updates_available" and fail this test for no reason.
+        # Hermetic home: scanners and the background check must not see
+        # the developer's own files while this test asserts exact state.
         empty_home = Path(self.state_home) / "home"
 
         with (

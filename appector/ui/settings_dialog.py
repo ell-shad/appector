@@ -97,12 +97,12 @@ class SettingsDialog(Adw.Dialog):
 
         # Informational: when the last inventory backup was written
         # (roadmap §6.2). Creating one lives in the main menu's Backup
-        # section, so this row reports rather than triggers.
+        # submenu, so this row reports rather than triggers.
         backup = Adw.PreferencesGroup()
         backup.set_title("Backup")
         backup.set_description(
             "Create a portable snapshot of your app list, settings and "
-            "marks from Create backup… in the main menu."
+            "marks from Create backup… in the main menu → Backup."
         )
         self.backup_row = Adw.ActionRow()
         self.backup_row.set_title("Last backup")

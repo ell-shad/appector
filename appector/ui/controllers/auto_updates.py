@@ -63,6 +63,10 @@ JITTER_SECONDS = 300
 # Never race the scan that armed us.
 SETTLE_SECONDS = 30
 
+# Managers execute_available_updates() can actually update. Anything else
+# in a persisted report is stale metadata, not a selectable update.
+SUPPORTED_UPDATE_MANAGERS = frozenset({"APT", "Flatpak", "Snap"})
+
 
 class AutoUpdateController:
     """Schedules silent update checks and persists their outcome."""
@@ -400,6 +404,8 @@ class AutoUpdateController:
         if values["app_update_status"] == "checking":
             # A run that died with its process: nothing is in flight now.
             settings.update(app_update_status="failed")
+            values = settings.current()
+        values = self._drop_unsupported_persisted_updates(values)
         self._publish_update_ids(values["app_update_ids"])
         if values["pending_app_updates"]:
             self.window.updates.show_updates_banner(
@@ -412,6 +418,50 @@ class AutoUpdateController:
             # release URL that makes it a download offer): announce, don't
             # nag — the banner reappears, no toast.
             self.window.updates.show_self_update_banner(cached)
+
+    def _drop_unsupported_persisted_updates(self, values):
+        """Discard pre-fix AppImage entries from a persisted update report.
+
+        Older builds reported AppImage ``.upd_info`` rows as available
+        updates even though no updater existed; restoring such a count
+        would keep advertising updates that still cannot be installed.
+        Drop those ids/sources (and their share of the count) so the next
+        check writes a clean report.
+        """
+        ids = list(values["app_update_ids"])
+        sources = list(values["app_update_sources"])
+
+        def supported(identifier):
+            return (
+                isinstance(identifier, str)
+                and identifier.split(":", 1)[0] in SUPPORTED_UPDATE_MANAGERS
+            )
+
+        kept_ids = [identifier for identifier in ids if supported(identifier)]
+        kept_sources = [
+            source
+            for source in sources
+            if isinstance(source, dict) and source.get("source") != "AppImage"
+        ]
+        if kept_ids == ids and kept_sources == sources:
+            return values
+
+        removed = len(ids) - len(kept_ids)
+        count = max(0, int(values["pending_app_updates"]) - removed)
+        if not kept_ids and not any(
+            source.get("count") for source in kept_sources
+        ):
+            count = 0
+        status = values["app_update_status"]
+        if not count and status in {"updates_available", "partial"}:
+            status = "not_checked"
+        settings.update(
+            pending_app_updates=count,
+            app_update_ids=kept_ids,
+            app_update_sources=kept_sources,
+            app_update_status=status,
+        )
+        return settings.current()
 
     def _publish_update_ids(self, ids):
         """Push the id set into the rows and the "Has updates" chip.

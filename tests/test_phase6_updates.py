@@ -1,8 +1,9 @@
 """AppImage update discovery (roadmap Phase 6, item 6.4a).
 
-Covers the ``.upd_info`` ELF section reader, the AppImage source in
-``check_available_updates``, and the round-trip of ``update_info`` through
-a backup manifest. Nothing here needs a display or a network.
+Covers the ``.upd_info`` ELF section reader, the guarantee that
+``check_available_updates`` never offers an AppImage as a selectable
+update, and the round-trip of ``update_info`` through a backup manifest.
+Nothing here needs a display or a network.
 """
 
 import struct
@@ -215,7 +216,12 @@ class UpdInfoElfTests(unittest.TestCase):
 
 
 class AppImageUpdateCheckTests(unittest.TestCase):
-    """``check_available_updates`` reports AppImages with update info."""
+    """AppImages are never offered as selectable updates.
+
+    ``.upd_info`` describes an external update source, but Appector has no
+    AppImage updater: reporting one as "update available" led to a selection
+    that could only fail with "No valid updates were selected."
+    """
 
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -235,42 +241,56 @@ class AppImageUpdateCheckTests(unittest.TestCase):
         ):
             return actions.check_available_updates(interactive=False)
 
-    def test_an_appimage_with_update_info_is_reported(self):
+    def test_an_appimage_with_update_info_is_not_reported_as_an_update(self):
         good = self._write_appimage("Good.AppImage", _elf(_UPD_INFO))
         self._write_appimage("Bad.AppImage", b"not an elf")
-
-        _success, result = self._run_check()
-
-        appimage_updates = [
-            update for update in result["updates"]
-            if update["manager"] == "AppImage"
-        ]
-        self.assertEqual([u["id"] for u in appimage_updates], [str(good)])
-        self.assertIn("Update info:", appimage_updates[0]["detail"])
-        source = next(
-            s for s in result["sources"] if s["source"] == "AppImage"
-        )
-        self.assertEqual(source["count"], 1)
-        self.assertEqual(source["status"], "ok")
-
-    def test_appimages_without_update_info_are_counted_not_reported(self):
-        self._write_appimage("Plain.AppImage", _elf(None))
 
         _success, result = self._run_check()
 
         self.assertEqual(
             [u for u in result["updates"] if u["manager"] == "AppImage"], []
         )
-        source = next(
-            s for s in result["sources"] if s["source"] == "AppImage"
+        self.assertNotIn(
+            "AppImage", {source["source"] for source in result["sources"]}
         )
-        self.assertEqual(source["count"], 0)
-
-    def test_no_appimages_at_all_is_noted(self):
-        _success, result = self._run_check()
+        self.assertNotIn("Update info:", str(result))
+        # The global honesty note must not contradict a source note.
+        self.assertFalse(
+            any("have update info available" in note for note in result["notes"])
+        )
         self.assertTrue(
+            any(
+                "AppImage and manually installed apps are not covered"
+                in note
+                for note in result["notes"]
+            ),
+            result["notes"],
+        )
+        self.assertTrue(good.is_file())  # fixture sanity
+
+    def test_appimages_without_update_info_are_not_reported(self):
+        self._write_appimage("Plain.AppImage", _elf(None))
+
+        _success, result = self._run_check()
+
+        self.assertEqual(result["updates"], [])
+        self.assertNotIn(
+            "AppImage", {source["source"] for source in result["sources"]}
+        )
+        self.assertNotIn("1 AppImage(s)", " ".join(result["notes"]))
+
+    def test_no_appimages_at_all_is_not_mentioned_as_a_source(self):
+        _success, result = self._run_check()
+        self.assertFalse(
             any("No AppImage files" in note for note in result["notes"]),
             result["notes"],
+        )
+        self.assertTrue(
+            any(
+                "AppImage and manually installed apps are not covered"
+                in note
+                for note in result["notes"]
+            )
         )
 
     def test_other_file_types_are_ignored(self):
@@ -282,6 +302,21 @@ class AppImageUpdateCheckTests(unittest.TestCase):
         self.assertEqual(
             [u for u in result["updates"] if u["manager"] == "AppImage"], []
         )
+
+    def test_appimage_entries_cannot_enter_the_update_plans_or_execution(self):
+        updates = [
+            {
+                "manager": "AppImage",
+                "scope": None,
+                "id": str(self.home / "Applications" / "Good.AppImage"),
+                "detail": "Update info: zsync2|https://example.com/app.zsync",
+            }
+        ]
+        self.assertEqual(actions.group_and_validate_updates(updates), {})
+        self.assertEqual(actions.prepare_available_updates(updates), ([], []))
+        success, summary = actions.execute_available_updates(updates)
+        self.assertFalse(success)
+        self.assertEqual(summary, "No valid updates were selected.")
 
 
 class UpdateInfoBackupTests(unittest.TestCase):

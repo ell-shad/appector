@@ -234,53 +234,43 @@ class MainWindow(Adw.ApplicationWindow):
         # ------------------------------------------------------------
         primary_menu_model = Gio.Menu()
 
-        # Install: only one entry today, so it stays directly at the top
-        # level instead of creating a one-item section.
-        primary_menu_model.append("Install apps…", "win.install")
+        # Direct actions: the things a user reaches for most often. The
+        # rest are grouped into submenus below so the popover stays short.
+        direct_section = Gio.Menu()
+        direct_section.append("Install apps…", "win.install")
+        direct_section.append("Installed app updates…", "win.check-updates")
+        direct_section.append("Cleanup & residuals…", "win.cleanup-residuals")
+        primary_menu_model.append_section(None, direct_section)
 
-        # Maintenance
-        maintenance_section = Gio.Menu()
-        maintenance_section.append("Cleanup & residuals…", "win.cleanup-residuals")
-        primary_menu_model.append_section("Maintenance", maintenance_section)
+        # Grouped secondary actions. Three small submenus replace the old
+        # five labelled sections (Maintenance, Updates, Export, Backup,
+        # Tools) without dropping any action.
+        export_menu = Gio.Menu()
+        export_menu.append("Export as CSV…", "win.export-app-list")
+        export_menu.append("Export as JSON…", "win.export-app-list-json")
 
-        # Updates: operations on the installed-app sources. The Appector
-        # self-update check is not here — it lives in About, next to the
-        # version it would replace.
-        updates_section = Gio.Menu()
-        updates_section.append("Installed app updates…", "win.check-updates")
-        updates_section.append(
-            "Refresh package sources…", "win.refresh-apt-lists"
-        )
-        updates_section.append(
-            "Enable APT repository…", "win.enable-apt-repo"
-        )
-        primary_menu_model.append_section("Updates", updates_section)
+        backup_menu = Gio.Menu()
+        backup_menu.append("Create backup…", "win.create-backup")
+        backup_menu.append("Restore from backup…", "win.restore-backup")
 
-        # Export: CSV and JSON share a parent instead of two loose items.
-        export_section = Gio.Menu()
-        export_section.append("Export as CSV…", "win.export-app-list")
-        export_section.append("Export as JSON…", "win.export-app-list-json")
-        primary_menu_model.append_section("Export", export_section)
+        tools_menu = Gio.Menu()
+        tools_menu.append("Refresh package sources…", "win.refresh-apt-lists")
+        tools_menu.append("Enable APT repository…", "win.enable-apt-repo")
+        tools_menu.append("Activity Log", "win.show-log")
+        tools_menu.append("Keyboard Shortcuts", "win.shortcuts")
 
-        # Backup: the portable counterpart of Export — a versioned manifest
-        # of the app list, settings and marks (roadmap §6).
-        backup_section = Gio.Menu()
-        backup_section.append("Create backup…", "win.create-backup")
-        backup_section.append("Restore from backup…", "win.restore-backup")
-        primary_menu_model.append_section("Backup", backup_section)
+        grouped_section = Gio.Menu()
+        grouped_section.append_submenu("Export", export_menu)
+        grouped_section.append_submenu("Backup", backup_menu)
+        grouped_section.append_submenu("Tools", tools_menu)
+        primary_menu_model.append_section(None, grouped_section)
 
-        # Tools / help
-        tools_section = Gio.Menu()
-        tools_section.append("Activity Log", "win.show-log")
-        tools_section.append("Keyboard Shortcuts", "win.shortcuts")
-        primary_menu_model.append_section("Tools", tools_section)
-
+        tail_section = Gio.Menu()
         # Settings before About: it edits the app, About only describes it.
-        primary_menu_model.append("Settings…", "win.settings")
-
-        # About last, unlabelled so it renders as a plain trailing item.
-        primary_menu_model.append("About Appector", "win.about")
-        primary_menu_model.append("Quit", "app.quit")
+        tail_section.append("Settings…", "win.settings")
+        tail_section.append("About Appector", "win.about")
+        tail_section.append("Quit", "app.quit")
+        primary_menu_model.append_section(None, tail_section)
 
         if not hasattr(self, "primary_menu_btn"):
             self.primary_menu_btn = Gtk.MenuButton()

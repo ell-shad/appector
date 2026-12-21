@@ -175,7 +175,8 @@ above fixes it, as does `sudo apt install ./appector_<version>_all.deb`.
 ### Upgrading from an earlier version
 
 Appector checks for updates on demand from **Check for Appector updates…** in
-the main menu. It first asks the locally configured APT repository — a read of
+the About dialog (main menu → About Appector). It first asks the locally
+configured APT repository — a read of
 the package lists only, no network of its own and no authentication — and,
 when that source is not configured, falls back to GitHub's Releases API. From
 there it can download and verify the release itself, or open the release page
@@ -272,7 +273,7 @@ additional files, which is why the simulation is the authoritative preview.
 
 ### Inventory backup and restore
 
-**Create backup…** (main menu → Backup) writes a versioned JSON manifest of
+**Create backup…** (main menu → Backup → Create backup…) writes a versioned JSON manifest of
 what is installed — one row per app (manager, package id, version, source,
 installation), the restorable settings subset, and the staged removal marks —
 to a file you choose (a `.gz` destination is gzipped). It snapshots the list
@@ -321,7 +322,8 @@ removal never happens without a fresh preview and confirmation.
 
 ## Appector updates and network use
 
-**Check for Appector updates…** is a manual menu action. It first queries the
+**Check for Appector updates…** is a manual action in the About dialog
+(main menu → About Appector). It first queries the
 configured APT repository for a newer `appector` candidate — reading the
 package lists only, so it neither makes its own network requests nor asks for
 authentication. If no APT source backs the installed package, it requests the

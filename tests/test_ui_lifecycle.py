@@ -2536,6 +2536,15 @@ class AboutDialogAndMenuTests(_MainWindowHarness, unittest.TestCase):
             if section is not None:
                 labels.extend(cls._menu_labels(section))
                 continue
+            submenu = menu.get_item_link(index, "submenu")
+            if submenu is not None:
+                label = menu.get_item_attribute_value(
+                    index, "label", GLib.VariantType.new("s")
+                )
+                if label is not None:
+                    labels.append(label.get_string())
+                labels.extend(cls._menu_labels(submenu))
+                continue
             label = menu.get_item_attribute_value(
                 index, "label", GLib.VariantType.new("s")
             )
@@ -2599,6 +2608,63 @@ class AboutDialogAndMenuTests(_MainWindowHarness, unittest.TestCase):
         )
         self.assertNotIn("Show installed column", labels)
         self.assertFalse(hasattr(self.window, "show_installed_column"))
+
+    def test_the_main_menu_is_compact_and_keeps_every_action(self):
+        model = self.window.primary_menu_btn.get_menu_model()
+        top_level = []
+        submenus = {}
+
+        def collect(menu):
+            for index in range(menu.get_n_items()):
+                section = menu.get_item_link(index, "section")
+                if section is not None:
+                    collect(section)
+                    continue
+                label = menu.get_item_attribute_value(
+                    index, "label", GLib.VariantType.new("s")
+                )
+                if label is None:
+                    continue
+                name = label.get_string()
+                submenu = menu.get_item_link(index, "submenu")
+                if submenu is not None:
+                    submenus[name] = submenu
+                else:
+                    top_level.append(name)
+
+        collect(model)
+        self.assertEqual(
+            set(submenus), {"Export", "Backup", "Tools"}
+        )
+        self.assertEqual(
+            set(top_level),
+            {
+                "Install apps…",
+                "Installed app updates…",
+                "Cleanup & residuals…",
+                "Settings…",
+                "About Appector",
+                "Quit",
+            },
+        )
+        labels = self._menu_labels(model)
+        for expected in (
+            "Install apps…",
+            "Installed app updates…",
+            "Cleanup & residuals…",
+            "Export as CSV…",
+            "Export as JSON…",
+            "Create backup…",
+            "Restore from backup…",
+            "Refresh package sources…",
+            "Enable APT repository…",
+            "Activity Log",
+            "Keyboard Shortcuts",
+            "Settings…",
+            "About Appector",
+            "Quit",
+        ):
+            self.assertIn(expected, labels)
 
     def test_the_about_dialog_carries_the_update_check(self):
         with patch.object(self.window, "on_check_appector_updates") as check:

@@ -471,12 +471,21 @@ except Exception:
 
 
 def _menu_labels(menu):
-    """Every label in a Gio.Menu, sections flattened."""
+    """Every label in a Gio.Menu, flattening sections and submenus."""
     labels = []
     for index in range(menu.get_n_items()):
         section = menu.get_item_link(index, "section")
         if section is not None:
             labels.extend(_menu_labels(section))
+            continue
+        submenu = menu.get_item_link(index, "submenu")
+        if submenu is not None:
+            label = menu.get_item_attribute_value(
+                index, "label", GLib.VariantType.new("s")
+            )
+            if label is not None:
+                labels.append(label.get_string())
+            labels.extend(_menu_labels(submenu))
             continue
         label = menu.get_item_attribute_value(
             index, "label", GLib.VariantType.new("s")

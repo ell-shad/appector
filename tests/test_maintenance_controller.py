@@ -509,6 +509,10 @@ class Phase6ActionGuiTests(MainWindowHarness):
                 if section is not None:
                     collect(section)
                     continue
+                submenu = model.get_item_link(index, "submenu")
+                if submenu is not None:
+                    collect(submenu)
+                    continue
                 label = model.get_item_attribute_value(
                     index, "label", GLib.VariantType.new("s")
                 )

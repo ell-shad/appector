@@ -47,7 +47,7 @@ from .dialogs import _chooser_was_dismissed
 
 
 class BackupController:
-    """The main menu's Backup section (``win.create-backup``, …)."""
+    """The main menu's Backup submenu (``win.create-backup``, …)."""
 
     def __init__(self, window):
         self.window = window

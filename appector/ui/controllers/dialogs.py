@@ -159,9 +159,9 @@ class DialogsController:
         """The About dialog: what Appector is, and its own update check.
 
         "Check for Appector updates…" lives here rather than in the
-        main menu: the menu's Updates section lists operations on the
-        *installed* apps, while this check is about Appector itself and
-        belongs next to the version it would replace. Adw.AboutWindow
+        main menu: the menu lists operations on the *installed* apps,
+        while this check is about Appector itself and belongs next to
+        the version it would replace. Adw.AboutWindow
         has no room for extra actions, so the dialog is built here.
         Returns the presented dialog.
         """

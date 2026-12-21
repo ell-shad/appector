@@ -19,7 +19,6 @@ from .result import (
     describe_exit,
     is_apt_lock_busy,
 )
-from .scanners import _upd_info_from_elf
 from . import helper_client
 from .helper_client import HelperUnavailable
 from .paths import appimage_dir, legacy_appimage_dir
@@ -529,6 +528,10 @@ def check_available_updates(
 ):
     """Return structured update listings from APT, Flatpak, and Snap.
 
+    AppImages and manually installed apps are deliberately excluded: Appector
+    has no updater for them, so reporting their ``.upd_info`` metadata as an
+    available update would offer a selection that cannot be installed.
+
     ``interactive=False`` is for checks the user did not ask for: it never
     asks polkit for root, so a background check can never pop an
     authentication prompt. It keeps the stale-lists warning instead.
@@ -782,82 +785,15 @@ def check_available_updates(
                 {"source": "Snap", "count": 0, "status": "error"}
             )
 
-    def _appimage_check():
-        """Check installed AppImages for update info (`.upd_info` ELF section).
-
-        AppImages that carry an ``.upd_info`` section can be updated without
-        a package manager; the section holds a URL descriptor (zsync2,
-        GitHub releases, etc.). This check reads the section from AppImage
-        files in common user directories and reports entries that have
-        update information available.
-        """
-        appimage_timeout = _budgeted_timeout(deadline, 120)
-        if appimage_timeout is None:
-            errors.append(
-                "AppImage update check skipped: the check ran out of its "
-                "time budget."
-            )
-            sources.append({"source": "AppImage", "count": 0,
-                            "status": "skipped"})
-            return
-
-        home = Path.home()
-        search_dirs = [
-            home / "Applications",
-            home / "Downloads",
-        ]
-        appimage_count = 0
-        upd_info_count = 0
-
-        for directory in search_dirs:
-            if not directory.exists():
-                continue
-            try:
-                for path in sorted(directory.iterdir(), key=lambda p: p.name.lower()):
-                    if not path.is_file() or path.suffix.lower() != ".appimage":
-                        continue
-                    appimage_count += 1
-                    upd_info = _upd_info_from_elf(path)
-                    if upd_info:
-                        upd_info_count += 1
-                        updates.append({
-                            "manager": "AppImage",
-                            "scope": None,
-                            "id": str(path),
-                            "detail": f"Update info: {upd_info[:120]}",
-                        })
-            except OSError:
-                continue
-
-        checks.append(("AppImage", upd_info_count))
-        sources.append({
-            "source": "AppImage",
-            "count": upd_info_count,
-            "status": "ok",
-        })
-
-        if appimage_count == 0:
-            notes.append("No AppImage files found in common directories.")
-        elif upd_info_count == 0:
-            notes.append(
-                f"{appimage_count} AppImage(s) found, none with update info."
-            )
-        else:
-            notes.append(
-                f"{upd_info_count} of {appimage_count} AppImage(s) have "
-                f"update info available."
-            )
-
     # Run all source checks concurrently. Each thread appends to the shared
     # lists; list.append is atomic under the GIL, and each source only
     # appends to its own sections, so there is no real contention.
-    with ThreadPoolExecutor(max_workers=5) as executor:
+    with ThreadPoolExecutor(max_workers=4) as executor:
         futures = [
             executor.submit(_apt_check),
             executor.submit(_flatpak_check, "--user"),
             executor.submit(_flatpak_check, "--system"),
             executor.submit(_snap_check),
-            executor.submit(_appimage_check),
         ]
         for future in as_completed(futures):
             future.result()  # Propagate any unexpected exceptions
@@ -876,8 +812,8 @@ def check_available_updates(
         sources.append({"source": "Snap", "count": 0, "status": "missing"})
 
     notes.append(
-        "AppImages and manual installations are not checked; they do not share a "
-        "standard update source or command."
+        "AppImage and manually installed apps are not covered by this "
+        "check; update them from their own source."
     )
     # F12: a pending reboot requirement belongs in the update report.
     if Path("/var/run/reboot-required").exists():

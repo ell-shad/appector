@@ -359,11 +359,20 @@ def get_package_owners(paths) -> dict[str, str]:
     except (OSError, subprocess.TimeoutExpired):
         return {}
 
-    if returncode != 0:
+    # dpkg-query -S exits 1 when *any* queried path is unowned, but still
+    # prints every ownership record it did find on stdout (stderr is merged
+    # into the same stream). Parse those records instead of discarding the
+    # whole call; only a fatal (2+) failure has nothing trustworthy to read.
+    if returncode not in (0, 1):
         return {}
 
     owners: dict[str, str] = {}
     for line in output.splitlines():
+        # stderr is merged into the captured output: drop dpkg-query's own
+        # "no path found" diagnostics so an unowned desktop file is never
+        # recorded as owned by a pretend "dpkg-query" package.
+        if line.startswith("dpkg-query:"):
+            continue
         # dpkg-query -S prints "package[, local: ...]: /absolute/path".
         # The path follows the LAST colon on the line: package names can
         # contain colons (name:arch), paths cannot (they are absolute).
