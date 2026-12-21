@@ -69,6 +69,8 @@ omit = [
     "appector/ui/install_dialog.py",
     "appector/ui/progress_dialog.py",
     "appector/ui/review_dialogs.py",
+    "appector/ui/settings_dialog.py",
+    "appector/ui/shutdown.py",
     "appector/ui/tasks.py",
     "appector/ui/ui_state.py",
 ]

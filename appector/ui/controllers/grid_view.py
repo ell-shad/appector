@@ -135,13 +135,34 @@ class GridViewController:
         origin.set_label(f"{item.manager} · {item.source}")
         origin.set_tooltip_text(f"{item.manager} · {item.source}")
         if extra is not None:
-            bits = []
-            if getattr(item, "version", ""):
-                bits.append(str(item.version))
-            if getattr(item, "is_duplicate", False):
-                bits.append("Duplicate")
-            extra.set_label(" · ".join(bits))
-            extra.set_visible(bool(bits))
+            # Phase 2 (R2 step 5): the same live badge as the column
+            # view, folded into the card's "extra" line. The bits are a
+            # closure so the notify::has_update watch below can recompute
+            # them the moment a check changes the id set.
+            def sync_extra(*_args):
+                bits = []
+                if getattr(item, "version", ""):
+                    bits.append(str(item.version))
+                if getattr(item, "is_duplicate", False):
+                    bits.append("Duplicate")
+                if getattr(item, "has_update", False):
+                    bits.append("Update available")
+                extra.set_label(" · ".join(bits))
+                extra.set_visible(bool(bits))
+
+            watch = getattr(card, "_update_watch", None)
+            if watch is not None:
+                watched_item, handler_id = watch
+                try:
+                    watched_item.disconnect(handler_id)
+                except (TypeError, RuntimeError):
+                    pass
+                card._update_watch = None
+            card._update_watch = (
+                item,
+                item.connect("notify::has_update", sync_extra),
+            )
+            sync_extra()
         # G-02: the grid card asks for 40 px; the shared helper must not
         # override it back to the list-view 16 px.
         self.window.columns.set_image_from_icon(icon, item.icon, pixel_size=40)

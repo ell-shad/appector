@@ -411,6 +411,61 @@ class OperationCancelTests(unittest.TestCase):
         self.assertFalse(success)
         self.assertIn("cancelled before this group ran", summary)
 
+    def test_active_update_groups_receive_the_cancel_token(self):
+        """P1-B: the token reaches the group that is already running.
+
+        Before the fix only the Snap group was cancelled mid-flight; APT,
+        system Flatpak and user Flatpak ignored the token, so Cancel could
+        stop later groups while the active one kept running.
+        """
+        from appector import actions
+
+        cancel = threading.Event()
+        updates = [
+            {"manager": "APT", "scope": None, "id": "vim"},
+            {"manager": "Flatpak", "scope": "user", "id": "org.example.User"},
+            {"manager": "Flatpak", "scope": "system", "id": "org.example.App"},
+            {"manager": "Snap", "scope": None, "id": "firefox"},
+        ]
+        helper_ok = helper_client.HelperResult(ok=True, message="ok")
+        with (
+            patch.object(
+                actions, "prepare_available_updates", return_value=({}, [])
+            ),
+            patch.object(
+                actions,
+                "_run_command_raw",
+                return_value=(
+                    0,
+                    "0 upgraded, 0 newly installed, 0 to remove\n",
+                ),
+            ),
+            patch.object(actions.shutil, "which", return_value="/usr/bin/tool"),
+            patch.object(
+                actions.helper_client, "apt_upgrade", return_value=helper_ok
+            ) as upgrade,
+            patch.object(
+                actions.helper_client,
+                "flatpak_update_system",
+                return_value=helper_ok,
+            ) as system_update,
+            patch.object(
+                actions.helper_client, "snap_update", return_value=helper_ok
+            ) as snap_update,
+            patch.object(
+                actions, "_run_command_stream", return_value=(True, "")
+            ) as stream,
+        ):
+            _success, summary = actions.execute_available_updates(
+                updates, cancel=cancel
+            )
+
+        self.assertIs(upgrade.call_args.kwargs["cancel"], cancel)
+        self.assertIs(system_update.call_args.kwargs["cancel"], cancel)
+        self.assertIs(snap_update.call_args.kwargs["cancel"], cancel)
+        self.assertIs(stream.call_args.kwargs["cancel"], cancel)
+        self.assertNotIn("cancelled", summary)
+
 
 class CancellationReviewTests(unittest.TestCase):
     """Defects found by the fresh-eyes review of the cancellation change."""

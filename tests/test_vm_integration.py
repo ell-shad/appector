@@ -745,6 +745,17 @@ class FlatpakScopeTests(unittest.TestCase):
                     _flatpak_cleanup(scope)
 
 
+# ADR-0003 amendment (S-1): the four low-risk update actions are the
+# only ones whose active-session consent may be briefly cached; every
+# other operation must authenticate on every run.
+KEEP_ACTIVE_ACTIONS = {
+    "apt-update",
+    "apt-upgrade",
+    "snap-update",
+    "flatpak-update-system",
+}
+
+
 @unittest.skipIf(_INSTALLED_MISSING, _SKIP_REASON)
 class PolkitPolicyTests(unittest.TestCase):
     """Every helper action is registered with polkit and demands admin auth.
@@ -777,16 +788,37 @@ class PolkitPolicyTests(unittest.TestCase):
                 # pkaction exits 0 even for an unknown action, so the
                 # registration is proven by the policy's contents.
                 self.assertNotIn("No action with action id", result.output)
-                # auth_admin_keep == an administrator must authenticate, and
-                # the consent is remembered briefly. That prompt is the
-                # consent boundary (ADR-0003, S-03).
+                # ADR-0003 amendment (S-1): allow_active is auth_admin for
+                # every operation that changes the installed package set —
+                # the administrator authenticates on *every* run, because
+                # that prompt is the consent boundary (S-03) and must not
+                # be replayed from a earlier authorization. Only the four
+                # low-risk update actions keep the briefly-cached
+                # auth_admin_keep, so one authentication covers a
+                # check-and-update pass.
                 # pkaction spells the defaults "implicit active" (older
-                # releases said "allow_active"); auth_admin_keep means an
-                # administrator must authenticate, so the prompt really is
-                # the consent boundary (ADR-0003, S-03).
+                # releases said "allow_active").
+                if action in KEEP_ACTIVE_ACTIONS:
+                    self.assertRegex(
+                        result.output,
+                        r"(?:allow|implicit) active:\s+auth_admin_keep\b",
+                    )
+                else:
+                    # \b never matches "auth_admin_keep": "_" is a word
+                    # character, so there is no boundary before "keep".
+                    self.assertRegex(
+                        result.output,
+                        r"(?:allow|implicit) active:\s+auth_admin\b",
+                    )
+                # A remote session never authorizes these actions at all,
+                # and an inactive local session never gets the cache.
                 self.assertRegex(
                     result.output,
-                    r"(?:allow|implicit) active:\s+auth_admin_keep",
+                    r"(?:allow|implicit) any:\s+no\b",
+                )
+                self.assertRegex(
+                    result.output,
+                    r"(?:allow|implicit) inactive:\s+auth_admin\b",
                 )
                 self.assertIn(
                     "/usr/lib/appector/appector-helper",

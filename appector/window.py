@@ -7,6 +7,7 @@ gi.require_version("GdkPixbuf", "2.0")
 
 from gi.repository import Gtk, Adw, Gio, GLib
 
+from . import settings
 from .app_item import AppItem
 from .ui.controllers.maintenance import MaintenanceController
 from .ui.controllers.removal import RemovalController
@@ -19,6 +20,7 @@ from .ui.controllers.selection import SelectionController
 from .ui.controllers.marks import MarksController
 from .ui.controllers.scope import ScopeController
 from .ui.controllers.dialogs import DialogsController
+from .ui.controllers.backup import BackupController
 from .ui.controllers.scanning import ScanningController
 from .ui.controllers.columns import ColumnsController
 from .ui.controllers.context_menu import ContextMenuController
@@ -26,9 +28,13 @@ from .ui.controllers.grid_view import GridViewController
 from .ui.controllers.flow import FlowController
 from .ui.controllers.empty_state import EmptyStateController
 from .ui.controllers.chrome import ChromeController
+from .ui.controllers.auto_updates import AutoUpdateController
+from .ui.controllers.auto_backup import AutoBackupController
 from .flow import FlowCoordinator
 from ._proc import state_dir
 from .ui.a11y import _set_accessible_label
+from .ui.settings_dialog import SettingsDialog
+from .ui.shutdown import ShutdownCoordinator
 from .ui.ui_state import UiState
 
 
@@ -67,8 +73,13 @@ class MainWindow(Adw.ApplicationWindow):
         self.search_text = ""
         self.marked_only = False
         self.duplicates_only = False
+        # Phase 2 (R2 step 5): "Has updates" filter + the id set from the
+        # last check, published by AutoUpdateController.apply_report.
+        self.updates_only = False
+        self.update_ids = set()
         self.scope = "all"
-        self.show_installed_column = False
+        # Phase 6 (R2): per-source scan status from the last scan.
+        self.scan_source_status = None
         # Scope-derived visibility flags, kept in sync by
         # `_sync_legacy_scope_flags`.
         self.show_leftovers = True
@@ -111,6 +122,8 @@ class MainWindow(Adw.ApplicationWindow):
         # The coordinator owns the operation controls: every window
         # attached to this app's gate dims them here, not per handler.
         self.coordinator.observe(self.flow_ui._on_flow_changed)
+        # P2/R4 §3.4: one place decides close/quit while a flow runs.
+        self.shutdown = ShutdownCoordinator(self)
         # A-01: workflows leave window.py one controller at a time; the
         # leftover purge was the first seam (it owns its pending keys).
         self.maintenance = MaintenanceController(self)
@@ -120,6 +133,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.updates = UpdatesController(self)
         # A-01 seam 5: the deb/flatpakref/AppImage file-install batch.
         self.install_files = InstallFilesController(self)
+        self.backup = BackupController(self)
         # A-01 seam 7: flatpak source install + Add-Flathub remote.
         self.flatpak_install = FlatpakInstallController(self)
         # A-01 seam 8: the install dialog's wiring + handlers.
@@ -220,43 +234,43 @@ class MainWindow(Adw.ApplicationWindow):
         # ------------------------------------------------------------
         primary_menu_model = Gio.Menu()
 
-        # Install: only one entry today, so it stays directly at the top
-        # level instead of creating a one-item section.
-        primary_menu_model.append("Install apps…", "win.install")
+        # Direct actions: the things a user reaches for most often. The
+        # rest are grouped into submenus below so the popover stays short.
+        direct_section = Gio.Menu()
+        direct_section.append("Install apps…", "win.install")
+        direct_section.append("Installed app updates…", "win.check-updates")
+        direct_section.append("Cleanup & residuals…", "win.cleanup-residuals")
+        primary_menu_model.append_section(None, direct_section)
 
-        # Maintenance
-        maintenance_section = Gio.Menu()
-        maintenance_section.append("Cleanup & residuals…", "win.cleanup-residuals")
-        primary_menu_model.append_section("Maintenance", maintenance_section)
+        # Grouped secondary actions. Three small submenus replace the old
+        # five labelled sections (Maintenance, Updates, Export, Backup,
+        # Tools) without dropping any action.
+        export_menu = Gio.Menu()
+        export_menu.append("Export as CSV…", "win.export-app-list")
+        export_menu.append("Export as JSON…", "win.export-app-list-json")
 
-        # Updates: both update checks belong together.
-        updates_section = Gio.Menu()
-        updates_section.append("Installed app updates…", "win.check-updates")
-        updates_section.append("Appector updates…", "win.check-appector-updates")
-        primary_menu_model.append_section("Updates", updates_section)
+        backup_menu = Gio.Menu()
+        backup_menu.append("Create backup…", "win.create-backup")
+        backup_menu.append("Restore from backup…", "win.restore-backup")
 
-        # Export: CSV and JSON share a parent instead of two loose items.
-        export_section = Gio.Menu()
-        export_section.append("Export as CSV…", "win.export-app-list")
-        export_section.append("Export as JSON…", "win.export-app-list-json")
-        primary_menu_model.append_section("Export", export_section)
+        tools_menu = Gio.Menu()
+        tools_menu.append("Refresh package sources…", "win.refresh-apt-lists")
+        tools_menu.append("Enable APT repository…", "win.enable-apt-repo")
+        tools_menu.append("Activity Log", "win.show-log")
+        tools_menu.append("Keyboard Shortcuts", "win.shortcuts")
 
-        view_section = Gio.Menu()
-        view_section.append(
-            "Show installed column",
-            "win.toggle-installed-column",
-        )
-        primary_menu_model.append_section("View", view_section)
+        grouped_section = Gio.Menu()
+        grouped_section.append_submenu("Export", export_menu)
+        grouped_section.append_submenu("Backup", backup_menu)
+        grouped_section.append_submenu("Tools", tools_menu)
+        primary_menu_model.append_section(None, grouped_section)
 
-        # Tools / help
-        tools_section = Gio.Menu()
-        tools_section.append("Activity Log", "win.show-log")
-        tools_section.append("Keyboard Shortcuts", "win.shortcuts")
-        primary_menu_model.append_section("Tools", tools_section)
-
-        # About last, unlabelled so it renders as a plain trailing item.
-        primary_menu_model.append("About Appector", "win.about")
-        primary_menu_model.append("Quit", "app.quit")
+        tail_section = Gio.Menu()
+        # Settings before About: it edits the app, About only describes it.
+        tail_section.append("Settings…", "win.settings")
+        tail_section.append("About Appector", "win.about")
+        tail_section.append("Quit", "app.quit")
+        primary_menu_model.append_section(None, tail_section)
 
         if not hasattr(self, "primary_menu_btn"):
             self.primary_menu_btn = Gtk.MenuButton()
@@ -307,7 +321,6 @@ class MainWindow(Adw.ApplicationWindow):
             "installed_at",
             expand=False,
         )
-        self.installed_column.set_visible(False)
 
         for column in [
             marked_column,
@@ -476,9 +489,34 @@ class MainWindow(Adw.ApplicationWindow):
             "button-clicked", self.scanning.on_scan_banner_details
         )
 
+        # Phase 2: the background update check's result sits below the
+        # scan banner, so a scan problem never hides an update offer.
+        # The controller is built with the banner it drives, and restores
+        # the persisted count from the previous run (badge survives a
+        # restart, R4 §5.1 step 8).
+        self.updates_banner = Adw.Banner()
+        self.updates_banner.set_button_label("Review")
+        self.updates_banner.connect(
+            "button-clicked", self.updates.on_updates_banner_clicked
+        )
+
+        # Roadmap 5.2: a newer Appector in the signed APT repository gets
+        # its own banner; the Update button routes through the existing
+        # apt-upgrade helper, so no new privileged surface appears here.
+        self.self_update_banner = Adw.Banner()
+        self.self_update_banner.set_button_label("Update")
+        self.self_update_banner.connect(
+            "button-clicked", self.updates.on_self_update_banner_clicked
+        )
+        self.auto_updates = AutoUpdateController(self)
+        self.auto_updates.restore()
+        self.auto_backup = AutoBackupController(self)
+
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         outer.append(header)
         outer.append(self.scan_banner)
+        outer.append(self.updates_banner)
+        outer.append(self.self_update_banner)
         outer.append(content)
         outer.set_hexpand(True)
         outer.set_vexpand(True)
@@ -493,6 +531,15 @@ class MainWindow(Adw.ApplicationWindow):
         # Apply the coordinator-owned sensitivity first, so a window
         # created while another flow runs starts with dark controls.
         self.flow_ui._on_flow_changed()
+
+        # Phase 5.3: show cached scan results instantly, then refresh in
+        # the background. If no valid cache exists, the initial scan below
+        # provides the results.
+        cached = self.scanning.try_load_cache()
+        if cached is not None:
+            apps, source_status = cached
+            self.scanning.populate_apps(apps, source_status, flow=None)
+
         self.scanning.on_reload_clicked(self.reload_button)
 
     def save_ui_state(self):
@@ -508,6 +555,11 @@ class MainWindow(Adw.ApplicationWindow):
         return self.ui_state.apply_window_size_on_map()
 
     def on_close_request(self, *args):
+        # P2/R4 §3.4: while an operation holds the gate, the shutdown
+        # coordinator owns the decision (keep open / cancel and exit) and
+        # the close is blocked until it finishes the shutdown itself.
+        if self.shutdown.handle_close_request():
+            return True
         self.save_ui_state()
         return False
 
@@ -580,6 +632,18 @@ class MainWindow(Adw.ApplicationWindow):
     def on_export_app_list_json_clicked(self, button=None):
         self.dialogs._show_export_app_list_dialog("json")
 
+    def on_create_backup_clicked(self, button=None):
+        """A-01: the backup workflow lives in its controller (roadmap §6)."""
+        self.backup.on_create_backup_clicked(button)
+
+    def on_restore_backup_clicked(self, button=None):
+        """A-01: the restore workflow lives in its controller (roadmap §6)."""
+        self.backup.on_restore_backup_clicked(button)
+
+    def on_enable_apt_repo_clicked(self, button=None):
+        """Roadmap Phase 6, item 6.4f: lives in the maintenance controller."""
+        self.maintenance.on_enable_apt_repo_clicked(button)
+
     def _export_installed_apps(self, path, file_format="csv"):
         """A-01: the export write + report lives in the dialog controller."""
         return self.dialogs._export_installed_apps(path, file_format)
@@ -632,6 +696,76 @@ class MainWindow(Adw.ApplicationWindow):
     def show_about_dialog(self):
         """A-01: the about builder lives in the controller."""
         return self.dialogs.show_about_dialog()
+
+    # ------------------------------------------------------------
+    # Settings (roadmap phase 1)
+    # ------------------------------------------------------------
+
+    def open_settings(self):
+        """Show the Settings dialog (auto-check toggles and interval)."""
+        SettingsDialog(on_change=self._on_settings_changed).present(self)
+
+    def _on_settings_changed(self):
+        """Refresh whatever derives from the settings after a write.
+
+        The dialog has already persisted the new values, so this is only
+        about the UI: an interval or toggle change re-arms the background
+        check now instead of waiting for the next scan (phase 2), the
+        self-update timer re-arms with it (roadmap 5.2), and the banner
+        refresh rides on the same hook.
+        """
+        self.auto_updates.schedule()
+        self.auto_updates.schedule_self()
+        self.auto_backup.schedule()
+
+    def on_refresh_package_sources(self):
+        """A-01/phase 2: the privileged list refresh lives in updates."""
+        return self.updates.on_refresh_package_sources()
+
+    def check_update_opt_in(self):
+        """The one-time first-run prompt for the auto-check toggles (§9.1).
+
+        Both toggles default off, so the first launch offers to turn them
+        on instead of assuming consent (R2 §4.2, R3 §6.3). The prompt is
+        recorded as shown *before* it is presented: declining — or closing
+        the window — is a decision, not a reset, and the user can still
+        opt in later from Settings…. Called from ``do_activate`` rather
+        than the map handler so it runs once per launch with a mapped
+        window to present on, and never from the tests' direct window
+        construction.
+        """
+        values = settings.current()
+        if values.get("auto_check_opt_in_shown"):
+            return
+        settings.update(auto_check_opt_in_shown=True)
+
+        alert = Adw.AlertDialog.new(
+            "Check for updates in the background?",
+            "Appector can periodically check whether updates are available "
+            "for your installed apps and for Appector itself. Nothing is "
+            "downloaded or installed without you, and with this off no "
+            "background check ever runs.\n\n"
+            "You can change this at any time in Settings…",
+        )
+        alert.add_response("not-now", "Not now")
+        alert.add_response("settings", "Settings…")
+        alert.add_response("enable", "Enable checks")
+        alert.set_response_appearance("enable", Adw.ResponseAppearance.SUGGESTED)
+        # The safe answer owns the keyboard default: a reflexive Enter must
+        # not turn background checks on, only a deliberate click may.
+        alert.set_default_response("not-now")
+        alert.set_close_response("not-now")
+        alert.connect("response", self._on_update_opt_in_response)
+        alert.present(self)
+
+    def _on_update_opt_in_response(self, _alert, response):
+        if response == "enable":
+            settings.update(
+                auto_check_app_updates=True,
+                auto_check_self_updates=True,
+            )
+        elif response == "settings":
+            self.open_settings()
 
     def on_check_appector_updates(self):
         """A-01: the self-update workflow lives in the controller."""

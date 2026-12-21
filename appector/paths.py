@@ -94,6 +94,17 @@ def cache_dir() -> Path:
     return _ensure_private(preferred)
 
 
+def updates_dir() -> Path:
+    """Directory holding downloaded release updates (roadmap 5.3).
+
+    A child of the cache directory, created 0700 like everything else
+    Appector writes: the ``.deb`` staged here is installed later through
+    a privileged helper, so no other user may be able to swap it between
+    the download and the install.
+    """
+    return _ensure_private(cache_dir() / "updates")
+
+
 def appimage_dir() -> Path:
     """Per-user directory holding Appector-managed AppImage copies."""
     return _home() / ".local" / "share" / APP_NAME / "appimages"

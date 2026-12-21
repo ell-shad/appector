@@ -218,3 +218,38 @@ the reviews demand (no arbitrary-code injection, no name spoofing, named
 polkit actions visible to the user) are all present. A richer batch-undo
 or preview-before-remove capability for Snap/Flatpak would belong in a
 separate ADR when the complexity warrants it.
+
+## Amendment (S-1): authorization defaults (roadmap phase 0.5)
+
+The original policy set `auth_admin_keep` for all eleven actions on every
+subject class. R2 S-1 flagged that a briefly-cached consent is the wrong
+default for exactly the operations whose polkit prompt is the consent
+boundary: one authentication in a session could be replayed for a later
+removal or install the user never saw a prompt for, `allow_inactive` cached
+consent for a session that was not even focused, and `allow_any` let a
+remote session authorize at all.
+
+**Decision** (adopted — the UX cost is one extra prompt per distinct
+operation inside a batch):
+
+| Subject class | Value | Rationale |
+|---|---|---|
+| `allow_any` | `no` | A remote session never authorizes the helper; Appector is a local GUI. |
+| `allow_inactive` | `auth_admin` | A local but inactive session authenticates every time — no caching for a session that is not focused. |
+| `allow_active` (install/remove/purge/autoremove) | `auth_admin` | Every operation that changes the installed package set prompts on **every** run: the prompt names exactly the operation being authorized, so consent can never be replayed from an earlier one. |
+| `allow_active` (update actions) | `auth_admin_keep` | `apt-update`, `apt-upgrade`, `snap-update`, `flatpak-update-system` keep the briefly-cached consent: they are low-risk, a check-and-update pass touches several of them in sequence, and the background check (`interactive=False`) never reaches polkit at all. |
+
+The split is enforced in CI at both ends:
+`tests/test_packaging.py::test_authorization_defaults_match_the_reviewed_matrix`
+parses the source policy on every run, and the VM `pkaction` test asserts the
+same matrix against the installed file.
+
+Consequences:
+
+- a mixed batch removal can now prompt once per package manager (APT, Snap,
+  Flatpak) instead of once per session — deliberate; each prompt names its
+  own operation;
+- Phase 3's self-install (`install-deb`) authenticates on every run, which
+  is what hardens the path R2 §6 priority 1 flagged;
+- a background or unattended flow can never inherit a cached removal
+  consent, because no removal consent is ever cached.

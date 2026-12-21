@@ -25,10 +25,12 @@ from pathlib import Path
 from gi.repository import Gio, GLib, Gtk
 
 from ...actions import install_flatpak_ref_batch
+from ..._proc import _log_action
 from ...flow import FlowState
 from ...managers.appimage import install_appimage_batch
 from ...managers.flatpak import install_flatpak_app_id_batch
 from ...managers.deb import install_deb_batch, review_deb_batch
+from ..dialogs import confirm_flow
 from ..progress_dialog import TaskProgressDialog
 from ..review_dialogs import FlatpakRefReviewDialog
 from ..tasks import run_async
@@ -44,6 +46,39 @@ class InstallFilesController:
         self._flatpakref_review = None
         self._flatpakref_staged = None
         self._flatpakref_reviewed_fields = None
+        # One-shot "this batch finished" callback for a caller that needs
+        # the outcome of the install it handed over (the 5.3 self-update
+        # reports its restart toast here). Cleared the moment it runs —
+        # or the moment the batch is abandoned — so it can never fire for
+        # an unrelated later install, and bound to the flow it was
+        # registered for so a batch that never started cannot leave a
+        # hook behind either.
+        self._completion_hook = None
+        self._hook_flow = None
+
+    def set_completion_hook(self, hook):
+        """Register (or, with ``None``, clear) the one-shot finish hook."""
+        self._completion_hook = hook
+        self._hook_flow = None  # bound when the batch actually begins
+
+    def _abandon_completion_hook(self, reason):
+        """Report to the pending caller that its batch will never run.
+
+        A declined or un-reviewable batch has no
+        :meth:`on_install_files_batch_finished` to fire the hook, so the
+        caller would otherwise wait for a completion that can never come
+        (and keep its own "install in progress" state set forever).
+        """
+        hook, self._completion_hook = self._completion_hook, None
+        self._hook_flow = None
+        if hook is None:
+            return
+        try:
+            hook(False, reason)
+        except Exception as error:  # a hook must never break the report
+            _log_action(
+                f"INSTALL_HOOK_FAILED error={type(error).__name__}: {error}"
+            )
 
 
     # ------------------------------------------------------------
@@ -219,9 +254,18 @@ class InstallFilesController:
         user_install,
         delete_source,
     ):
+        """Begin the review→install flow for the given files.
+
+        Returns the flow it started, or ``None`` when another operation
+        holds the gate — a caller that registered a completion hook needs
+        that answer to know whether its batch will ever run.
+        """
         flow = self.window.begin_flow("deb install")
         if flow is None:
-            return
+            return None
+        if self._completion_hook is not None:
+            # Bound here: only this batch may fire the registered hook.
+            self._hook_flow = flow
         dialog = TaskProgressDialog(
             self.window,
             "Reviewing Debian packages",
@@ -247,6 +291,7 @@ class InstallFilesController:
             ),
             name="deb-review",
         )
+        return flow
 
     def deb_install_review_worker(
         self,
@@ -287,6 +332,7 @@ class InstallFilesController:
         self.window._close_flow_dialog(dialog, "ok", release=False)
 
         if review is None:
+            self._abandon_completion_hook("The package could not be reviewed.")
             self.window._finish_flow(flow, "failed")
             self.window._release_flow(flow)
             self.window.show_message(
@@ -301,11 +347,20 @@ class InstallFilesController:
         # systemd units) instead of a text dump.
         from ..review_dialogs import DebReviewDialog
 
-        confirmed = {"accepted": False}
-
-        def on_install():
-            confirmed["accepted"] = True
-            self.start_install_files_batch(
+        review_dialog = DebReviewDialog(
+            self.window,
+            review,
+            on_install=None,  # set below
+            delete_source=delete_source,
+        )
+        on_install, connect_closed = confirm_flow(
+            self.window,
+            flow,
+            on_declined=lambda: (
+                self._abandon_completion_hook("Installation declined."),
+                review.close(),
+            ),
+            on_confirmed=lambda: self.start_install_files_batch(
                 review.staged_paths,
                 flatpakref_paths,
                 appimage_paths,
@@ -313,34 +368,10 @@ class InstallFilesController:
                 delete_source,
                 review,
                 flow=flow,
-            )
-
-        def check_consent(*_args):
-            # The dialog closes itself *before* running the install
-            # handler, so the verdict is read one idle turn later.
-            if confirmed["accepted"]:
-                return False
-            if flow.terminal:
-                # A second "closed" must not discard the review or reopen
-                # the gate twice: the decline path is idempotent.
-                return False
-            # Declined: nothing ran, so the staged copies are discarded
-            # here — the batch worker only closes the review when it runs.
-            review.close()
-            self.window._finish_flow(flow, "cancelled")
-            self.window._release_flow(flow)
-            return False
-
-        review_dialog = DebReviewDialog(
-            self.window,
-            review,
-            on_install=on_install,
-            delete_source=delete_source,
+            ),
         )
-        review_dialog.connect(
-            "closed", lambda *_args: GLib.idle_add(check_consent)
-        )
-        flow.ask_confirmation()
+        review_dialog._on_install = on_install
+        connect_closed(review_dialog)
         review_dialog.present(self.window)
         return False
 
@@ -444,6 +475,20 @@ class InstallFilesController:
         )
 
     def on_install_files_batch_finished(self, flow, dialog, success, message):
+        # One-shot and flow-bound: whoever registered the hook gets
+        # exactly this batch's outcome, and no later install can inherit
+        # it — a hook registered for another (or no) batch is left alone.
+        hook = None
+        if self._completion_hook is not None and self._hook_flow == flow:
+            hook, self._completion_hook = self._completion_hook, None
+            self._hook_flow = None
+        if hook is not None:
+            try:
+                hook(success, message)
+            except Exception as error:  # a hook must never break the report
+                _log_action(
+                    f"INSTALL_HOOK_FAILED error={type(error).__name__}: {error}"
+                )
         self.window._finish_flow(flow, "ok" if success else "failed")
         if dialog is not None:
             self.window.reload()

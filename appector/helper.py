@@ -31,16 +31,28 @@ import threading
 from pathlib import Path
 
 from ._proc import APT_NONINTERACTIVE_OPTIONS, _run_command_raw
-from .plans import Plan, check_apt_removal_plan, check_apt_upgrade_plan
+from .plans import (
+    Plan,
+    check_apt_install_plan,
+    check_apt_removal_plan,
+    check_apt_upgrade_plan,
+    removal_grew,
+)
 # ASYNC-1: the helper's `message` is what a dialog renders, so every
 # handler maps failures through the shared exit-code/stderr mapper
 # instead of handing back the command's raw output.
 from .result import describe_exit
 from .policy import (
     APT_MAX_REMOVALS,
+    APT_SOURCE_URL_RE,
+    APT_SPEC_RE,
+    FLATPAK_REF_RE,
+    SNAP_NAME_RE,
     _is_safe_package_id,
+    _parse_apt_simulation_install_set,
     _parse_apt_simulation_removed_packages,
 )
+from . import residual
 
 PROTOCOL_VERSION = 1
 
@@ -50,6 +62,20 @@ MAX_PACKAGES = {
     "remove-snap": 100,
     "remove-flatpak-system": 100,
     "snap-update": 100,
+    # A restore may legitimately name a whole machine's missing set, so the
+    # install actions get the plan cap (1000) rather than the removal cap.
+    "apt-install": 1000,
+    "snap-install": 100,
+    "install-flatpak-system": 100,
+}
+
+# Per-action `options` surface (P1-A). An action absent from this map must
+# not send `options` at all.
+ALLOWED_OPTIONS = {
+    "purge-residual": frozenset({"skip_unreadable_backup"}),
+    # The repository URL and its keyring travel as options because the
+    # handler reads them back from the normalized request.
+    "enable-apt-repo": frozenset({"repo_url", "keyring_url"}),
 }
 
 ALLOWED_ACTIONS = {
@@ -64,12 +90,25 @@ ALLOWED_ACTIONS = {
     "apt-upgrade",
     "flatpak-update-system",
     "snap-update",
+    # Restore installs (roadmap §6.3): symmetric to the remove/update
+    # actions, plan-bound the same way, authenticated on every run.
+    "apt-install",
+    "snap-install",
+    "install-flatpak-system",
+    # Backup/restore Layer 2 (roadmap Phase 6, item 6.4e): plan-bound,
+    # authenticated on every run.
+    "restore-conffiles",
+    # Undo last operation (roadmap Phase 6, item 6.4g).
+    "undo-last-operation",
+    # Enable APT repository (roadmap Phase 6, item 6.4f).
+    "enable-apt-repo",
 }
 
 NONCE_RE = re.compile(r"^[0-9a-f]{32}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-SNAP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
-FLATPAK_REF_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9._-]+)*$")
+# SNAP_NAME_RE / FLATPAK_REF_RE come from .policy next to the APT rule, so
+# the client's backup validation and this root-side validation share one
+# definition (F15).
 DEB_PATH_RE = re.compile(r"^/[^\n]+\.[Dd][Ee][Bb]$")
 FLATPAKREF_PATH_RE = re.compile(r"^/[^\n]+\.[Ff][Ll][Aa][Tt][Pp][Aa][Kk][Rr][Ee][Ff]$")
 
@@ -80,7 +119,18 @@ MAX_OUTPUT_EVENTS = 100000
 # anything larger is a mistake or an attempt to exhaust the helper.
 MAX_REQUEST_BYTES = 1024 * 1024
 
+# A purge backup manifest is a handful of KB; anything much larger is
+# not something a conffile restore should read into memory.
+PURGE_MANIFEST_MAX_BYTES = 4 * 1024 * 1024
+
 HELPER_STAGING_ROOT = Path("/var/lib/appector/staging")
+
+# Where enable-apt-repo writes (root-owned). Module-level so tests can
+# point them at a temporary directory instead of the live system.
+APT_SOURCES_DIR = Path("/etc/apt/sources.list.d")
+APT_KEYRINGS_DIR = Path("/etc/apt/keyrings")
+APT_REPO_FILE_NAME = "appector-extra.list"
+KEYRING_MAX_BYTES = 1024 * 1024
 
 
 class RequestError(Exception):
@@ -130,7 +180,8 @@ def validate_request(request):
     _require(isinstance(request, dict), "Request must be a JSON object.")
 
     allowed_keys = {"version", "action", "nonce", "packages", "purge",
-                    "plan", "plan_hash", "files", "installation", "options"}
+                    "plan", "plan_hash", "files", "installation", "options",
+                    "backup_dir"}
     unknown = set(request) - allowed_keys
     _require(not unknown, f"Unknown request fields: {', '.join(sorted(unknown))}.")
 
@@ -154,7 +205,8 @@ def validate_request(request):
 
     if action in {"remove-apt", "purge-residual", "remove-snap",
                   "remove-flatpak-system", "apt-upgrade", "flatpak-update-system",
-                  "snap-update"}:
+                  "snap-update", "apt-install", "snap-install",
+                  "install-flatpak-system"}:
         packages = _string_list(request.get("packages"), "packages",
                                 MAX_PACKAGES.get(action, 100))
         _require(packages, "At least one package identity is required.")
@@ -166,26 +218,45 @@ def validate_request(request):
                     _is_safe_package_id(package_id),
                     f"Unsafe APT package identity: {package_id!r}",
                 )
-        elif action in {"remove-snap", "snap-update"}:
+        elif action == "apt-install":
+            # Restore may pin a recorded version ("name=version"): the name
+            # half must be a safe package id and the version half a Debian
+            # version, or the plain id form applies.
+            for package_id in packages:
+                _require(
+                    _is_safe_package_id(package_id)
+                    or APT_SPEC_RE.match(package_id),
+                    f"Unsafe APT package identity: {package_id!r}",
+                )
+        elif action in {"remove-snap", "snap-update", "snap-install"}:
             for package_id in packages:
                 _require(
                     SNAP_NAME_RE.match(package_id),
                     f"Unsafe snap name: {package_id!r}",
                 )
-        elif action == "remove-flatpak-system":
+        elif action in {"remove-flatpak-system", "install-flatpak-system"}:
             for package_id in packages:
                 _require(
                     FLATPAK_REF_RE.match(package_id),
                     f"Unsafe Flatpak ref: {package_id!r}",
                 )
 
-    if action in {"remove-apt", "purge-residual", "apt-autoremove", "apt-upgrade"}:
+    if action in {"remove-apt", "purge-residual", "apt-autoremove",
+                  "apt-upgrade", "install-deb", "apt-install",
+                  "snap-install", "install-flatpak-system",
+                  # Roadmap Phase 6: the three restore/undo/repo actions are
+                  # plan-bound like every other mutation (ADR-0003). They
+                  # must be parsed here or the per-action plan checks below
+                  # raise KeyError instead of a clean RequestError.
+                  "restore-conffiles", "undo-last-operation",
+                  "enable-apt-repo"}:
         # The plan binds execution to the previewed transaction (S4).
         plan_payload = request.get("plan")
         _require(isinstance(plan_payload, dict), "A confirmed plan is required.")
         plan_keys = set(plan_payload)
         _require(
-            plan_keys <= {"action", "package_ids", "removed_preview", "text", "plan_hash"},
+            plan_keys <= {"action", "package_ids", "removed_preview", "text",
+                          "plan_hash", "effects"},
             f"Unknown plan fields: {', '.join(sorted(plan_keys))}.",
         )
         plan = Plan(
@@ -197,6 +268,9 @@ def validate_request(request):
                 plan_payload.get("removed_preview", []), "plan.removed_preview", 5000
             ),
             text="",
+            effects=_string_list(
+                plan_payload.get("effects", []), "plan.effects", 5000
+            ),
         )
         normalized["plan"] = plan
         normalized["plan_hash"] = request.get("plan_hash")
@@ -211,10 +285,23 @@ def validate_request(request):
         )
 
     if action == "remove-apt":
-        normalized["purge"] = bool(request.get("purge", False))
+        # P1-A: coercion is not validation — the non-empty string "false"
+        # is truthy, so the flag must be a real JSON boolean before it may
+        # choose between `apt-get remove` and the destructive
+        # `apt-get purge` (which also deletes configuration files).
+        purge = request.get("purge", False)
+        _require(type(purge) is bool, "Field 'purge' must be a JSON boolean.")
+        normalized["purge"] = purge
+        # The flag and the confirmed plan must describe the same operation:
+        # a purge may only execute against a purge plan, a remove only
+        # against a remove plan — including the explicit batch variants.
+        expected = (
+            {"purge", "batch-purge"} if purge else {"remove", "batch-remove"}
+        )
         _require(
-            normalized["plan"].action in {"remove", "purge", "batch-remove"},
-            "Plan action does not match a removal.",
+            normalized["plan"].action in expected,
+            "Plan action does not match the requested remove/purge "
+            "operation; preview the operation again.",
         )
 
     if action == "apt-upgrade":
@@ -225,6 +312,37 @@ def validate_request(request):
         _require(
             not normalized["plan"].removed_preview,
             "An upgrade plan must not preview any removals.",
+        )
+
+    if action == "apt-install":
+        # Roadmap §6.3: a restore install is bound to its simulated plan
+        # exactly like an upgrade is — same set, no previewed removals.
+        _require(
+            normalized["plan"].action == "apt-install",
+            "Plan action does not match a package install.",
+        )
+        _require(
+            not normalized["plan"].removed_preview,
+            "An install plan must not preview any removals.",
+        )
+
+    if action in {"snap-install", "install-flatpak-system"}:
+        _require(
+            normalized["plan"].action == action,
+            "Plan action does not match a package install.",
+        )
+
+    if action == "install-deb":
+        # P1-C: the install executes only against the plan its review
+        # confirmed — reviewed identities plus the reviewed simulation's
+        # install/upgrade and removal sets.
+        _require(
+            normalized["plan"].action == "install-deb",
+            "Plan action does not match a package install.",
+        )
+        _require(
+            normalized["plan"].package_ids,
+            "An install plan must name the reviewed packages.",
         )
 
     if action == "apt-autoremove":
@@ -291,13 +409,139 @@ def validate_request(request):
             normalized_files.append({"path": path, "sha256": sha256})
         normalized["files"] = normalized_files
 
+    # P1-A: `options` is a strict, per-action surface. Unknown options are
+    # rejected instead of silently ignored, and every value's type is
+    # checked — a truthy string must never flip a behavioural switch.
+    options = request.get("options")
+    if options is None:
+        options = {}
+    _require(isinstance(options, dict), "Field 'options' must be a JSON object.")
+    allowed_options = ALLOWED_OPTIONS.get(action, frozenset())
+    if not allowed_options:
+        _require(
+            options == {},
+            "Field 'options' is not accepted for this action.",
+        )
+    else:
+        unknown_options = set(options) - set(allowed_options)
+        _require(
+            not unknown_options,
+            f"Unknown options: {', '.join(sorted(unknown_options))}.",
+        )
+
     if action == "purge-residual":
-        normalized["skip_unreadable_backup"] = bool(
-            (request.get("options") or {}).get("skip_unreadable_backup", False)
+        skip = options.get("skip_unreadable_backup", False)
+        _require(
+            type(skip) is bool,
+            "Option 'skip_unreadable_backup' must be a JSON boolean.",
+        )
+        normalized["skip_unreadable_backup"] = skip
+        # The residual purge always runs `apt-get purge`; only the matching
+        # purge plan may authorise it.
+        _require(
+            normalized["plan"].action == "purge",
+            "Plan action does not match a residual purge.",
+        )
+
+    if action == "restore-conffiles":
+        # Roadmap Phase 6, item 6.4e: restore conffiles from a pre-purge
+        # backup. Bound to a confirmed plan exactly like apt-install —
+        # same set, no previewed removals.
+        packages = _string_list(request.get("packages"), "packages", 1000)
+        _require(packages, "At least one package identity is required.")
+        normalized["packages"] = packages
+        for package_id in packages:
+            _require(
+                _is_safe_package_id(package_id),
+                f"Unsafe package identity: {package_id!r}",
+            )
+        _require(
+            normalized["plan"].action == "restore-conffiles",
+            "Plan action does not match a conffile restore.",
         )
         _require(
-            normalized["plan"].action in {"purge", "batch-remove"},
-            "Plan action does not match a residual purge.",
+            not normalized["plan"].removed_preview,
+            "A restore plan must not preview any removals.",
+        )
+        # The plan must name exactly the packages being restored, so a
+        # reviewed plan cannot be replayed against a different set.
+        _require(
+            sorted(normalized["plan"].package_ids) == sorted(packages),
+            "Plan packages do not match the packages being restored.",
+        )
+        # The backup directory is optional: when absent, restore from the
+        # most recent matching backup.
+        backup_dir = request.get("backup_dir")
+        if backup_dir is not None:
+            _require(
+                isinstance(backup_dir, str)
+                and backup_dir.startswith("/var/backups/appector/"),
+                "Backup directory must be under /var/backups/appector/.",
+            )
+            normalized["backup_dir"] = backup_dir
+
+    if action == "undo-last-operation":
+        # Roadmap Phase 6, item 6.4g: undo last destructive operation by
+        # restoring conffiles from the last pre-purge backup. Bound to a
+        # plan like any other mutation.
+        packages = _string_list(request.get("packages"), "packages", 1000)
+        _require(packages, "At least one package identity is required.")
+        normalized["packages"] = packages
+        for package_id in packages:
+            _require(
+                _is_safe_package_id(package_id),
+                f"Unsafe package identity: {package_id!r}",
+            )
+        _require(
+            normalized["plan"].action == "undo-last-operation",
+            "Plan action does not match an undo operation.",
+        )
+        _require(
+            not normalized["plan"].removed_preview,
+            "An undo plan must not preview any removals.",
+        )
+        _require(
+            sorted(normalized["plan"].package_ids) == sorted(packages),
+            "Plan packages do not match the packages being restored.",
+        )
+
+    if action == "enable-apt-repo":
+        # Roadmap Phase 6, item 6.4f: enable an APT repository. The plan
+        # binds the reviewed URL to the URL that is written, so the
+        # previewed repository is the one root configures.
+        repo_url = options.get("repo_url")
+        _require(
+            isinstance(repo_url, str)
+            # 512 matches the plan's per-package string cap, so a URL that
+            # validates here also survives plan parsing.
+            and len(repo_url) <= 512
+            and APT_SOURCE_URL_RE.match(repo_url),
+            f"Repo URL must be an HTTPS URL without whitespace: {repo_url!r}",
+        )
+        normalized["repo_url"] = repo_url
+
+        keyring_url = options.get("keyring_url")
+        if keyring_url is not None:
+            _require(
+                isinstance(keyring_url, str)
+                and len(keyring_url) <= 512
+                and APT_SOURCE_URL_RE.match(keyring_url),
+                f"Keyring URL must be an HTTPS URL without whitespace: "
+                f"{keyring_url!r}",
+            )
+            normalized["keyring_url"] = keyring_url
+
+        _require(
+            normalized["plan"].action == "enable-apt-repo",
+            "Plan action does not match a repository enable.",
+        )
+        _require(
+            not normalized["plan"].removed_preview,
+            "A repository plan must not preview any removals.",
+        )
+        _require(
+            normalized["plan"].package_ids == [repo_url],
+            "Plan package does not match the requested repository.",
         )
 
     return normalized
@@ -522,6 +766,22 @@ def handle_install_deb(request, stream):
     apt_get = shutil.which("apt-get")
     if not apt_get:
         return {"ok": False, "message": "apt-get is not available."}
+    dpkg_deb = shutil.which("dpkg-deb")
+    if not dpkg_deb:
+        return {"ok": False, "message": "dpkg-deb is not available."}
+
+    plan = request.get("plan")
+    # P1-C: the confirmed install plan is the contract this handler must
+    # satisfy; validation already demands it, but the handler is the last
+    # authority before anything runs as root.
+    if plan is None or getattr(plan, "action", None) != "install-deb":
+        return {
+            "ok": False,
+            "message": (
+                "A confirmed install plan from a package review is "
+                "required; review the packages again."
+            ),
+        }
 
     try:
         HELPER_STAGING_ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -535,6 +795,94 @@ def handle_install_deb(request, stream):
             staged = _stage_deb_sources(request["files"], staging_dir)
         except RequestError as error:
             return {"ok": False, "message": str(error)}
+
+        # P1-C: identity binding — the staged, hash-verified root copies
+        # must be exactly the packages the review confirmed. The digests
+        # prove the bytes; this proves the packages inside them.
+        staged_names = []
+        for path in staged:
+            status, output = _run_command_raw(
+                [dpkg_deb, "--field", str(path), "Package"],
+                timeout=60,
+                env_overrides={"LC_ALL": "C"},
+            )
+            name = (
+                output.strip().splitlines()[0].strip()
+                if status == 0 and output.strip()
+                else ""
+            )
+            if status != 0 or not name:
+                return {
+                    "ok": False,
+                    "message": (
+                        f"Could not read the package name from {path.name}; "
+                        "nothing was installed."
+                    ),
+                }
+            staged_names.append(name)
+        if set(staged_names) != set(plan.package_ids):
+            return {
+                "ok": False,
+                "message": (
+                    "The staged packages do not match the confirmed plan "
+                    f"(plan: {', '.join(sorted(plan.package_ids))}; "
+                    f"staged: {', '.join(sorted(set(staged_names)))}). "
+                    "Nothing was installed; review the packages again."
+                ),
+            }
+
+        # P1-C: re-simulate against the root-owned copies immediately
+        # before installing, and refuse on any drift from the reviewed
+        # transaction — dependency or repository state may have changed
+        # since the user confirmed the preview.
+        returncode, sim_output, simulated_removed = _simulate_apt(
+            apt_get, ["install"], [str(path) for path in staged]
+        )
+        if returncode != 0:
+            # ASYNC-1: a mapped sentence, not the raw simulation output.
+            return {
+                "ok": False,
+                "message": describe_exit(
+                    returncode, sim_output, "APT simulation"
+                ),
+            }
+
+        extra_removed = removal_grew(plan.removed_preview, simulated_removed)
+        if extra_removed:
+            return {
+                "ok": False,
+                "message": (
+                    "The APT transaction changed since it was reviewed — "
+                    "the re-simulation would now also remove:\n\n"
+                    + "\n".join(f"• {name}" for name in extra_removed)
+                    + "\n\nNothing was installed; review the packages again."
+                ),
+            }
+
+        actual_install = set(_parse_apt_simulation_install_set(sim_output))
+        planned_install = set(plan.effects)
+        if actual_install != planned_install:
+            added = sorted(actual_install - planned_install)
+            gone = sorted(planned_install - actual_install)
+            details = []
+            if added:
+                details.append(
+                    "now also installs/upgrades:\n"
+                    + "\n".join(f"• {name}" for name in added)
+                )
+            if gone:
+                details.append(
+                    "no longer installs/upgrades:\n"
+                    + "\n".join(f"• {name}" for name in gone)
+                )
+            return {
+                "ok": False,
+                "message": (
+                    "The APT transaction changed since it was reviewed — it "
+                    + " and it ".join(details)
+                    + "\n\nNothing was installed; review the packages again."
+                ),
+            }
 
         command = _apt_command(
             apt_get,
@@ -642,8 +990,25 @@ def handle_remove_apt(request, stream):
         return {"ok": False, "message": "apt-get is not available."}
 
     packages = request["packages"]
-    plan = request["plan"]
-    action = "purge" if request.get("purge") else "remove"
+    plan = request.get("plan")
+    # P1-A: validate_request() already binds the flag to the plan; re-check
+    # here because *this* function chooses between `remove` and `purge`.
+    # A contradictory request must refuse before any simulation or command.
+    purge = request.get("purge", False)
+    if not isinstance(purge, bool):
+        return {"ok": False, "message": "Field 'purge' must be a JSON boolean."}
+    expected = (
+        {"purge", "batch-purge"} if purge else {"remove", "batch-remove"}
+    )
+    if plan is not None and getattr(plan, "action", None) not in expected:
+        return {
+            "ok": False,
+            "message": (
+                "Plan action does not match the requested remove/purge "
+                "operation; preview the operation again."
+            ),
+        }
+    action = "purge" if purge else "remove"
 
     returncode, output, actual_removed = _simulate_apt(apt_get, [action], packages)
     if returncode != 0:
@@ -663,27 +1028,22 @@ def handle_remove_apt(request, stream):
         return {"ok": False, "message": message}
 
     backup_note = ""
-    if request.get("purge"):
+    if purge:
         # S-01: the confirmation dialog promises that configuration files
         # are backed up as root before a purge, so make that true instead of
         # running apt-get purge with no copy.
         from . import residual as residual_module
 
-        user = _target_user()
-        if user is not None:
-            os.environ["HOME"] = user.pw_dir
-            os.environ.pop("XDG_STATE_HOME", None)
         try:
             backup_dir, backed_up_count = (
-                residual_module._backup_residual_conffiles(packages)
+                residual_module._backup_user_conffiles(packages)
             )
         except OSError as error:
             return {
                 "ok": False,
                 "message": f"Backup failed; purge not run:\n{error}",
             }
-        if user is not None and backup_dir is not None:
-            _chown_tree(backup_dir, user.pw_uid, user.pw_gid)
+        if backup_dir is not None:
             backup_note = (
                 f"Pre-purge configuration backup written to {backup_dir} "
                 f"({backed_up_count} file(s))."
@@ -724,14 +1084,7 @@ def handle_purge_residual(request, stream):
 
     from . import residual as residual_module
 
-    user = _target_user()
     backup_note = ""
-    backup_dir = None
-    if user is not None:
-        # Write the backup into the invoking user's state directory so they
-        # can inspect and restore it; the copy is chowned to them.
-        os.environ["HOME"] = user.pw_dir
-        os.environ.pop("XDG_STATE_HOME", None)
 
     try:
         status_map = residual_module._dpkg_status_map()
@@ -767,15 +1120,14 @@ def handle_purge_residual(request, stream):
         }
 
     try:
-        backup_dir, backed_up_count = residual_module._backup_residual_conffiles(
+        backup_dir, backed_up_count = residual_module._backup_user_conffiles(
             packages,
             skip_unreadable=request.get("skip_unreadable_backup", False),
         )
     except OSError as error:
         return {"ok": False, "message": f"Backup failed; purge not run:\n{error}"}
 
-    if user is not None and backup_dir is not None:
-        _chown_tree(backup_dir, user.pw_uid, user.pw_gid)
+    if backup_dir is not None:
         backup_note = (
             f"Pre-purge configuration backup written to {backup_dir} "
             f"({backed_up_count} file(s))."
@@ -783,6 +1135,8 @@ def handle_purge_residual(request, stream):
         stream.emit(
             "backup", path=str(backup_dir), files=backed_up_count
         )
+    else:
+        backup_note = ""
 
     def _abort(message):
         # S9: a backup made for a purge that never starts is discarded
@@ -846,30 +1200,233 @@ def handle_purge_residual(request, stream):
     }
 
 
-def _chown_tree(root, uid, gid):
-    """Hand a root-written backup to the invoking user.
+def _atomic_write(path, payload, mode=0o644):
+    """Write *payload* to *path* via a same-directory temp file + rename.
 
-    Symlinks are never followed: the backup may legitimately contain
-    symlinks (recreated conffile links), and chowning their *targets* would
-    transfer ownership of arbitrary files to the invoking user.
+    A crash or a failed download must never leave a half-written file in a
+    root-owned configuration directory.
     """
-    root = Path(root)
+    path = Path(path)
+    if isinstance(payload, str):
+        payload = payload.encode("utf-8")
+    descriptor, temp_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+    )
     try:
-        for dirpath, _dirnames, filenames in os.walk(root):
-            os.chown(dirpath, uid, gid, follow_symlinks=False)
-            for filename in filenames:
-                try:
-                    os.chown(
-                        Path(dirpath) / filename,
-                        uid,
-                        gid,
-                        follow_symlinks=False,
-                    )
-                except OSError:
-                    pass
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_name, mode)
+        os.replace(temp_name, path)
     except OSError:
-        pass
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
 
+
+def _resolve_purge_backup(backup_dir_name):
+    """Resolve a purge-backup directory to a root-owned backup dir.
+
+    Returns ``(backup_dir, error_message)``. The directory must live under
+    the root-owned backup root (S-2), which also rejects ``..`` traversal
+    out of ``/var/backups/appector``.
+    """
+    root = residual.backup_root_dir().resolve()
+    candidate = Path(str(backup_dir_name))
+    try:
+        resolved = candidate.resolve()
+    except OSError as error:
+        return None, f"Backup directory is unreadable: {error}"
+    if resolved == root or not resolved.is_relative_to(root):
+        return None, (
+            f"Backup directory must be under {root}; refusing {candidate}."
+        )
+    return resolved, None
+
+
+def _safe_backup_file(backup_dir, rel_path):
+    """Join a manifest-relative backup file onto *backup_dir*.
+
+    Returns ``None`` for absolute paths and for anything that resolves
+    outside the backup directory: an untrusted manifest must not be able
+    to point root at an arbitrary file.
+    """
+    if not isinstance(rel_path, str) or not rel_path:
+        return None
+    if rel_path.startswith(("/", "\\")):
+        return None
+    parts = rel_path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    try:
+        resolved = (backup_dir / rel_path).resolve()
+    except OSError:
+        return None
+    if not resolved.is_relative_to(backup_dir):
+        return None
+    return resolved
+
+
+def _restore_conffiles_from_backup(backup_dir, packages):
+    """Restore conffiles for *packages* from one pre-purge backup.
+
+    Shared by ``restore-conffiles`` and ``undo-last-operation``: the two
+    actions differ only in how the backup directory is chosen. Writes go
+    only into allowlisted system paths (S-2), and only from files that are
+    inside *backup_dir*.
+    """
+    manifest_path = backup_dir / "manifest.json"
+    try:
+        if manifest_path.stat().st_size > PURGE_MANIFEST_MAX_BYTES:
+            return {
+                "ok": False,
+                "message": "Backup manifest is too large to trust; "
+                           "nothing restored.",
+            }
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        return {
+            "ok": False,
+            "message": f"Backup manifest is unreadable: {error}",
+        }
+
+    if manifest.get("status") != "complete":
+        return {
+            "ok": False,
+            "message": (
+                f"Backup at {backup_dir} is incomplete "
+                f"(status={manifest.get('status')!r}). Nothing restored."
+            ),
+        }
+
+    backed_up_packages = set(manifest.get("packages", []))
+
+    restored = 0
+    skipped = []
+    errors = []
+
+    for package_id in packages:
+        if package_id not in backed_up_packages:
+            skipped.append(package_id)
+            continue
+
+        package_records = [
+            record
+            for record in manifest.get("files", [])
+            if package_id in record.get("packages", [])
+        ]
+        if not package_records:
+            skipped.append(package_id)
+            continue
+
+        for record in package_records:
+            source_value = record.get("path", "")
+            if not source_value:
+                continue
+
+            source_path = Path(source_value)
+
+            # Only restore to allowlisted system paths (S-2).
+            if not residual._is_allowlisted_system_path(source_path):
+                skipped.append(f"{package_id}: {source_value} not restorable")
+                continue
+
+            backup_file = _safe_backup_file(backup_dir, record.get("backup", ""))
+            if backup_file is None:
+                errors.append(
+                    f"{package_id}: {source_value} has an unsafe backup path"
+                )
+                continue
+            if not backup_file.is_file():
+                errors.append(
+                    f"{package_id}: {source_value} backup file "
+                    f"missing at {record.get('backup', '')}"
+                )
+                continue
+
+            try:
+                source_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(str(backup_file), str(source_path))
+                restored += 1
+            except OSError as error:
+                errors.append(f"{package_id}: {source_value}: {error}")
+
+    message_parts = []
+    if restored:
+        message_parts.append(f"Restored {restored} conffile(s).")
+    if skipped:
+        message_parts.append(f"Skipped {len(skipped)} (no backup or missing).")
+    if errors:
+        message_parts.append(f"Errors: {'; '.join(errors[:3])}.")
+
+    message = " ".join(message_parts) if message_parts else "Nothing to restore."
+
+    return {"ok": bool(restored) and not errors, "message": message}
+
+
+def handle_restore_conffiles(request, stream):
+    """Restore conffiles from a pre-purge backup (roadmap Phase 6, 6.4e).
+
+    Plan-bound like every mutation: the caller must present a confirmed
+    plan whose package set matches the packages being restored. Only
+    packages whose backup record still exists are restored; packages whose
+    backup was discarded are skipped. Runs as root via pkexec, so conffile
+    paths under /etc/ can be written — only into allowlisted system
+    directories (S-2), and only from inside a root-owned backup directory.
+    """
+    packages = request["packages"]
+
+    backup_dir_name = request.get("backup_dir")
+    if backup_dir_name:
+        backup_dir, error = _resolve_purge_backup(backup_dir_name)
+        if backup_dir is None:
+            return {"ok": False, "message": error}
+    else:
+        backup_dir = residual._find_latest_backup_with_packages(packages)
+        if backup_dir is None:
+            return {
+                "ok": False,
+                "message": (
+                    "No pre-purge backup found for package(s): "
+                    + ", ".join(packages)
+                    + "\nNothing to restore."
+                ),
+            }
+
+    return _restore_conffiles_from_backup(backup_dir, packages)
+
+
+def handle_undo_last_operation(request, stream):
+    """Undo the last destructive operation (roadmap Phase 6, 6.4g).
+
+    Restores the conffiles of *packages* from the most recent pre-purge
+    backup that contains them — the backup the purge itself wrote — which
+    is what "undo" means for a conffile purge. The backup is resolved
+    root-side from the root-owned backup root, so no user-writable setting
+    decides where root reads from (S-2). Best-effort: a conffile outside
+    the allowlist, or a backup already pruned by retention, is reported as
+    skipped instead of failing the operation.
+    """
+    packages = request["packages"]
+
+    backup_dir = residual._find_latest_backup_with_packages(packages)
+    if backup_dir is None:
+        return {
+            "ok": False,
+            "message": (
+                "No previous backup available to undo for package(s): "
+                + ", ".join(packages)
+                + "\nNothing to do."
+            ),
+        }
+    backup_dir, error = _resolve_purge_backup(backup_dir)
+    if backup_dir is None:
+        return {"ok": False, "message": error}
+
+    return _restore_conffiles_from_backup(backup_dir, packages)
 
 def handle_remove_snap(request, stream):
     snap = shutil.which("snap")
@@ -905,6 +1462,69 @@ def handle_snap_update(request, stream):
             if result.success
             else describe_exit(result.returncode, result.output, "Snap update")
         ),
+    }
+
+
+def handle_snap_install(request, stream):
+    """Install snaps as root (restore, roadmap §6.3); one snap per call.
+
+    ``snap install`` names a single snap, so the confirmed set runs as a
+    sequence; the first failure stops the run (fail loudly, the summary
+    says what happened) and the set is bound to the confirmed plan.
+    """
+    snap = shutil.which("snap")
+    if not snap:
+        return {"ok": False, "message": "snap is not available."}
+    packages = request["packages"]
+    if sorted(packages) != sorted(request["plan"].package_ids):
+        return {"ok": False, "message": "Install set no longer matches the confirmed plan."}
+
+    installed = 0
+    for package in packages:
+        result = _run_streaming(
+            stream, [snap, "install", "--", package], uses_apt=False
+        )
+        if not result.success:
+            # ASYNC-1: mapped sentence, never snap's raw output.
+            message = describe_exit(
+                result.returncode, result.output, f"Snap install ({package})"
+            )
+            if installed:
+                message = (
+                    f"Installed {installed} snap(s) before this failure: "
+                    f"{message}"
+                )
+            return {"ok": False, "message": message}
+        installed += 1
+    return {"ok": True, "message": "Installed."}
+
+
+def handle_install_flatpak_system(request, stream):
+    """Install Flatpak apps into the system scope as root (roadmap §6.3).
+
+    User-scope installs stay unprivileged in the client; only the system
+    scope needs the helper, symmetric to ``remove-flatpak-system``.
+    """
+    flatpak = shutil.which("flatpak")
+    if not flatpak:
+        return {"ok": False, "message": "flatpak is not available."}
+    packages = request["packages"]
+    if sorted(packages) != sorted(request["plan"].package_ids):
+        return {"ok": False, "message": "Install set no longer matches the confirmed plan."}
+    command = [
+        flatpak, "install", "-y", "--system", "--noninteractive",
+        "--", *packages,
+    ]
+    result = _run_streaming(stream, command, uses_apt=False)
+    # ASYNC-1: a sentence, never flatpak's raw output.
+    return {
+        "ok": result.success,
+        "message": (
+            "Installed."
+            if result.success
+            else describe_exit(result.returncode, result.output, "Flatpak install")
+        ),
+        "returncode": result.returncode,
     }
 
 
@@ -1031,6 +1651,51 @@ def handle_apt_upgrade(request, stream):
     }
 
 
+def handle_apt_install(request, stream):
+    """Install repository packages as root (restore, roadmap §6.3).
+
+    The mirror of ``handle_apt_upgrade``: simulate first, refuse any
+    removal, bind the executed set to the confirmed plan. A pinned
+    ``name=version`` spec is re-simulated here too, so a version that
+    disappeared between preview and execution fails loudly instead of
+    silently installing a different one (ADR-0003 simulate-to-execute).
+    """
+    apt_get = shutil.which("apt-get")
+    if not apt_get:
+        return {"ok": False, "message": "apt-get is not available."}
+    packages = request["packages"]
+
+    returncode, output, actual_removed = _simulate_apt(
+        apt_get, ["install"], packages
+    )
+    if returncode != 0:
+        # ASYNC-1: mapped sentence, not the raw simulation output.
+        return {
+            "ok": False,
+            "message": describe_exit(returncode, output, "APT simulation"),
+        }
+    install_ok, install_message = check_apt_install_plan(actual_removed)
+    if not install_ok:
+        return {"ok": False, "message": install_message}
+    if sorted(packages) != sorted(request["plan"].package_ids):
+        return {"ok": False, "message": "Install set no longer matches the confirmed plan."}
+
+    # No metadata gate: like an upgrade, installing a named package is a
+    # non-destructive operation — the no-removal simulation is the gate.
+    command = _apt_command(apt_get, ["install"], packages)
+    result = _run_streaming(stream, command, uses_apt=True)
+    # ASYNC-1: a sentence, never apt's raw output.
+    return {
+        "ok": result.success,
+        "message": (
+            "Installed."
+            if result.success
+            else describe_exit(result.returncode, result.output, "APT install")
+        ),
+        "returncode": result.returncode,
+    }
+
+
 def handle_flatpak_update_system(request, stream):
     flatpak = shutil.which("flatpak")
     if not flatpak:
@@ -1051,6 +1716,126 @@ def handle_flatpak_update_system(request, stream):
     }
 
 
+def _keyring_file_name(repo_url):
+    """Deterministic, filesystem-safe name for a repository's keyring."""
+    stem = re.sub(r"[^A-Za-z0-9._-]", "_", repo_url)[:80].strip("._-")
+    return f"appector-{stem or 'repo'}.gpg"
+
+
+def _download_keyring(keyring_url):
+    """Fetch a signing key over HTTPS, bounded in size and redirects.
+
+    Returns ``(bytes, None)`` or ``(None, message)``. The key is only
+    accepted as a keyring candidate here; the source line that references
+    it is written afterwards, so a failed download leaves the previous
+    configuration untouched.
+    """
+    _require(
+        APT_SOURCE_URL_RE.match(keyring_url),
+        f"Keyring URL must be an HTTPS URL without whitespace: "
+        f"{keyring_url!r}",
+    )
+    try:
+        result = subprocess.run(
+            [
+                "curl",
+                "--proto", "=https",
+                "--proto-redir", "=https",
+                "--max-redirs", "5",
+                "--tlsv1.2",
+                "--silent",
+                "--show-error",
+                "--location",
+                "--max-time", "30",
+                "--", keyring_url,
+            ],
+            capture_output=True,
+            timeout=45,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return None, f"Failed to download keyring from {keyring_url}: {error}"
+    if result.returncode != 0:
+        detail = (result.stderr or b"").decode("utf-8", "replace").strip()
+        return None, (
+            f"Failed to download keyring from {keyring_url}"
+            + (f": {detail}" if detail else "")
+        )
+    payload = result.stdout
+    if not payload:
+        return None, f"Keyring download from {keyring_url} was empty."
+    if len(payload) > KEYRING_MAX_BYTES:
+        return None, (
+            f"Keyring from {keyring_url} is too large "
+            f"({len(payload)} bytes)."
+        )
+    return payload, None
+
+
+def handle_enable_apt_repo(request, stream):
+    """Enable an APT repository (roadmap Phase 6, item 6.4f).
+
+    Writes one ``sources.list.d`` entry and, when a keyring URL was
+    reviewed, its signing key — plan-bound like every mutation, so the
+    repository that runs is the repository the plan named. Runs as root
+    via pkexec. The URL is re-validated here (it becomes part of a
+    root-owned apt configuration, so whitespace and newlines are refused),
+    the keyring is downloaded before anything is written, and both files
+    are written atomically. A single repository is supported: enabling
+    another overwrites ``appector-extra.list``.
+    """
+    _require(
+        request.get("action") == "enable-apt-repo",
+        f"Unexpected action: {request.get('action')!r}",
+    )
+
+    repo_url = request.get("repo_url")
+    _require(
+        isinstance(repo_url, str) and APT_SOURCE_URL_RE.match(repo_url),
+        f"Repo URL must be an HTTPS URL without whitespace: {repo_url!r}",
+    )
+
+    keyring_url = request.get("keyring_url")
+    keyring_path = None
+    if keyring_url is not None:
+        _require(
+            isinstance(keyring_url, str) and APT_SOURCE_URL_RE.match(keyring_url),
+            f"Keyring URL must be an HTTPS URL without whitespace: "
+            f"{keyring_url!r}",
+        )
+        keyring_path = APT_KEYRINGS_DIR / _keyring_file_name(repo_url)
+
+    keyring_payload = None
+    if keyring_path is not None:
+        keyring_payload, error = _download_keyring(keyring_url)
+        if error is not None:
+            return {"ok": False, "message": error}
+
+    try:
+        if keyring_payload is not None:
+            APT_KEYRINGS_DIR.mkdir(parents=True, exist_ok=True, mode=0o755)
+            _atomic_write(
+                keyring_path, keyring_payload, mode=0o644
+            )
+
+        signed_by = (
+            f"[signed-by={keyring_path}] " if keyring_path is not None else ""
+        )
+        repo_line = f"deb {signed_by}{repo_url} stable main\n"
+        APT_SOURCES_DIR.mkdir(parents=True, exist_ok=True, mode=0o755)
+        _atomic_write(
+            APT_SOURCES_DIR / APT_REPO_FILE_NAME,
+            repo_line.encode("utf-8"),
+            mode=0o644,
+        )
+    except OSError as error:
+        return {"ok": False, "message": f"Could not write repository: {error}"}
+
+    message = f"APT repository {repo_url} enabled."
+    if keyring_path is not None:
+        message += f" Signing key installed at {keyring_path}."
+    return {"ok": True, "message": message}
+
+
 HANDLERS = {
     "install-deb": handle_install_deb,
     "install-flatpak-ref": handle_install_flatpak_ref,
@@ -1063,6 +1848,12 @@ HANDLERS = {
     "apt-upgrade": handle_apt_upgrade,
     "flatpak-update-system": handle_flatpak_update_system,
     "snap-update": handle_snap_update,
+    "apt-install": handle_apt_install,
+    "snap-install": handle_snap_install,
+    "install-flatpak-system": handle_install_flatpak_system,
+    "restore-conffiles": handle_restore_conffiles,
+    "undo-last-operation": handle_undo_last_operation,
+    "enable-apt-repo": handle_enable_apt_repo,
 }
 
 

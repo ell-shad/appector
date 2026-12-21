@@ -12,6 +12,7 @@ error bookkeeping run for real.
 import subprocess
 import unittest
 from contextlib import ExitStack
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -48,6 +49,14 @@ def _check_updates(*, present, apt=(0, ""), flatpak=None, flatpak_error=None,
         )
         stack.enter_context(
             patch("appector.actions.apt_lists_age_days", return_value=1.0)
+        )
+        # Hermetic home: scanners must not see the developer's own files
+        # while these error-mapping assertions run.
+        stack.enter_context(
+            patch(
+                "pathlib.Path.home",
+                return_value=Path("/nonexistent-appector-test-home"),
+            )
         )
         if "flatpak" in present:
             stack.enter_context(
@@ -115,12 +124,14 @@ class FlatpakUpdateCheckErrorTests(unittest.TestCase):
         )
         errors = _check_updates(present=("apt", "flatpak"), flatpak=result)
 
-        self.assertEqual(
-            errors[0],
+        # Both Flatpak scopes run concurrently, so the order of errors is
+        # non-deterministic: check membership instead of index.
+        self.assertIn(
             "Flatpak update check (user) failed: "
             "error: Unable to load summary from remote flathub",
+            errors,
         )
-        self.assertNotIn("second line", errors[0])
+        self.assertNotIn("second line", " ".join(errors))
 
     def test_a_flatpak_timeout_gets_the_canonical_timeout_wording(self):
         error = subprocess.TimeoutExpired(
@@ -130,9 +141,9 @@ class FlatpakUpdateCheckErrorTests(unittest.TestCase):
             present=("apt", "flatpak"), flatpak_error=error
         )
 
-        self.assertEqual(
-            errors[0],
+        self.assertIn(
             "The Flatpak update check (user) timed out and was stopped.",
+            errors,
         )
 
 

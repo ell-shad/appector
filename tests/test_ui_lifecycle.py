@@ -241,6 +241,10 @@ class MainWindowLifecycleTests(unittest.TestCase):
         self.assertEqual(self._ui_state()["view_mode"], "grid")
 
     def test_closing_saves_the_ui_state_and_allows_the_close(self):
+        # The startup scan holds the gate as a flow, so a close is
+        # intercepted (P2/R4 §3.4); finish it first — an idle window must
+        # still save state and close.
+        self.window.populate_apps([], [], flow=self.window.coordinator.flow)
         self.window.grid_view_button.set_active(True)
 
         self.assertFalse(self.window.on_close_request())
@@ -1401,6 +1405,112 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             review.close.assert_called_once_with()
             flow.message.assert_not_called()
 
+    def test_a_completion_hook_sees_its_own_batch_outcome(self):
+        # The 5.3 self-update registers a hook so it can report the
+        # install it handed over: it must receive exactly this batch's
+        # result, exactly once — and nothing may be left registered for
+        # a later, unrelated install.
+        from appector.ui import review_dialogs
+
+        review = SimpleNamespace(
+            package_records=[{"filename": "hero.deb"}],
+            simulation="",
+            staged_paths=["/tmp/staging/hero.deb"],
+            original_paths=["/tmp/hero.deb"],
+            close=Mock(),
+        )
+        captured = {}
+        real_dialog = review_dialogs.DebReviewDialog
+
+        def _capture(*args, **kwargs):
+            dialog = real_dialog(*args, **kwargs)
+            captured["review_dialog"] = dialog
+            self.addCleanup(dialog.force_close)
+            return dialog
+
+        def _install(paths, output_callback=None, delete_source=False, review=None):
+            return True, "hero installed."
+
+        hook = Mock()
+        self.window.install_files.set_completion_hook(hook)
+
+        with self._install_workflow(Mock()), patch(
+            "appector.ui.controllers.install_files.review_deb_batch",
+            return_value=(review, None),
+        ), patch(
+            "appector.ui.review_dialogs.DebReviewDialog", side_effect=_capture
+        ), patch(
+            "appector.ui.controllers.install_files.install_deb_batch",
+            side_effect=_install,
+        ), patch(
+            "appector.ui.controllers.install_files.shutil.which",
+            return_value="/usr/bin/apt-get",
+        ):
+            self.window.install_files.start_deb_install_review(
+                ["/tmp/hero.deb"], [], [], True, False
+            )
+            self.assertTrue(_wait_until(lambda: "review_dialog" in captured))
+            captured["review_dialog"]._on_install_clicked(None)
+            self.assertTrue(
+                _wait_until(lambda: hook.called),
+                "the completion hook never fired for its own batch",
+            )
+
+        hook.assert_called_once()
+        self.assertTrue(hook.call_args.args[0])
+        self.assertIsNone(self.window.install_files._completion_hook)
+        self.assertIsNone(self.window.install_files._hook_flow)
+
+    def test_declining_the_review_tells_the_hook_that_nothing_ran(self):
+        # A declined review never reaches the batch, so the hook would
+        # otherwise wait for a completion that can never come — and the
+        # caller would keep its "install in progress" state forever.
+        from appector.ui import review_dialogs
+
+        review = SimpleNamespace(
+            package_records=[{"filename": "hero.deb"}],
+            simulation="",
+            staged_paths=["/tmp/staging/hero.deb"],
+            original_paths=["/tmp/hero.deb"],
+            close=Mock(),
+        )
+        captured = {}
+        real_dialog = review_dialogs.DebReviewDialog
+
+        def _capture(*args, **kwargs):
+            dialog = real_dialog(*args, **kwargs)
+            captured["review_dialog"] = dialog
+            self.addCleanup(dialog.force_close)
+            return dialog
+
+        hook = Mock()
+        self.window.install_files.set_completion_hook(hook)
+
+        with self._install_workflow(Mock()), patch(
+            "appector.ui.controllers.install_files.review_deb_batch",
+            return_value=(review, None),
+        ), patch(
+            "appector.ui.review_dialogs.DebReviewDialog", side_effect=_capture
+        ), patch(
+            "appector.ui.controllers.install_files.install_deb_batch"
+        ) as install:
+            self.window.install_files.start_deb_install_review(
+                ["/tmp/hero.deb"], [], [], True, False
+            )
+            self.assertTrue(_wait_until(lambda: "review_dialog" in captured))
+
+            captured["review_dialog"].close()
+            captured["review_dialog"].emit("closed")
+            self.assertTrue(
+                _wait_until(lambda: hook.called),
+                "the completion hook was never told the batch was abandoned",
+            )
+
+        hook.assert_called_once()
+        self.assertFalse(hook.call_args.args[0])
+        install.assert_not_called()
+        self.assertIsNone(self.window.install_files._completion_hook)
+
     def test_the_flatpakref_review_installs_the_staged_bytes(self):
         # S3: what Flatpak installs is the reviewed, staged copy — never the
         # original path, which could be replaced after the review.
@@ -1847,16 +1957,14 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
         # Name does not expand: GTK resets a dragged width on an expanding
         # column, which is why Name could not be resized. Only the last
         # visible column expands, so the table reaches the window edge.
+        # Installed is always visible now, so as the last column it
+        # takes the expanding role.
         self.assertFalse(self.window.column_widgets["name"].get_expand())
         self.assertFalse(self.window.column_widgets["source"].get_expand())
-        self.assertTrue(self.window.column_widgets["version"].get_expand())
-
-        # Showing Installed moves the expanding role to that column.
-        self.window.columns._set_installed_column_visible(True)
-        self.assertTrue(self.window.column_widgets["installed"].get_expand())
+        installed = self.window.column_widgets["installed"]
+        self.assertTrue(installed.get_visible())
+        self.assertTrue(installed.get_expand())
         self.assertFalse(self.window.column_widgets["version"].get_expand())
-        self.window.columns._set_installed_column_visible(False)
-        self.assertTrue(self.window.column_widgets["version"].get_expand())
 
     def test_columns_stop_at_a_minimum_width(self):
         # GTK 4 sets fixed-width to 0 on a divider drag to the left edge,
@@ -1967,8 +2075,6 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             "create_name_column",
             "create_manager_column",
             "set_image_from_icon",
-            "_set_installed_column_visible",
-            "on_toggle_installed_column",
             "_icon_pixbuf_cache",
             "on_setup_cell",
             "on_bind_cell",
@@ -1978,6 +2084,20 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
                 f"MainWindow still owns {name}",
             )
             self.assertTrue(hasattr(self.window.columns, name))
+
+        # The installed-column toggle was removed outright: the column
+        # is always visible, so neither the window nor the controller
+        # keeps a visibility switch.
+        for name in (
+            "_set_installed_column_visible",
+            "on_toggle_installed_column",
+        ):
+            self.assertFalse(hasattr(type(self.window), name))
+            self.assertFalse(
+                hasattr(self.window.columns, name),
+                f"columns still owns {name}",
+            )
+        self.assertFalse(hasattr(self.window, "show_installed_column"))
 
     def test_context_menu_region_lives_in_its_own_controller(self):
         # A-01 seam 17: the right-click hit-testing and the context
@@ -2402,6 +2522,201 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
         return buffer_.get_text(
             buffer_.get_start_iter(), buffer_.get_end_iter(), False
         )
+
+
+@unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
+class AboutDialogAndMenuTests(_MainWindowHarness, unittest.TestCase):
+    """The Appector self-update check lives in About, not the menu."""
+
+    @classmethod
+    def _menu_labels(cls, menu):
+        labels = []
+        for index in range(menu.get_n_items()):
+            section = menu.get_item_link(index, "section")
+            if section is not None:
+                labels.extend(cls._menu_labels(section))
+                continue
+            submenu = menu.get_item_link(index, "submenu")
+            if submenu is not None:
+                label = menu.get_item_attribute_value(
+                    index, "label", GLib.VariantType.new("s")
+                )
+                if label is not None:
+                    labels.append(label.get_string())
+                labels.extend(cls._menu_labels(submenu))
+                continue
+            label = menu.get_item_attribute_value(
+                index, "label", GLib.VariantType.new("s")
+            )
+            if label is not None:
+                labels.append(label.get_string())
+        return labels
+
+    @classmethod
+    def _find_button(cls, root, label):
+        if isinstance(root, Gtk.Button) and root.get_label() == label:
+            return root
+        child = root.get_first_child()
+        while child is not None:
+            found = cls._find_button(child, label)
+            if found is not None:
+                return found
+            child = child.get_next_sibling()
+        return None
+
+    @classmethod
+    def _find_by_icon(cls, root, icon_name):
+        if (
+            isinstance(root, Gtk.Button)
+            and root.get_icon_name() == icon_name
+        ):
+            return root
+        child = root.get_first_child()
+        while child is not None:
+            found = cls._find_by_icon(child, icon_name)
+            if found is not None:
+                return found
+            child = child.get_next_sibling()
+        return None
+
+    @classmethod
+    def _find_buttons_by_action(cls, root, actions):
+        found = []
+        if (
+            isinstance(root, Gtk.Button)
+            and root.get_action_name() in actions
+        ):
+            found.append(root)
+        child = root.get_first_child()
+        while child is not None:
+            found.extend(cls._find_buttons_by_action(child, actions))
+            child = child.get_next_sibling()
+        return found
+
+    def test_the_menu_no_longer_offers_the_appector_update_check(self):
+        labels = self._menu_labels(
+            self.window.primary_menu_btn.get_menu_model()
+        )
+        self.assertNotIn("Appector updates…", labels)
+        # The installed-apps check stays where it was.
+        self.assertIn("Installed app updates…", labels)
+
+    def test_the_menu_has_no_installed_column_toggle(self):
+        # The Installed column is always part of the main view now.
+        labels = self._menu_labels(
+            self.window.primary_menu_btn.get_menu_model()
+        )
+        self.assertNotIn("Show installed column", labels)
+        self.assertFalse(hasattr(self.window, "show_installed_column"))
+
+    def test_the_main_menu_is_compact_and_keeps_every_action(self):
+        model = self.window.primary_menu_btn.get_menu_model()
+        top_level = []
+        submenus = {}
+
+        def collect(menu):
+            for index in range(menu.get_n_items()):
+                section = menu.get_item_link(index, "section")
+                if section is not None:
+                    collect(section)
+                    continue
+                label = menu.get_item_attribute_value(
+                    index, "label", GLib.VariantType.new("s")
+                )
+                if label is None:
+                    continue
+                name = label.get_string()
+                submenu = menu.get_item_link(index, "submenu")
+                if submenu is not None:
+                    submenus[name] = submenu
+                else:
+                    top_level.append(name)
+
+        collect(model)
+        self.assertEqual(
+            set(submenus), {"Export", "Backup", "Tools"}
+        )
+        self.assertEqual(
+            set(top_level),
+            {
+                "Install apps…",
+                "Installed app updates…",
+                "Cleanup & residuals…",
+                "Settings…",
+                "About Appector",
+                "Quit",
+            },
+        )
+        labels = self._menu_labels(model)
+        for expected in (
+            "Install apps…",
+            "Installed app updates…",
+            "Cleanup & residuals…",
+            "Export as CSV…",
+            "Export as JSON…",
+            "Create backup…",
+            "Restore from backup…",
+            "Refresh package sources…",
+            "Enable APT repository…",
+            "Activity Log",
+            "Keyboard Shortcuts",
+            "Settings…",
+            "About Appector",
+            "Quit",
+        ):
+            self.assertIn(expected, labels)
+
+    def test_the_about_dialog_carries_the_update_check(self):
+        with patch.object(self.window, "on_check_appector_updates") as check:
+            dialog = self.window.dialogs.show_about_dialog()
+
+            # present() attached the dialog to the window; its content
+            # builds even though the harness never maps the window.
+            self.assertIsNotNone(dialog.get_property("parent"))
+            button = self._find_button(
+                dialog, "Check for Appector updates…"
+            )
+            self.assertIsNotNone(button, "no update check in the About dialog")
+            # Adw.HeaderBar supplies the dialog title; libadwaita adds
+            # the one close control itself (sheet.close in the floating
+            # sheet / window.close in a borderless window). Adding our
+            # own beside it showed two close buttons.
+            close_controls = self._find_buttons_by_action(
+                dialog, ("window.close", "sheet.close")
+            )
+            self.assertEqual(
+                len(close_controls), 1, "expected one framework close control"
+            )
+            self.assertIsNone(
+                self._find_by_icon(dialog, "window-close-symbolic"),
+                "dialog must not carry a hand-built close button",
+            )
+
+            with patch.object(dialog, "close") as close:
+                button.emit("clicked")
+
+            # The dialog closes first, then the check runs on the window
+            # (the same path the old menu item used).
+            close.assert_called_once_with()
+            check.assert_called_once_with()
+
+    @classmethod
+    def _find_injected_back_button(cls, root):
+        # Adw.HeaderBar can inject its own back button (an internal
+        # AdwBackButton) unless show-back-button is turned off.
+        if type(root).__name__ == "AdwBackButton":
+            return root
+        child = root.get_first_child()
+        while child is not None:
+            found = cls._find_injected_back_button(child)
+            if found is not None:
+                return found
+            child = child.get_next_sibling()
+        return None
+
+    def test_the_about_dialog_suppresses_the_injected_back_button(self):
+        dialog = self.window.dialogs.show_about_dialog()
+        self.assertIsNone(self._find_injected_back_button(dialog))
 
 
 @unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")

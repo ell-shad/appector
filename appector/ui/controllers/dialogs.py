@@ -156,30 +156,98 @@ class DialogsController:
         chooser.destroy()
 
     def show_about_dialog(self):
-        if hasattr(Adw, "AboutWindow"):
-            about = Adw.AboutWindow(
-                transient_for=self.window,
-                application_name="Appector",
-                version=__version__,
-                developer_name="Elshad Guliyev",
-                copyright="© 2026 Elshad Guliyev",
-                application_icon="com.appector.appector",
-                website="https://github.com/ell-shad/appector",
-            )
-            about.set_license_type(Gtk.License.GPL_3_0)
-            about.present()
-        else:
-            about = Gtk.AboutDialog(
-                transient_for=self.window,
-                modal=True,
-            )
-            about.set_program_name("Appector")
-            about.set_version(__version__)
-            about.set_comments("Unified installed app inventory")
-            about.set_website("https://github.com/ell-shad/appector")
-            about.set_logo_icon_name("com.appector.appector")
-            about.set_license_type(Gtk.License.GPL_3_0)
-            about.present()
+        """The About dialog: what Appector is, and its own update check.
+
+        "Check for Appector updates…" lives here rather than in the
+        main menu: the menu lists operations on the *installed* apps,
+        while this check is about Appector itself and belongs next to
+        the version it would replace. Adw.AboutWindow
+        has no room for extra actions, so the dialog is built here.
+        Returns the presented dialog.
+        """
+        dialog = Adw.Dialog(title="About Appector")
+        dialog.set_content_width(460)
+
+        # Adw.Dialog has no built-in chrome: Adw.HeaderBar displays the
+        # dialog title, and libadwaita adds the close control itself when
+        # the dialog is presented (floating sheet close button or window
+        # controls). Adding one here as well duplicated it.
+        header = Adw.HeaderBar()
+        header.set_show_back_button(False)
+
+        content = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL, spacing=8
+        )
+        content.set_margin_top(24)
+        content.set_margin_bottom(24)
+        content.set_margin_start(24)
+        content.set_margin_end(24)
+
+        icon = Gtk.Image.new_from_icon_name("com.appector.appector")
+        icon.set_pixel_size(128)
+        icon.set_halign(Gtk.Align.CENTER)
+        content.append(icon)
+
+        name = Gtk.Label(label="Appector")
+        name.add_css_class("title-1")
+        name.set_halign(Gtk.Align.CENTER)
+        content.append(name)
+
+        version = Gtk.Label(label=f"Version {__version__}")
+        version.add_css_class("dim-label")
+        version.set_halign(Gtk.Align.CENTER)
+        content.append(version)
+
+        description = Gtk.Label(label="Unified installed app inventory")
+        description.set_justify(Gtk.Justification.CENTER)
+        description.set_wrap(True)
+        content.append(description)
+
+        website = Gtk.LinkButton(
+            uri="https://github.com/ell-shad/appector",
+            label="github.com/ell-shad/appector",
+        )
+        website.set_halign(Gtk.Align.CENTER)
+        content.append(website)
+
+        copyright_label = Gtk.Label(label="© 2026 Elshad Guliyev")
+        copyright_label.add_css_class("dim-label")
+        copyright_label.set_halign(Gtk.Align.CENTER)
+        content.append(copyright_label)
+
+        license_label = Gtk.Label(
+            label="GNU General Public License v3.0"
+        )
+        license_label.add_css_class("dim-label")
+        license_label.set_halign(Gtk.Align.CENTER)
+        content.append(license_label)
+
+        separator = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+        separator.set_margin_top(8)
+        separator.set_margin_bottom(8)
+        content.append(separator)
+
+        check_button = Gtk.Button(
+            label="Check for Appector updates…"
+        )
+        check_button.set_halign(Gtk.Align.CENTER)
+        check_button.connect(
+            "clicked", self._on_about_check_updates_clicked, dialog
+        )
+        content.append(check_button)
+
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(header)
+        toolbar.set_content(content)
+        dialog.set_child(toolbar)
+        dialog.present(self.window)
+        return dialog
+
+    def _on_about_check_updates_clicked(self, _button, dialog):
+        # Close first: the check reports through toasts and result
+        # dialogs that belong to the main window, not to this one.
+        dialog.close()
+        self.window.on_check_appector_updates()
 
     def show_shortcuts_window(self):
         """Build the shortcuts window from the shared shortcut table.

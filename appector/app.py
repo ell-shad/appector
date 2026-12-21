@@ -23,6 +23,18 @@ class AppectorApp(Adw.Application):
         self.add_action(quit_action)
 
     def _on_quit(self, *_args):
+        # P2/R4 §3.4: while an operation runs, the window's shutdown
+        # coordinator owns the decision (keep open / cancel and exit) and
+        # quits itself once the cancellation reached a terminal state.
+        window = self.window
+        if window is not None:
+            shutdown = getattr(window, "shutdown", None)
+            if shutdown is not None and shutdown.handle_quit() is True:
+                return
+            try:
+                window.save_ui_state()
+            except Exception:
+                pass
         self.quit()
 
     def hold_files_to_open(self, paths):
@@ -46,6 +58,10 @@ class AppectorApp(Adw.Application):
             self.window = MainWindow(self)
 
         self.window.present()
+        # Roadmap §9.1: the auto-check toggles are opt-in, so the first
+        # launch offers them once. The window is mapped by now, which is
+        # what the dialog presents on.
+        self.window.check_update_opt_in()
         self._flush_pending_open_paths()
 
     def do_open(self, files, _n_files, _hint):

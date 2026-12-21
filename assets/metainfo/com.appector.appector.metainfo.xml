@@ -50,6 +50,19 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.5.0" date="2026-12-21">
+      <description>
+        <p>Update, backup/restore and privileged-helper safety release.</p>
+        <ul>
+          <li>Opt-in background checks for installed-app and Appector updates, with banners, per-row "Update available" badges and a "Has updates" filter.</li>
+          <li>Verified in-app Appector update downloads from signed release checksums, and APT-repository upgrades through the existing confirmed plan flow.</li>
+          <li>Portable inventory backup and plan-bound restore, including Flatpak/Snap app-data archives with caches excluded and size caps.</li>
+          <li>Root-owned pre-purge conffile backups with in-app Restore conffiles… and Undo last purge… actions, plus an Enable APT repository… helper action.</li>
+          <li>Stricter helper request validation, plan binding for every privileged mutation, tightened polkit defaults and shutdown/cancel coordination.</li>
+          <li>Parallel update checks with per-remote Flatpak isolation, incremental scans with cache, compact main menu, Settings/About dialogs and Snap GUI classification fixes.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.3.0" date="2026-11-14">
       <description>
         <p>Security and data-safety remediation release.</p>

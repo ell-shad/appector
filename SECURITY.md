@@ -17,7 +17,7 @@ installed-application lists.
 ## Supported versions
 
 Appector publishes full releases only; the newest published release is
-**v0.4.2**. Security fixes target that latest release, and older releases are
+**v0.5.0**. Security fixes target that latest release, and older releases are
 not maintained. Upgrade through the APT repository (or install the newest
 `.deb`) and re-check the problem there before reporting an issue that may
 already be fixed.
@@ -29,13 +29,108 @@ Releases are downloads, not a configured package source.
 
 ## Release integrity
 
-The release workflow attaches Debian packages and SHA-256 checksums to GitHub
-Releases and generates GitHub build-provenance attestations for the package.
-Attestations are not available until a release workflow succeeds. The
-checksums are not separately signed. Users can verify package provenance with
+The release workflow attaches Debian packages, `SHA256SUMS` and a detached
+signature `SHA256SUMS.asc` to GitHub Releases, and generates GitHub
+build-provenance attestations for the package. Attestations are not available
+until a release workflow succeeds.
+
+`SHA256SUMS.asc` is signed with the same archive key that signs the APT
+repository metadata (see below), inside the `public-release` environment —
+the signing key is only used after a reviewer approves the release, and a
+release whose checksums cannot be signed is not published. The package ships
+the matching public key at
+`/usr/share/keyrings/appector-archive-keyring.gpg`: `verify_checksum_signature()`
+in `appector/updater.py` checks the manifest with `gpgv` against that keyring.
+A signature that exists but does not verify fails the update closed; a host
+without `gpgv` or without the keyring (or a release published before signing
+existed) is reported as *unverified* instead of being passed off as verified —
+in that case the download still has to satisfy two independent SHA-256 checks
+(the manifest and GitHub's own asset `digest` field) plus the `dpkg-deb`
+metadata checks before a package is offered for installation at all.
+
+To verify manually:
+
+```sh
+gpgv --keyring /usr/share/keyrings/appector-archive-keyring.gpg \
+  SHA256SUMS.asc SHA256SUMS
+sha256sum --check SHA256SUMS --ignore-missing
+```
+
+(or `gpg --import apt/keys/appector-archive-keyring.asc && gpg --verify
+SHA256SUMS.asc SHA256SUMS` from a source checkout). Users can additionally
+verify package provenance with
 `gh attestation verify ./appector_<version>_all.deb --repo ell-shad/appector`.
-The in-app checker only opens a release page; it does not download or install
-package files.
+
+## In-app download of a release
+
+When no APT source backs the installed package, the update check can download
+a newer release itself. The trust chain, in order:
+
+1. only the exact assets `appector_<version>_all.deb`, `SHA256SUMS` and
+   `SHA256SUMS.asc` are accepted, and only from the release's own
+   `github.com/…/releases/download/<tag>/…` URL — redirects are followed only
+   to GitHub's asset hosts, everything else is refused before a socket opens;
+2. the files stream into a private cache directory (`0700`, files `0600`,
+   symlink-safe, size-capped, partial files removed on failure or cancel);
+3. verification runs `SHA256SUMS` → `gpgv` → `dpkg-deb` as described above and
+   discards every downloaded file on any mismatch;
+4. the release notes, size, SHA-256 digest and install source are shown, and
+   only an explicit consent hands the package to the ordinary package review
+   and the Phase-0.3 plan-bound privileged install.
+
+There is no silent install, no command executed from the download, and no
+self-replacing binary: the running process keeps its own code until you
+restart it.
+
+## Inventory and app-data backup and restore
+
+A backup file is **untrusted input**, exactly like a request that reaches
+the privileged helper, even though it never does:
+
+1. reading refuses symlinks and non-regular files, caps the manifest (16 MiB
+   compressed, 64 MiB after decompression), and gates on `kind` and `schema`
+   — an unknown schema is refused outright, never half-applied;
+2. every `apps[]` entry is re-validated field by field, and each
+   `manager`/`package_id` pair must satisfy the *same* regexes the helper
+   enforces (`SAFE_PACKAGE_ID_RE`, the snap/flatpak rules) — a package id
+   such as `firefox; rm -rf /` or one containing a newline refuses the
+   whole file;
+3. the manifest contains no secrets (Appector keeps none), no binaries and no
+   credentials — only inventory rows, preferences the user chose, and
+   `manager::package_id` marks. Application data lives separately in a
+   `<backup>.data` sidecar: one `.tar.gz` per existing Flatpak
+   `~/.var/app/<id>` or Snap `~/snap/<name>/common` directory, with caches
+   excluded and capped at 256 MiB per archive and 1 GiB total. Sidecars can
+   contain personal or sensitive application data, so treat the backup file
+   and its sidecar as private data;
+4. creation and restore writes are atomic, symlink-safe and user-only
+   (`0600` manifest; the sidecar directory is created `0700`). Sidecar archive
+   names and members are validated before extraction: absolute paths,
+   traversal, duplicate archive names and unsafe member names refuse the
+   restore, and extraction runs unprivileged.
+
+Restore is plan-bound like every mutation: the selection is previewed, the
+APT transaction is simulated (an install that would remove anything is
+refused), and execution runs through three plan-bound helper actions —
+`apt-install`, `snap-install`, `install-flatpak-system` — each with its own
+polkit entry requiring authentication on every run (`auth_admin`, never
+cached). Version pins are re-simulated root-side, so a version that
+disappears between preview and execution fails loudly instead of silently
+installing something else. Flatpak user-scope installs and AppImage
+re-copies run unprivileged, an AppImage is only re-copied from a local file
+that still exists, and a backup never downloads anything. App-data archives
+are unpacked last, unprivileged, only into destinations recorded under the
+user's home; every existing non-empty destination is left untouched.
+
+Pre-purge conffile backups are written by the helper under the root-owned
+`/var/backups/appector/<uid>/` tree (newest 10 retained, 500 MiB total-size
+cap, `0700` directories and user-only files). `restore-conffiles` and
+`undo-last-operation` are plan-bound `auth_admin` helper actions that resolve
+backups root-side, enforce a manifest size cap and traversal-safe backup
+paths, and write only into allowlisted system directories. `enable-apt-repo`
+accepts only HTTPS URLs without whitespace, downloads the keyring before
+writing anything, and writes the `signed-by=` source entry and keyring
+atomically.
 
 ## APT repository signing key
 
@@ -53,7 +148,10 @@ and the signing secret.
 2. Commit the new public key to `apt/keys/appector-archive-keyring.asc`
    **alongside** the old one, and ship *both* in the published
    `appector-archive-keyring.asc` for at least one release cycle, so
-   existing users can roll forward without manual steps.
+   existing users can roll forward without manual steps. The packaged
+   `/usr/share/keyrings/appector-archive-keyring.gpg` is dearmored from
+   that same file at build time, so it follows automatically — as does
+   every `SHA256SUMS.asc`, which is signed with this key.
 3. Update the `APPECTOR_GPG_KEY`, `APPECTOR_GPG_KEY_ID` and
    `APPECTOR_GPG_PASSPHRASE` secrets.
 4. Publish the next release; verify the published metadata verifies under

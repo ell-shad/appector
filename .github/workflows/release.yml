@@ -25,8 +25,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes \
-            desktop-file-utils gir1.2-adw-1 gir1.2-gdkpixbuf-2.0 \
-            gir1.2-gtk-4.0 lintian python3-gi shellcheck xvfb
+            desktop-file-utils dpkg-dev gir1.2-adw-1 gir1.2-gdkpixbuf-2.0 \
+            gir1.2-gtk-4.0 gnupg lintian python3-gi shellcheck \
+            xvfb
 
       - name: Verify tag matches application version
         run: |
@@ -113,6 +114,50 @@ jobs:
           name: release-assets
           path: dist
 
+      - name: Sign the release checksums
+        # 5.1a: SHA256SUMS gets a detached .asc signed with the same
+        # archive key that signs the APT repository, so the in-app
+        # download path can gpgv-verify the manifest before trusting any
+        # checksum (R2 S-4, R1 SC-1). Runs in this job — inside the
+        # public-release environment — so the signing key is only ever
+        # used after the reviewer approves the release.
+        env:
+          APPECTOR_GPG_KEY: ${{ secrets.APPECTOR_GPG_KEY }}
+          APPECTOR_GPG_KEY_ID: ${{ secrets.APPECTOR_GPG_KEY_ID }}
+          APPECTOR_GPG_PASSPHRASE: ${{ secrets.APPECTOR_GPG_PASSPHRASE }}
+        run: |
+          set -eu
+          if [ -z "${APPECTOR_GPG_KEY:-}" ]; then
+            echo "::error::APPECTOR_GPG_KEY is not set; refusing to publish a release whose checksums cannot be verified."
+            exit 1
+          fi
+          export GNUPGHOME=$(mktemp -d)
+          chmod 700 "$GNUPGHOME"
+          trap 'rm -rf "$GNUPGHOME"' EXIT
+          printf '%s\n' "$APPECTOR_GPG_KEY" | gpg --batch --quiet --import
+          if [ -z "$(gpg --batch --list-secret-keys --with-colons 2>/dev/null)" ]; then
+            echo "::error::APPECTOR_GPG_KEY contains no secret (signing) key."
+            exit 1
+          fi
+          # Same batch-signing rules as scripts/build-apt-repo.sh:
+          # loopback pinentry, passphrase passed as its own argument.
+          if [ -n "${APPECTOR_GPG_PASSPHRASE+x}" ]; then
+            set -- --batch --yes --pinentry-mode loopback \
+              --passphrase "$APPECTOR_GPG_PASSPHRASE"
+          else
+            set -- --batch --yes --pinentry-mode loopback
+          fi
+          if [ -n "${APPECTOR_GPG_KEY_ID:-}" ]; then
+            set -- "$@" --local-user "$APPECTOR_GPG_KEY_ID"
+          fi
+          gpg "$@" --detach-sign --armor \
+            --output dist/SHA256SUMS.asc dist/SHA256SUMS
+          # Prove the signature verifies before anything is published.
+          gpg --batch --verify dist/SHA256SUMS.asc dist/SHA256SUMS
+          echo "Signed dist/SHA256SUMS with:"
+          gpg --batch --list-secret-keys --with-colons \
+            | awk -F: '/^fpr:/ {print $10; exit}'
+
       - name: Publish package to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -129,7 +174,8 @@ jobs:
           else
             echo "Publishing as a full release (visible to /releases/latest)."
           fi
-          gh release create "$GITHUB_REF_NAME" dist/*.deb dist/SHA256SUMS \
+          gh release create "$GITHUB_REF_NAME" dist/*.deb \
+            dist/SHA256SUMS dist/SHA256SUMS.asc \
             --title "Appector $GITHUB_REF_NAME" \
             --notes-file dist/release-notes.md \
             "${release_args[@]}"

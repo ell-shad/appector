@@ -13,6 +13,11 @@ from .. import helper_client
 from .._proc import _log_action, _run_command_raw
 from ..paths import cache_dir
 from ..helper_client import HelperUnavailable
+from ..plans import Plan
+from ..policy import (
+    _parse_apt_simulation_install_set,
+    _parse_apt_simulation_removed_packages,
+)
 
 from .shared import _maybe_delete_source_file
 
@@ -31,6 +36,7 @@ class DebInstallReview:
         simulation,
         summary,
         package_records=None,
+        plan=None,
     ):
         self._temporary_directory = temporary_directory
         self.original_paths = original_paths
@@ -42,6 +48,11 @@ class DebInstallReview:
         # scripts, setuid files, /etc and /etc/apt paths, systemd units)
         # consumed by the structured review dialog.
         self.package_records = list(package_records or [])
+        # P1-C: the confirmed install plan — reviewed package identities
+        # plus the reviewed simulation's install/upgrade and removal sets.
+        # The helper re-simulates against the root-owned copies and
+        # refuses on drift, so consent is bound at the privileged boundary.
+        self.plan = plan
         self._closed = False
 
     @property
@@ -516,6 +527,19 @@ def review_deb_batch(paths):
             "until a preview can be shown:\n" + simulation
         )
 
+    # P1-C: bind the reviewed transaction into a plan — the reviewed
+    # package identities plus the install/upgrade and removal sets parsed
+    # from the simulation the user is about to confirm. The helper
+    # re-simulates against the root-owned copies and refuses on drift.
+    install_plan = Plan(
+        action="install-deb",
+        package_ids=sorted({record["name"] for record in package_records}),
+        removed_preview=sorted(
+            _parse_apt_simulation_removed_packages(simulation)
+        ),
+        effects=sorted(_parse_apt_simulation_install_set(simulation)),
+    )
+
     summary = (
         "\n\n".join(package_summaries)
         + "\n\nAPT transaction simulation (no changes made):\n"
@@ -533,6 +557,7 @@ def review_deb_batch(paths):
             simulation,
             summary,
             package_records,
+            install_plan,
         ),
         "",
     )
@@ -697,7 +722,11 @@ def install_deb_batch(
     )
 
     try:
-        result = helper_client.install_deb(helper_files, output_callback)
+        # P1-C: the plan travels with the files so the helper can bind the
+        # privileged run to the transaction the user confirmed.
+        result = helper_client.install_deb(
+            helper_files, plan=review.plan, output_callback=output_callback
+        )
     except HelperUnavailable as error:
         return False, f"{error}"
     except OSError as error:

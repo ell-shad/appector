@@ -449,8 +449,8 @@ class F4AptStatusTests(unittest.TestCase):
             )
             with (
                 patch(
-                    "appector.scanners.subprocess.check_output",
-                    return_value=dpkg_output,
+                    "appector.scanners._run_command_raw",
+                    return_value=(0, dpkg_output),
                 ),
                 patch.object(
                     scanners,
@@ -783,25 +783,125 @@ class ScannerOwnershipParserTests(unittest.TestCase):
 
     def test_parser_output_shapes(self):
         with patch(
-            "appector.scanners.subprocess.run"
+            "appector.scanners._run_command_raw"
         ) as run:
-            run.return_value = SimpleNamespace(
-                returncode=0,
-                stdout=(
+            run.return_value = (
+                0,
+                (
                     "dpkg: /usr/bin/dpkg\n"
                     "vim-tiny:vim, vim-tiny: /usr/bin/vim.tiny\n"
                     "diversion by vim-tiny from: /usr/bin/vim\n"
                     "local: /usr/local/bin/tool\n"
                 ),
-                stderr="",
             )
             owners = scanners.get_package_owners(["/usr/bin/dpkg"])
         self.assertEqual(owners.get("/usr/bin/dpkg"), "dpkg")
         # Multi-owner lines map to the first package.
         self.assertEqual(owners.get("/usr/bin/vim.tiny"), "vim-tiny:vim")
-        # Diversions and local-modification markers are skipped。
+        # Diversions and local-modification markers are skipped.
         self.assertNotIn("/usr/bin/vim", owners)
         self.assertNotIn("/usr/local/bin/tool", owners)
+
+    def test_partial_unowned_resolution_keeps_the_owned_paths(self):
+        """dpkg-query -S exits 1 when any path is unowned but prints the
+        ownership records it found; the scanner must not discard them."""
+        with patch("appector.scanners._run_command_raw") as run:
+            run.return_value = (
+                1,
+                (
+                    "dpkg: /usr/bin/dpkg\n"
+                    "dpkg-query: no path found matching pattern "
+                    "/home/user/.local/share/applications/ThinkRail.desktop\n"
+                    "dpkg-query: no path found matching pattern "
+                    "/usr/share/applications/dect.desktop\n"
+                ),
+            )
+            owners = scanners.get_package_owners(
+                [
+                    "/usr/bin/dpkg",
+                    "/home/user/.local/share/applications/ThinkRail.desktop",
+                    "/usr/share/applications/dect.desktop",
+                ]
+            )
+        self.assertEqual(owners, {"/usr/bin/dpkg": "dpkg"})
+        # The "no path found" diagnostic must never become a fake owner.
+        self.assertNotIn(
+            "/usr/share/applications/dect.desktop", owners
+        )
+        self.assertNotIn(
+            "/home/user/.local/share/applications/ThinkRail.desktop",
+            owners,
+        )
+
+    def test_a_fatal_dpkg_query_failure_returns_no_owners(self):
+        with patch("appector.scanners._run_command_raw") as run:
+            run.return_value = (2, "dpkg: /usr/bin/dpkg\n")
+            self.assertEqual(
+                scanners.get_package_owners(["/usr/bin/dpkg"]), {}
+            )
+
+    def test_live_partial_ownership_keeps_owned_paths(self):
+        if not Path("/usr/bin/dpkg-query").exists():
+            self.skipTest("no dpkg-query on this system")
+        owners = scanners.get_package_owners(
+            [
+                "/usr/bin/dpkg",
+                "/nonexistent-appector-test/unowned.desktop",
+            ]
+        )
+        self.assertEqual(owners.get("/usr/bin/dpkg"), "dpkg")
+
+    def test_scan_apt_lists_owned_desktops_despite_unowned_siblings(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as temporary:
+            desktop_dir = Path(temporary) / "applications"
+            desktop_dir.mkdir()
+            owned = desktop_dir / "vim.desktop"
+            owned.write_text(
+                "[Desktop Entry]\nType=Application\nName=Vim\n"
+                "Exec=vim %F\n",
+                encoding="utf-8",
+            )
+            unowned = desktop_dir / "dect.desktop"
+            unowned.write_text(
+                "[Desktop Entry]\nType=Application\nName=DECT\n"
+                "Exec=dect-gui\n",
+                encoding="utf-8",
+            )
+
+            def run(cmd, **_kwargs):
+                if "-W" in cmd:
+                    return (
+                        0,
+                        "vim:amd64\tii\t8.2\tinstall ok installed\n",
+                    )
+                return (
+                    1,
+                    f"vim:amd64: {owned}\n"
+                    "dpkg-query: no path found matching pattern "
+                    f"{unowned}\n",
+                )
+
+            with (
+                patch(
+                    "appector.scanners._run_command_raw",
+                    side_effect=run,
+                ),
+                patch.object(
+                    scanners, "_desktop_directories", lambda: [desktop_dir]
+                ),
+                patch.object(
+                    scanners, "get_apt_install_dates", return_value={}
+                ),
+                patch.object(
+                    scanners, "get_apt_source_map", return_value={}
+                ),
+            ):
+                apps = scanners.scan_apt()
+
+        self.assertEqual([app.package_id for app in apps], ["vim:amd64"])
+        self.assertEqual([app.name for app in apps], ["Vim"])
 
     def test_ownership_call_never_mixes_stderr_with_capture(self):
         """The old call raised ValueError on every invocation (stderr +

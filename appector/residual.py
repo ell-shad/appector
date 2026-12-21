@@ -29,6 +29,7 @@ import hashlib
 import json
 import logging
 import os
+import pwd
 import re
 import shlex
 import shutil
@@ -41,7 +42,7 @@ from uuid import uuid4
 from . import helper_client
 from .helper_client import HelperUnavailable
 from ._proc import _log_action, _run_command_raw
-from .paths import is_acceptable_private_dir, state_dir, write_private_json
+from .paths import write_private_json
 from .plans import Plan
 # ASYNC-1: the purge result is rendered by the maintenance dialog, so the
 # simulation failures below are mapped sentences, not raw apt output.
@@ -58,6 +59,31 @@ from .policy import (
 )
 
 
+def _chown_tree(root, uid, gid):
+    """Hand a root-written backup to the invoking user.
+
+    Symlinks are never followed: the backup may legitimately contain
+    symlinks (recreated conffile links), and chowning their *targets* would
+    transfer ownership of arbitrary files to the invoking user.
+    """
+    root = Path(root)
+    try:
+        for dirpath, _dirnames, filenames in os.walk(root):
+            os.chown(dirpath, uid, gid, follow_symlinks=False)
+            for filename in filenames:
+                try:
+                    os.chown(
+                        Path(dirpath) / filename,
+                        uid,
+                        gid,
+                        follow_symlinks=False,
+                    )
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
 # Residual-config purge limits. Purging only deletes configuration files of
 # already-removed packages, but a huge batch can still fill the home
 # filesystem with backup copies, so cap both the request and the backup.
@@ -65,6 +91,7 @@ RESIDUAL_MAX_PACKAGES = 100
 RESIDUAL_MAX_BACKUP_FILES = 2000
 RESIDUAL_MAX_BACKUP_BYTES = 100 * 1024 * 1024
 RESIDUAL_PURGE_BACKUP_KEEP = 10
+RESIDUAL_MAX_BACKUP_TOTAL_BYTES = 500 * 1024 * 1024
 
 # dpkg conffile lines look like "<absolute path> <md5>" with an optional
 # trailing marker such as "obsolete". The path is read up to the trailing
@@ -84,15 +111,28 @@ CONFFILE_LINE_RE = re.compile(
 )
 
 
+def _dpkg_query_command():
+    """The absolute ``dpkg-query`` path, or ``None`` when it is missing.
+
+    S-5: this module also runs inside the privileged helper, where pkexec
+    has reset PATH to its secure default — resolve the tool once instead
+    of letting ``execvpe`` guess, and fail closed when it is absent.
+    """
+    return shutil.which("dpkg-query")
+
+
 def _dpkg_status_map(timeout=30):
     """Return ``{name:arch: status-abbrev}`` for every dpkg entry.
 
     Architecture-qualified (S2): this is the shared basis for the residual
     set and for the multiarch cross-instance check.
     """
+    dpkg_query = _dpkg_query_command()
+    if not dpkg_query:
+        raise OSError("dpkg-query is not available.")
     result = subprocess.run(
         [
-            "dpkg-query",
+            dpkg_query,
             "-W",
             "-f=${db:Status-Abbrev}\t${binary:Package}\n",
         ],
@@ -149,8 +189,11 @@ def _dpkg_conffile_entries(package_id, timeout=30):
     """Return validated (path, md5) conffile entries for one package."""
     if not _is_safe_package_id(package_id):
         raise OSError(f"Refusing unsafe package name: {package_id}")
+    dpkg_query = _dpkg_query_command()
+    if not dpkg_query:
+        raise OSError("dpkg-query is not available.")
     result = subprocess.run(
-        ["dpkg-query", "-W", "-f=${Conffiles}\n", "--", package_id],
+        [dpkg_query, "-W", "-f=${Conffiles}\n", "--", package_id],
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -287,7 +330,50 @@ def _discard_backup(backup_dir: Path):
 
 
 def backup_root_dir() -> Path:
-    return state_dir() / "purge-backups"
+    """Root-owned backup root directory (S-2 defense: backups written by
+    root go to a root-owned directory, not to user-writable state dir).
+
+    The APPECTOR_BACKUP_ROOT override is used by tests and developer
+    checkouts to point at a writable directory.
+    """
+    override = os.environ.get("APPECTOR_BACKUP_ROOT")
+    if override:
+        return Path(override) / str(os.geteuid())
+    return Path("/var/backups/appector") / str(os.geteuid())
+
+
+def _find_latest_backup_with_packages(package_ids) -> Path | None:
+    """Find the most recent backup that contains all requested packages.
+
+    Scans backup directories in reverse chronological order and returns the
+    first one whose manifest lists all of *package_ids*. Returns None if no
+    suitable backup exists.
+    """
+    root = backup_root_dir()
+    if not root.is_dir():
+        return None
+
+    try:
+        backups = sorted(
+            [p for p in root.iterdir() if p.is_dir()],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return None
+
+    for backup_dir in backups:
+        manifest_path = backup_dir / "manifest.json"
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+
+        backed_up_packages = set(manifest.get("packages", []))
+        if all(pkg in backed_up_packages for pkg in package_ids):
+            return backup_dir
+
+    return None
 
 
 def _backup_residual_conffiles(package_ids, skip_unreadable=False):
@@ -308,18 +394,21 @@ def _backup_residual_conffiles(package_ids, skip_unreadable=False):
             f"Refusing to back up {len(package_ids)} packages at once "
             f"(limit is {RESIDUAL_MAX_PACKAGES}). Purge in smaller batches."
         )
-    state_root = state_dir()
-    state_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if not is_acceptable_private_dir(state_root):
-        raise OSError(
-            f"Backup state directory is not private: {state_root}"
-        )
-    backup_root = state_root / "purge-backups"
-    backup_root.mkdir(mode=0o700, exist_ok=True)
-    if backup_root.is_symlink() or not is_acceptable_private_dir(backup_root):
+    backup_root = backup_root_dir()
+    backup_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # S-2: root-owned backup directory, not user-writable. The directory
+    # itself must not be a symlink (symlink to a world-writable location
+    # would let an attacker redirect backups). ``backup_root_dir`` already
+    # names the per-invoking-uid directory, so backups live directly under
+    # it rather than in a second uid level (which retention would treat as
+    # an unrelated, incomplete backup and delete).
+    if backup_root.is_symlink() or not os.path.isdir(backup_root):
         raise OSError(f"Backup directory is not private: {backup_root}")
-    os.chmod(state_root, 0o700)
     os.chmod(backup_root, 0o700)
+    try:
+        os.chown(backup_root, 0, 0)
+    except OSError:
+        pass
 
     backup_dir = backup_root / (
         datetime.now().strftime("%Y%m%dT%H%M%S") + "-" + uuid4().hex
@@ -515,9 +604,37 @@ def _backup_residual_conffiles(package_ids, skip_unreadable=False):
             f"{error}"
         ) from error
 
+    # S-2 / retention: prune old backups by count and total size.
+    prune_old_purge_backups(keep=RESIDUAL_PURGE_BACKUP_KEEP)
+    _prune_backups_by_total_size()
+
     return backup_dir, sum(
         1 for record in manifest["files"] if record.get("type") in {"file", "symlink"}
     )
+
+
+def _backup_user_conffiles(package_ids, skip_unreadable=False):
+    """Shared backup + chown for pre-purge configuration backup.
+
+    Wraps `_backup_residual_conffiles` and handles the invoking user lookup
+    and chown. Used by both `handle_remove_apt` (with purge) and
+    `handle_purge_residual`. Returns (backup_dir, backed_up_count) or
+    (None, 0) when the invoking user cannot be determined (unlikely but
+    handled gracefully).
+    """
+    try:
+        user = pwd.getpwuid(os.geteuid())
+    except KeyError:
+        user = None
+
+    backup_dir, backed_up_count = _backup_residual_conffiles(
+        package_ids, skip_unreadable=skip_unreadable
+    )
+
+    if user is not None and backup_dir is not None:
+        _chown_tree(backup_dir, user.pw_uid, user.pw_gid)
+
+    return backup_dir, backed_up_count
 
 
 def _purge_backup_note(backup_dir, file_count):
@@ -668,6 +785,41 @@ def prune_old_purge_backups(keep=RESIDUAL_PURGE_BACKUP_KEEP):
         except OSError:
             continue
     return removed, len(usable) - len(to_remove)
+
+
+def _prune_backups_by_total_size():
+    """Prune oldest backups until total size is under the cap."""
+    backups = list_purge_backups()
+    total = 0
+    for path in backups:
+        try:
+            total += sum(
+                f.stat().st_size
+                for f in path.rglob("*")
+                if f.is_file()
+            )
+        except OSError:
+            continue
+    if total <= RESIDUAL_MAX_BACKUP_TOTAL_BYTES:
+        return
+    root = backup_root_dir()
+    for path in backups:
+        if total <= RESIDUAL_MAX_BACKUP_TOTAL_BYTES:
+            break
+        try:
+            if path.is_symlink() or not path.is_dir():
+                continue
+            if path.parent != root:
+                continue
+            dir_total = sum(
+                f.stat().st_size
+                for f in path.rglob("*")
+                if f.is_file()
+            )
+            shutil.rmtree(path)
+            total -= dir_total
+        except OSError:
+            continue
 
 
 def purge_leftover_configs(
@@ -906,3 +1058,36 @@ def purge_leftover_configs(
             message += "\n\n" + "\n\n".join(notes)
 
     return success, message
+
+
+# ---------------------------------------------------------------------------
+# Allowlisted system paths (roadmap Phase 6, item 6.4e)
+#
+# Only these paths may be written by restore-conffiles. Everything else is
+# refused, even when running as root via pkexec.
+# ---------------------------------------------------------------------------
+
+_ALLOWED_SYSTEM_PREFIXES = (
+    "/etc/",
+    "/usr/share/",
+    "/usr/lib/",
+    "/lib/",
+    "/bin/",
+    "/sbin/",
+)
+
+
+def _is_allowlisted_system_path(path: Path) -> bool:
+    """Return True if *path* is under an allowlisted system directory.
+
+    S-2 defense-in-depth: even when running as root via pkexec,
+    restore-conffiles may only write to these locations. Symlinks are
+    resolved before checking, so a symlink from an allowed path to a
+    forbidden one is rejected.
+    """
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    resolved_str = str(resolved)
+    return any(resolved_str.startswith(prefix) for prefix in _ALLOWED_SYSTEM_PREFIXES)

@@ -11,21 +11,24 @@ F7), and APT identities are `name:arch` everywhere (F4, S2).
 
 import configparser
 import gzip
+import json
 import logging
 import os
 import re
 import shlex
 import shutil
 import subprocess
+import time
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from ._proc import _run_command_raw
 from .models import AppEntry
-from .paths import appimage_dir, legacy_appimage_dir
+from .paths import appimage_dir, legacy_appimage_dir, state_dir, write_private_json
 from .policy import SNAP_SKIP_NAMES, _base_package_name
 from .snap_meta import classify_snap, read_snap_metadata
 
@@ -340,33 +343,36 @@ def get_package_owners(paths) -> dict[str, str]:
         return {}
 
     try:
-        # stderr=DEVNULL is redundant with capture_output and would raise
-        # ValueError ("stdout and stderr arguments may not be used with
-        # capture_output") on every call; stdout/stderr come from
-        # capture_output instead.
-        #
         # dpkg-query -S treats its arguments as glob patterns, so
         # metacharacters in file names ([...] in a user launcher, say)
         # must be escaped for a literal match (F11).
-        result = subprocess.run(
+        returncode, output = _run_command_raw(
             [
                 "dpkg-query",
                 "-S",
                 "--",
                 *(_escape_dpkg_glob(p) for p in unique_paths),
             ],
-            text=True,
-            errors="replace",
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
             timeout=SCAN_TIMEOUT,
-            env=_dpkg_env(),
+            uses_apt=True,
         )
     except (OSError, subprocess.TimeoutExpired):
         return {}
 
+    # dpkg-query -S exits 1 when *any* queried path is unowned, but still
+    # prints every ownership record it did find on stdout (stderr is merged
+    # into the same stream). Parse those records instead of discarding the
+    # whole call; only a fatal (2+) failure has nothing trustworthy to read.
+    if returncode not in (0, 1):
+        return {}
+
     owners: dict[str, str] = {}
-    for line in result.stdout.splitlines():
+    for line in output.splitlines():
+        # stderr is merged into the captured output: drop dpkg-query's own
+        # "no path found" diagnostics so an unowned desktop file is never
+        # recorded as owned by a pretend "dpkg-query" package.
+        if line.startswith("dpkg-query:"):
+            continue
         # dpkg-query -S prints "package[, local: ...]: /absolute/path".
         # The path follows the LAST colon on the line: package names can
         # contain colons (name:arch), paths cannot (they are absolute).
@@ -401,29 +407,20 @@ def scan_leftover_configs() -> list[AppEntry]:
     ``apt-get purge libfoo`` resolve to the native architecture and purge an
     installed instance of another architecture.
     """
-    result = subprocess.run(
+    returncode, output = _run_command_raw(
         [
             "dpkg-query",
             "-W",
             "-f=${db:Status-Abbrev}\t${binary:Package}\n",
         ],
-        text=True,
-        errors="replace",
-        # capture_output already provides stderr; passing it as well raises
-        # ValueError ("stdout and stderr arguments may not be used with
-        # capture_output") and made every leftover check fail.
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
         timeout=LIST_TIMEOUT,
-        env=_dpkg_env(),
+        uses_apt=True,
     )
-    if result.returncode != 0:
-        raise OSError(
-            result.stderr.strip() or "Could not list residual configurations."
-        )
+    if returncode != 0:
+        raise OSError("Could not list residual configurations.")
 
     apps: list[AppEntry] = []
-    for line in result.stdout.splitlines():
+    for line in output.splitlines():
         parts = line.split("\t", 1)
         if len(parts) < 2:
             continue
@@ -832,22 +829,19 @@ def scan_apt() -> list[AppEntry]:
     versions: dict[str, str] = {}
 
     try:
-        out = subprocess.check_output(
+        returncode, out = _run_command_raw(
             [
                 "dpkg-query",
                 "-W",
                 "-f=${binary:Package}\t${db:Status-Abbrev}\t${Version}\n",
             ],
-            text=True,
-            errors="replace",
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
             timeout=SCAN_TIMEOUT,
-            env=_dpkg_env(),
+            uses_apt=True,
         )
-    except FileNotFoundError:
-        # The tool is missing: scan_all reports this separately as
-        # "tool-missing", and direct callers get an empty source.
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return []
+
+    if returncode != 0:
         return []
 
     for line in out.splitlines():
@@ -1273,6 +1267,133 @@ def scan_flatpak() -> list[AppEntry]:
 # ------------------------------------------------------------
 
 
+def _upd_info_from_elf(path: Path) -> str:
+    """Read the ``.upd_info`` ELF section from an AppImage.
+
+    Returns the update URL string, or ``""`` when the file is not an ELF,
+    has no ``.upd_info`` section, or cannot be read. The section contains
+    an update descriptor (e.g. ``zsync2|<url>``,
+    ``gh-releases-zsync|<user>/<repo>|<tag>|<arch>``) that Apprise can use
+    to discover newer versions without network access at scan time.
+
+    Only the ELF header, the section header table, the section-name
+    string table and the ``.upd_info`` payload are read: an AppImage is
+    often hundreds of megabytes (or gigabytes) and this runs on every
+    background update check, so the whole file is never slurped into
+    memory. Every read is bounded — anything that does not fit the
+    expected shape is reported as "no update info".
+    """
+    import struct
+
+    # Upper bounds for the pieces we read. Real binaries are far below
+    # these; anything larger is treated as "no update info" rather than
+    # trusted (and rather than read).
+    max_table_bytes = 4 << 20    # section header table
+    max_strtab_bytes = 1 << 20   # section-name string table
+    max_payload_bytes = 1 << 20  # the descriptor itself
+
+    try:
+        with path.open("rb") as handle:
+            ident = handle.read(16)
+            if len(ident) < 16 or ident[:4] != b"\x7fELF":
+                return ""
+
+            ei_class = ident[4]  # 1 = 32-bit, 2 = 64-bit
+            ei_data = ident[5]   # 1 = little-endian, 2 = big-endian
+            if ei_class not in (1, 2) or ei_data not in (1, 2):
+                return ""
+
+            endian = "<" if ei_data == 1 else ">"
+            is_64 = ei_class == 2
+
+            # The rest of the ELF header ends at 52 bytes (32-bit) or 64
+            # bytes (64-bit); e_shoff/e_shentsize/e_shnum/e_shstrndx live
+            # at fixed offsets inside it.
+            rest_size = 48 if is_64 else 36
+            rest = handle.read(rest_size)
+            if len(rest) < rest_size:
+                return ""
+            if is_64:
+                (e_shoff,) = struct.unpack_from(endian + "Q", rest, 0x18)
+                (e_shentsize,) = struct.unpack_from(endian + "H", rest, 0x2A)
+                (e_shnum,) = struct.unpack_from(endian + "H", rest, 0x2C)
+                (e_shstrndx,) = struct.unpack_from(endian + "H", rest, 0x2E)
+            else:
+                (e_shoff,) = struct.unpack_from(endian + "I", rest, 0x10)
+                (e_shentsize,) = struct.unpack_from(endian + "H", rest, 0x1E)
+                (e_shnum,) = struct.unpack_from(endian + "H", rest, 0x20)
+                (e_shstrndx,) = struct.unpack_from(endian + "H", rest, 0x22)
+
+            # No section table, or the extended-numbering form (real
+            # count in section 0): nothing we can scan.
+            if e_shoff == 0 or e_shnum == 0 or e_shstrndx == 0xFFFF:
+                return ""
+            sh_min_size = 64 if is_64 else 40
+            if (
+                e_shentsize < sh_min_size
+                or e_shstrndx >= e_shnum
+                or e_shnum * e_shentsize > max_table_bytes
+            ):
+                return ""
+
+            handle.seek(e_shoff)
+            table = handle.read(e_shnum * e_shentsize)
+            if len(table) < e_shnum * e_shentsize:
+                return ""
+
+            def sh_offset_size(index):
+                """``(sh_offset, sh_size)`` of section ``index``."""
+                base = index * e_shentsize
+                if is_64:
+                    return (
+                        struct.unpack_from(endian + "Q", table, base + 0x18)[0],
+                        struct.unpack_from(endian + "Q", table, base + 0x20)[0],
+                    )
+                return (
+                    struct.unpack_from(endian + "I", table, base + 0x10)[0],
+                    struct.unpack_from(endian + "I", table, base + 0x14)[0],
+                )
+
+            # Read the section header string table to find .upd_info's name.
+            strtab_off, strtab_size = sh_offset_size(e_shstrndx)
+            if strtab_size > max_strtab_bytes:
+                return ""
+            handle.seek(strtab_off)
+            strtab = handle.read(strtab_size)
+            if len(strtab) < strtab_size:
+                return ""
+
+            def strtab_name(offset: int) -> str:
+                end = strtab.find(b"\x00", offset)
+                if end < 0:
+                    return ""
+                return strtab[offset:end].decode("utf-8", errors="replace")
+
+            # Scan section headers for .upd_info.
+            for index in range(e_shnum):
+                base = index * e_shentsize
+                try:
+                    (sh_name,) = struct.unpack_from(endian + "I", table, base)
+                    sh_offset_val, sh_size_val = sh_offset_size(index)
+                except struct.error:
+                    continue
+                if strtab_name(sh_name) != ".upd_info":
+                    continue
+                if sh_size_val > max_payload_bytes:
+                    return ""
+                handle.seek(sh_offset_val)
+                raw = handle.read(sh_size_val)
+                # .upd_info is NUL-terminated text.
+                return raw.split(b"\x00", 1)[0].decode(
+                    "utf-8", errors="replace"
+                ).strip()
+
+    except (OSError, struct.error, ValueError):
+        return ""
+
+    return ""
+
+
 def _managed_appimage_roots() -> list[Path]:
     return [appimage_dir(), legacy_appimage_dir()]
 
@@ -1359,6 +1480,7 @@ def scan_appimage() -> list[AppEntry]:
                 icon=icon,
                 exec_name=appimage.stem.lower(),
                 removal_paths=[str(desktop_path), str(appimage)],
+                update_info=_upd_info_from_elf(appimage),
             )
         )
 
@@ -1407,6 +1529,7 @@ def scan_appimage() -> list[AppEntry]:
                         details=str(path),
                         icon="",
                         exec_name=exec_name,
+                        update_info=_upd_info_from_elf(path),
                     )
                 )
         except OSError:  # unreadable search directory
@@ -1416,8 +1539,92 @@ def scan_appimage() -> list[AppEntry]:
 
 
 # ------------------------------------------------------------
-# Manual-install scanner
+# Application data scanners (Backup Layer 2)
 # ------------------------------------------------------------
+
+# Directory names to exclude from user data backups (caches, transient data).
+# Duplicated (as a name set) in ``backup._BACKUP_EXCLUDE_DIR_NAMES`` so the
+# root-side helper can archive without importing the scanner module.
+_BACKUP_EXCLUDE_DIRS = {
+    "cache",
+    ".cache",
+    "tmp",
+    ".tmp",
+    "runtime",
+    "logs",
+    "log",
+}
+
+
+def _data_dir_size(path: Path) -> int:
+    """Size of *path*'s data, skipping cache-style directories.
+
+    The archive that a backup writes excludes caches too, so the recorded
+    size describes what the archive actually holds — and what the size
+    caps in ``backup.archive_app_data`` measure.
+    """
+    total = 0
+    try:
+        for root, dirs, files in os.walk(path):
+            dirs[:] = [
+                d for d in dirs if d.lower() not in _BACKUP_EXCLUDE_DIRS
+            ]
+            for name in files:
+                candidate = Path(root) / name
+                try:
+                    if candidate.is_file() and not candidate.is_symlink():
+                        total += candidate.stat().st_size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def collect_app_data(apps) -> list[dict]:
+    """Inventory the user-data directories of installed Flatpak/Snap apps.
+
+    One record per *directory* that actually exists — never a duplicate,
+    never a path that is not there. Flatpak data lives in
+    ``~/.var/app/<id>``; Snap persistent data in ``~/snap/<name>/common``
+    (``current`` is a symlink to a revision directory, which is recreated
+    on every refresh, so it is not archived). Records carry the original
+    path so a restore can put each directory back where it was, and a
+    size so the backup can refuse to swallow a home directory whole.
+    """
+    home = Path.home()
+    records = []
+    seen = set()
+    for app in apps or ():
+        manager = str(getattr(app, "manager", "") or "")
+        package_id = str(getattr(app, "package_id", "") or "")
+        if manager not in ("Flatpak", "Snap") or not package_id:
+            continue
+        name = str(getattr(app, "name", "") or package_id)
+        if manager == "Flatpak":
+            candidates = [(home / ".var" / "app" / package_id, "user")]
+        else:
+            candidates = [(home / "snap" / package_id / "common", None)]
+        for directory, scope in candidates:
+            if not directory.is_dir():
+                continue
+            key = (manager, package_id, str(directory))
+            if key in seen:
+                continue
+            seen.add(key)
+            records.append(
+                {
+                    "name": name,
+                    "manager": manager,
+                    "scope": scope,
+                    "package_id": package_id,
+                    "path": str(directory),
+                    "size": _data_dir_size(directory),
+                    "exclude_caches": True,
+                    "source": f"{manager} user data",
+                }
+            )
+    return records
 
 
 def _default_binary_dirs(home: Path) -> list[Path]:
@@ -1436,40 +1643,52 @@ def _default_binary_dirs(home: Path) -> list[Path]:
 
 
 def _classify_manual_launcher(exec_line: str) -> tuple[str, str]:
-    """Return (source, category) hints for known non-app launcher types (F10)."""
-    lowered = exec_line.lower()
-    if re.search(r"(google-chrome|chromium|chrome).*--app=", lowered):
-        return "Chrome/Chromium web app", "Internet"
-    if re.search(r"\b(steam|steamcmd)\b|steam://", lowered):
-        return "Steam shortcut", "Games"
-    if re.search(r"\bwine(\b|\.exe)", lowered) or lowered.endswith(".exe"):
-        return "Wine program", "Other"
-    if re.search(r"\belectron\b", lowered) or "appimage" in lowered:
-        return "Bundled app", "Other"
-    return "Manual installation", ""
+    """Classify an exec line into (source, category_hint) for manual apps."""
+    exec_line = exec_line.strip()
+    # Remove any leading exec wrapper
+    first_token = exec_line.split()[0] if exec_line else ""
+    if first_token in EXEC_WRAPPERS and len(exec_line.split()) > 1:
+        first_token = exec_line.split()[1]
+    if first_token.startswith("/"):
+        source = "Manual"
+        if first_token.startswith("/usr/bin/") or first_token.startswith("/usr/sbin/"):
+            category_hint = "System"
+        elif first_token.startswith("/usr/local/"):
+            category_hint = "System"
+        elif "/opt/" in first_token:
+            category_hint = "Optional"
+        else:
+            category_hint = "User"
+    elif first_token.startswith("~/"):
+        source = "Manual"
+        category_hint = "User"
+    else:
+        source = "Manual"
+        category_hint = "System"
+    return source, category_hint
 
 
 def _resolve_exec_target(exec_line: str) -> Path | None:
-    """Absolute path of the executed target, without running anything (F10).
-
-    Only the first non-wrapper token is considered; the result must exist.
-    """
+    """Resolve an exec line to an absolute Path, or None if not resolvable."""
+    exec_line = exec_line.strip()
     if not exec_line:
         return None
-    try:
-        tokens = shlex.split(exec_line, posix=True)
-    except ValueError:
-        tokens = exec_line.split()
-    for token in tokens:
-        if not token or token.startswith("-") or token.startswith("%"):
-            continue
-        if ENV_ASSIGNMENT_RE.match(token):
-            continue
-        candidate = Path(token).expanduser()
-        if candidate.is_absolute():
-            return candidate if candidate.is_file() else None
-        resolved = shutil.which(token)
-        return Path(resolved) if resolved else None
+    first_token = exec_line.split()[0]
+    # Skip wrappers
+    if first_token in EXEC_WRAPPERS and len(exec_line.split()) > 1:
+        first_token = exec_line.split()[1]
+    if first_token.startswith("/"):
+        path = Path(first_token)
+        if path.is_file():
+            return path
+    elif first_token.startswith("~/"):
+        path = Path(first_token).expanduser()
+        if path.is_file():
+            return path
+    # Try which lookup
+    found = shutil.which(first_token)
+    if found:
+        return Path(found)
     return None
 
 
@@ -1735,3 +1954,143 @@ def scan_all() -> ScanResult:
 
     result.apps.sort(key=lambda x: (x.manager, x.name.lower()))
     return result
+
+
+def scan_all_incremental():
+    """Run every scanner in parallel and yield per-source results as they complete.
+
+    Yields ``(source, apps, status)`` tuples. Unlike :func:`scan_all`, this
+    does not wait for all sources to finish — each result is yielded as soon
+    as its scanner completes (roadmap 5.2). Callers can update the UI
+    incrementally instead of showing a single monolithic result.
+    """
+    with ThreadPoolExecutor(max_workers=len(_SCANNERS)) as pool:
+        futures = {
+            pool.submit(_run_one_scanner, source, tool, scanner): (
+                source,
+                tool,
+                scanner,
+            )
+            for source, tool, scanner in _SCANNERS
+        }
+        for future in as_completed(futures):
+            yield future.result()
+
+
+# ---------------------------------------------------------------------------
+# Scan cache (roadmap 5.3)
+# ---------------------------------------------------------------------------
+
+SCAN_CACHE_FILE = "scan_cache.json"
+
+# Files/directories whose mtime invalidates the scan cache. When any of
+# these change, the cached scan is stale and must be refreshed.
+_CACHE_INVALIDATION_PATHS = (
+    "/var/lib/dpkg/status",  # APT package database
+)
+
+
+def scan_cache_path() -> Path:
+    """Return the path to the scan cache file."""
+    return state_dir() / SCAN_CACHE_FILE
+
+
+def _app_entry_to_dict(app: AppEntry) -> dict:
+    """Serialize an AppEntry to a JSON-serializable dict."""
+    return {
+        "name": app.name,
+        "manager": app.manager,
+        "source": app.source,
+        "package_id": app.package_id,
+        "version": app.version,
+        "installed_at": app.installed_at,
+        "category": app.category,
+        "is_gui_app": app.is_gui_app,
+        "details": app.details,
+        "icon": app.icon,
+        "exec_name": app.exec_name,
+        "is_duplicate": app.is_duplicate,
+        "duplicate_with": list(app.duplicate_with),
+        "installation": app.installation,
+        "apt_metadata": dict(app.apt_metadata),
+        "removal_paths": list(app.removal_paths),
+    }
+
+
+def _app_entry_from_dict(d: dict) -> AppEntry:
+    """Deserialize an AppEntry from a dict produced by _app_entry_to_dict."""
+    return AppEntry(
+        name=d["name"],
+        manager=d["manager"],
+        source=d["source"],
+        package_id=d["package_id"],
+        version=d.get("version", ""),
+        installed_at=d.get("installed_at"),
+        category=d.get("category", "Other"),
+        is_gui_app=d.get("is_gui_app", True),
+        details=d.get("details", ""),
+        icon=d.get("icon", ""),
+        exec_name=d.get("exec_name", ""),
+        is_duplicate=d.get("is_duplicate", False),
+        duplicate_with=list(d.get("duplicate_with", [])),
+        installation=d.get("installation", ""),
+        apt_metadata=dict(d.get("apt_metadata", {})),
+        removal_paths=list(d.get("removal_paths", [])),
+    )
+
+
+def save_scan_cache(apps: list[AppEntry], source_status: list) -> None:
+    """Persist scan results to the cache file for fast startup display."""
+    try:
+        cache = {
+            "timestamp": time.time(),
+            "apps": [_app_entry_to_dict(app) for app in apps],
+            "source_status": [list(s) for s in source_status],
+        }
+        write_private_json(scan_cache_path(), cache)
+    except OSError:
+        # Cache write failures must never abort a scan.
+        logger.debug("Scan cache write failed", exc_info=True)
+
+
+def load_scan_cache() -> tuple[list[AppEntry], list] | None:
+    """Load cached scan results, or None if the cache is missing or invalid.
+
+    Returns ``(apps, source_status)`` or ``None``.
+    """
+    path = scan_cache_path()
+    try:
+        raw = path.read_text(encoding="utf-8")
+        cache = json.loads(raw)
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+
+    # Validate cache freshness: invalidate if any tracked path changed.
+    if not _cache_is_valid(cache):
+        return None
+
+    try:
+        apps = [_app_entry_from_dict(d) for d in cache.get("apps", [])]
+        source_status = [tuple(s) for s in cache.get("source_status", [])]
+        return apps, source_status
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _cache_is_valid(cache: dict) -> bool:
+    """Return True if the cache is still valid based on path mtimes."""
+    cache_time = cache.get("timestamp", 0)
+    for path_str in _CACHE_INVALIDATION_PATHS:
+        try:
+            mtime = os.path.getmtime(path_str)
+            if mtime > cache_time:
+                return False
+        except OSError:
+            # Path doesn't exist or can't be read: treat as invalid.
+            return False
+    return True
+
+
+def is_cache_fresh() -> bool:
+    """Return True if a valid cache file exists and is not stale."""
+    return load_scan_cache() is not None

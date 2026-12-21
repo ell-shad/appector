@@ -16,7 +16,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("GdkPixbuf", "2.0")
 
-from gi.repository import GLib, Gtk, GdkPixbuf, Pango
+from gi.repository import Gtk, GdkPixbuf, Pango
 
 from ...actions import app_key
 from ...app_item import AppItem
@@ -102,21 +102,6 @@ class ColumnsController:
             expand = column is last
             if column.get_expand() != expand:
                 column.set_expand(expand)
-
-    def _set_installed_column_visible(self, visible):
-        self.window.show_installed_column = bool(visible)
-        column = getattr(self.window, "installed_column", None)
-
-        if column is not None:
-            column.set_visible(self.window.show_installed_column)
-
-        # Showing or hiding a column changes which one is last.
-        self.sync_last_column_expand()
-
-    def on_toggle_installed_column(self, action, value):
-        visible = bool(value.get_boolean())
-        action.set_state(GLib.Variant.new_boolean(visible))
-        self._set_installed_column_visible(visible)
 
     def create_manager_column(self):
         factory = Gtk.SignalListItemFactory()
@@ -379,6 +364,7 @@ class ColumnsController:
         factory = Gtk.SignalListItemFactory()
         factory.connect("setup", self.on_setup_name_cell)
         factory.connect("bind", self.on_bind_name_cell)
+        factory.connect("unbind", self.on_unbind_name_cell)
 
         column = Gtk.ColumnViewColumn.new("Name", factory)
 
@@ -429,6 +415,14 @@ class ColumnsController:
         duplicate_label.add_css_class("caption")
         duplicate_label.add_css_class("dim-label")
         box.append(duplicate_label)
+        # Phase 2 (R2 step 5): shown while this row's (manager, package)
+        # is in the last check's id set; the bind below watches the
+        # AppItem property so a new check updates the badge in place.
+        update_badge = Gtk.Label(label="Update available")
+        update_badge.add_css_class("update-badge")
+        update_badge.set_visible(False)
+        box.append(update_badge)
+        list_item._update_badge = update_badge
 
         list_item.set_child(box)
 
@@ -465,7 +459,51 @@ class ColumnsController:
         if duplicate_label:
             duplicate_label.set_visible(bool(getattr(item, "is_duplicate", False)))
 
+        self._watch_update_badge(list_item, item)
+
         self.set_image_from_icon(image, getattr(item, "icon", ""))
+
+    def on_unbind_name_cell(self, factory, list_item):
+        """Drop the ``has_update`` watch so a recycled row holds no item."""
+        badge = getattr(list_item, "_update_badge", None)
+        if badge is None:
+            return
+        watch = getattr(badge, "_update_watch", None)
+        if watch is None:
+            return
+        watched_item, handler_id = watch
+        badge._update_watch = None
+        try:
+            watched_item.disconnect(handler_id)
+        except (TypeError, RuntimeError):
+            pass
+
+    @staticmethod
+    def _watch_update_badge(list_item, item):
+        """Keep the badge in step with ``item.has_update`` live.
+
+        The id set changes after a check without the row being rebound,
+        so the badge follows the GObject property instead of being read
+        once at bind time.
+        """
+        badge = getattr(list_item, "_update_badge", None)
+        if badge is None:
+            return
+        watch = getattr(badge, "_update_watch", None)
+        if watch is not None:
+            watched_item, handler_id = watch
+            try:
+                watched_item.disconnect(handler_id)
+            except (TypeError, RuntimeError):
+                pass
+            badge._update_watch = None
+
+        def sync(*_args):
+            badge.set_visible(bool(item.has_update))
+
+        handler_id = item.connect("notify::has_update", sync)
+        badge._update_watch = (item, handler_id)
+        sync()
 
     def _icon_pixbuf_cache(self):
         """Decoded file icons, kept across list rebuilds (G-06)."""

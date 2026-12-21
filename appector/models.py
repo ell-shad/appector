@@ -27,6 +27,10 @@ class AppEntry:
     # `apt_metadata.enrich_apps_with_apt_metadata` during the scan and fed
     # to `policy.get_removal_risk` so risk uses real metadata, not names.
     apt_metadata: dict = field(default_factory=dict)
+    # Phase 6: AppImage `.upd_info` ELF section — update URL for the
+    # AppImageUpdate protocol (zsync2, GitHub releases, etc.). Empty when
+    # the image has no update information or it could not be read.
+    update_info: str = ""
 
 
 def _identity(value: str) -> str:

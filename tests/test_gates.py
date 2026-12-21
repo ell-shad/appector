@@ -622,5 +622,81 @@ class SnapCriticalCascadeTests(unittest.TestCase):
         )
 
 
+class SimulationInstallSetParserTests(unittest.TestCase):
+    """P1-C: the install/upgrade set the root side compares against."""
+
+    REALISTIC = (
+        "NOTE: This is only a simulation!\n"
+        "Reading package lists...\n"
+        "The following packages will be REMOVED:\n"
+        "  old-thing\n"
+        "The following NEW packages will be installed:\n"
+        "  newpkg libdep\n"
+        "The following packages will be upgraded:\n"
+        "  upgdep\n"
+        "1 upgraded, 2 newly installed, 1 to remove and 0 not upgraded.\n"
+        "Inst newpkg (1.0 Ubuntu:26.10/now [amd64])\n"
+        "Conf newpkg (1.0 Ubuntu:26.10/now [amd64])\n"
+        "Inst libdep (2.0 Ubuntu:26.10/now [amd64])\n"
+        "Inst upgdep (3.0 Ubuntu:26.10/now [amd64])\n"
+        "Remv old-thing [0.9]\n"
+    )
+
+    def test_parses_trace_lines_and_sections(self):
+        parsed = policy._parse_apt_simulation_install_set(self.REALISTIC)
+        self.assertEqual(
+            sorted(parsed), ["libdep", "newpkg", "upgdep"]
+        )
+
+    def test_removals_are_not_part_of_the_install_set(self):
+        parsed = policy._parse_apt_simulation_install_set(self.REALISTIC)
+        self.assertNotIn("old-thing", parsed)
+
+    def test_section_only_output_still_parses(self):
+        section_only = (
+            "The following NEW packages will be installed:\n"
+            "  alpha beta\n"
+            "2 newly installed, 0 to remove.\n"
+        )
+        self.assertEqual(
+            sorted(
+                policy._parse_apt_simulation_install_set(section_only)
+            ),
+            ["alpha", "beta"],
+        )
+
+    def test_architecture_qualifiers_are_kept_verbatim(self):
+        output = "Inst libfoo:i386 (1.0) [i386]\n"
+        self.assertEqual(
+            policy._parse_apt_simulation_install_set(output),
+            ["libfoo:i386"],
+        )
+
+    def test_no_transaction_means_empty_set(self):
+        self.assertEqual(
+            policy._parse_apt_simulation_install_set(
+                "0 upgraded, 0 newly installed, 0 to remove.\n"
+            ),
+            [],
+        )
+
+    def test_install_plan_effects_change_the_plan_hash(self):
+        """The effects list is bound by the hash, not merely carried."""
+        without = Plan(action="install-deb", package_ids=["demo-pkg"])
+        with_effects = Plan(
+            action="install-deb",
+            package_ids=["demo-pkg"],
+            effects=["demo-pkg", "libdep"],
+        )
+        self.assertNotEqual(without.plan_hash, with_effects.plan_hash)
+        # Order must not matter.
+        reordered = Plan(
+            action="install-deb",
+            package_ids=["demo-pkg"],
+            effects=["libdep", "demo-pkg"],
+        )
+        self.assertEqual(with_effects.plan_hash, reordered.plan_hash)
+
+
 if __name__ == "__main__":
     unittest.main()

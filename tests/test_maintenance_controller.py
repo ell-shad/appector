@@ -15,6 +15,7 @@ import tempfile
 import time
 import unittest
 import uuid
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from appector.actions import app_key
@@ -150,6 +151,49 @@ class MaintenanceControllerTests(MainWindowHarness):
         title = message.call_args.args[0]
         self.assertEqual(title, "No leftover APT configurations")
         self.assertFalse(self.window.coordinator.busy)
+
+    def test_the_cleanup_warning_matches_the_shipped_features(self):
+        # The old warning claimed Appector "does not yet provide a
+        # complete backup or one-click restore system" — purge backups,
+        # Undo last purge and Restore conffiles have since shipped, so
+        # the warning must describe the real residual risk instead.
+        self.controller.on_cleanup_residuals_clicked()
+
+        dialogs = [
+            window
+            for window in Gtk.Window.list_toplevels()
+            if isinstance(window, Gtk.Dialog)
+            and window.get_title() == "Cleanup & residuals"
+        ]
+        self.assertEqual(len(dialogs), 1, "cleanup dialog was not shown")
+        dialog = dialogs[0]
+        try:
+            texts = []
+
+            def collect(widget):
+                if isinstance(widget, Gtk.Label):
+                    texts.append(widget.get_text() or "")
+                child = widget.get_first_child()
+                while child is not None:
+                    collect(child)
+                    child = child.get_next_sibling()
+
+            collect(dialog)
+            warning = next(
+                (text for text in texts if text.startswith("These cleanup")),
+                None,
+            )
+            self.assertIsNotNone(warning, "warning label missing")
+            # What shipped: automatic conffile backups with in-dialog
+            # restore entry points.
+            self.assertIn("not backed up", warning)
+            self.assertIn("Undo last purge…", warning)
+            self.assertIn("Restore conffiles…", warning)
+            # What must no longer be claimed.
+            self.assertNotIn("does not yet provide", warning)
+            self.assertNotIn("experimental", warning)
+        finally:
+            dialog.destroy()
 
     def test_preview_failure_shows_the_mapped_sentence_not_raw_stderr(self):
         raw = (
@@ -433,6 +477,235 @@ class CleanupFlowsControllerTests(MainWindowHarness):
         )
         reload_.assert_called_once()
         self.assertEqual(message.call_args.args[0], "Cleanup finished")
+
+
+
+@unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
+class Phase6ActionGuiTests(MainWindowHarness):
+    """The GUI half of the three plan-bound Phase 6 helper actions
+    (roadmap 6.4e restore-conffiles, 6.4g undo, 6.4f enable-apt-repo)."""
+
+    def _summary(self, packages=("demo-pkg",), status="complete",
+                 name="20261220-1"):
+        return {
+            "name": name,
+            "path": f"/var/backups/appector/0/{name}",
+            "created_at": "2026-12-20T12:00:00+00:00",
+            "status": status,
+            "packages": list(packages),
+            "backed_up": 1,
+            "files": [{"path": "/etc/demo.conf", "package": "demo-pkg"}],
+        }
+
+    # -- entry points -------------------------------------------------
+
+    def test_the_menu_offers_enabling_an_apt_repository(self):
+        labels = []
+        menu = self.window.primary_menu_btn.get_menu_model()
+
+        def collect(model):
+            for index in range(model.get_n_items()):
+                section = model.get_item_link(index, "section")
+                if section is not None:
+                    collect(section)
+                    continue
+                submenu = model.get_item_link(index, "submenu")
+                if submenu is not None:
+                    collect(submenu)
+                    continue
+                label = model.get_item_attribute_value(
+                    index, "label", GLib.VariantType.new("s")
+                )
+                if label is not None:
+                    labels.append(label.get_string())
+
+        collect(menu)
+        self.assertIn("Enable APT repository…", labels)
+
+    def test_the_menu_action_routes_to_the_maintenance_controller(self):
+        self.assertTrue(hasattr(self.window, "action_enable_apt_repo"))
+        with patch.object(
+            self.controller, "on_enable_apt_repo_clicked"
+        ) as target:
+            self.window.action_enable_apt_repo.activate(None)
+        target.assert_called_once()
+
+    def test_undo_without_a_backup_reports_nothing_to_undo(self):
+        self.window.show_message = Mock()
+        with patch.object(
+            maintenance, "get_purge_backup_summaries", return_value=[]
+        ):
+            self.controller.on_undo_last_purge_clicked()
+        self.window.show_message.assert_called_once()
+        self.assertEqual(
+            self.window.show_message.call_args.args[0], "Nothing to undo"
+        )
+
+    def test_restore_of_an_empty_backup_reports_nothing_to_restore(self):
+        self.window.show_message = Mock()
+        self.controller.on_restore_purge_backup_clicked(
+            {"packages": [], "path": "/var/backups/appector/0/x"}
+        )
+        self.window.show_message.assert_called_once()
+        self.assertEqual(
+            self.window.show_message.call_args.args[0], "Nothing to restore"
+        )
+
+    # -- plan previews --------------------------------------------------
+
+    def test_restore_opens_a_plan_bound_to_the_backup_packages(self):
+        flow = self.window.begin_flow("conffile restore")
+        self.assertIsNotNone(flow)
+        summary = self._summary()
+
+        with patch.object(maintenance, "ConfirmPlanDialog") as dialog_cls:
+            dialog_cls.return_value._on_confirm = None
+            self.controller._show_conffile_restore_plan(
+                flow, summary, summary["packages"], summary["path"],
+                None,
+            )
+
+        kwargs = dialog_cls.call_args.kwargs
+        self.assertEqual(kwargs["confirm_label"], "Restore")
+        self.assertEqual(kwargs["selected"], summary["packages"])
+        self.assertTrue(kwargs["destructive"])
+        self.window._release_flow(flow)
+
+    def test_undo_opens_a_plan_bound_to_the_newest_backup(self):
+        flow = self.window.begin_flow("undo purge")
+        self.assertIsNotNone(flow)
+        summary = self._summary()
+
+        with patch.object(maintenance, "ConfirmPlanDialog") as dialog_cls:
+            dialog_cls.return_value._on_confirm = None
+            self.controller._show_undo_plan(flow, summary, summary["packages"],
+                                            None)
+
+        kwargs = dialog_cls.call_args.kwargs
+        self.assertEqual(kwargs["confirm_label"], "Undo purge")
+        self.assertEqual(kwargs["selected"], summary["packages"])
+        self.window._release_flow(flow)
+
+    def test_the_repo_preview_shows_the_source_line_it_will_write(self):
+        with patch.object(maintenance, "ConfirmPlanDialog") as dialog_cls:
+            dialog_cls.return_value._on_confirm = None
+            self.controller._confirm_enable_apt_repo(
+                "https://example.com/deb", "https://example.com/key.asc"
+            )
+
+        self.assertIsNotNone(dialog_cls.call_args)
+        kwargs = dialog_cls.call_args.kwargs
+        notes = "\n".join(kwargs["notes"])
+        self.assertIn("deb [signed-by=", notes)
+        self.assertIn("https://example.com/deb", notes)
+        flow = self.window.coordinator.flow
+        self.assertIsNotNone(flow)
+        self.window._release_flow(flow)
+
+    # -- URL validation --------------------------------------------------
+
+    def test_repo_url_validation_mirrors_the_helper_rule(self):
+        validate = self.controller._validate_repo_url
+        self.assertIsNone(validate("https://example.com/deb", "url"))
+        self.assertIsNotNone(validate("", "url"))
+        self.assertIsNotNone(validate("http://example.com/deb", "url"))
+        self.assertIsNotNone(validate("https://example.com/deb evil", "url"))
+        self.assertIsNotNone(validate("https://ex\nample.com", "url"))
+        self.assertIsNotNone(validate("https://x/" + "a" * 600, "url"))
+
+    # -- workers and result handling --------------------------------------
+
+    def _run_worker(self, worker, dialog, *args):
+        worker(*args)
+        self.assertTrue(
+            _wait_until(lambda: dialog.finish_results.called
+                        or dialog.finish_failure.called),
+            "the worker never reported a result",
+        )
+
+    def test_undo_success_reports_through_the_dialog(self):
+        flow = self.window.begin_flow("undo purge")
+        flow.ask_confirmation()
+        flow.start_running()
+        dialog = Mock()
+        plan = maintenance.Plan(action="undo-last-operation",
+                                package_ids=["demo-pkg"])
+
+        with patch.object(
+            maintenance, "undo_last_operation",
+            return_value=SimpleNamespace(ok=True,
+                                         message="Restored 1 conffile(s)."),
+        ):
+            self._run_worker(
+                self.controller.undo_last_purge_worker, dialog,
+                flow, dialog, ["demo-pkg"], plan,
+            )
+
+        dialog.finish_results.assert_called_once_with("Restored 1 conffile(s).")
+        self.assertFalse(flow.terminal is False)
+        self.window._release_flow(flow)
+
+    def test_undo_helper_unavailable_is_reported_as_a_failure(self):
+        flow = self.window.begin_flow("undo purge")
+        flow.ask_confirmation()
+        flow.start_running()
+        dialog = Mock()
+        plan = maintenance.Plan(action="undo-last-operation",
+                                package_ids=["demo-pkg"])
+
+        with patch.object(
+            maintenance, "undo_last_operation",
+            side_effect=maintenance.HelperUnavailable("pkexec is missing"),
+        ):
+            self._run_worker(
+                self.controller.undo_last_purge_worker, dialog,
+                flow, dialog, ["demo-pkg"], plan,
+            )
+
+        dialog.finish_failure.assert_called_once()
+        self.assertIn("pkexec", dialog.finish_failure.call_args.args[0])
+        self.window._release_flow(flow)
+
+    def test_restore_failure_is_reported_through_the_dialog(self):
+        flow = self.window.begin_flow("conffile restore")
+        flow.ask_confirmation()
+        flow.start_running()
+        dialog = Mock()
+        plan = maintenance.Plan(action="restore-conffiles",
+                                package_ids=["demo-pkg"])
+
+        with patch.object(
+            maintenance, "restore_conffiles",
+            return_value=SimpleNamespace(ok=False,
+                                         message="No pre-purge backup found"),
+        ):
+            self._run_worker(
+                self.controller.restore_conffiles_worker, dialog,
+                flow, dialog, ["demo-pkg"], plan, "/var/backups/appector/0/x",
+            )
+
+        dialog.finish_failure.assert_called_once()
+        self.assertIn("No pre-purge backup", dialog.finish_failure.call_args.args[0])
+        self.window._release_flow(flow)
+
+    def test_repo_enable_success_reports_through_the_dialog(self):
+        flow = self.window.begin_flow("enable apt repo")
+        flow.ask_confirmation()
+        flow.start_running()
+        dialog = Mock()
+
+        with patch.object(
+            maintenance, "enable_apt_repo",
+            return_value=SimpleNamespace(ok=True,
+                                         message="APT repository enabled."),
+        ):
+            self._run_worker(
+                self.controller.enable_apt_repo_worker, dialog,
+                flow, dialog, "https://example.com/deb", None,
+            )
+
+        dialog.finish_results.assert_called_once_with("APT repository enabled.")
+        self.window._release_flow(flow)
 
 
 if __name__ == "__main__":

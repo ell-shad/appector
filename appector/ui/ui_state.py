@@ -38,8 +38,8 @@ class UiState:
 
             if isinstance(data, dict):
                 return data
-        except Exception:
-            pass
+        except (OSError, ValueError) as error:
+            _log_action(f"UI_STATE_LOAD_FAILED error={error}")
 
         return {}
 
@@ -55,9 +55,6 @@ class UiState:
             except Exception:
                 pass
             state["view_mode"] = self.window.view_mode
-            state["show_installed_column"] = bool(
-                getattr(self.window, "show_installed_column", False)
-            )
 
             write_private_json(self._ui_state_path(), state)
         except Exception as error:
@@ -76,19 +73,11 @@ class UiState:
             except Exception:
                 pass
 
-        shown = state.get("show_installed_column")
-        if isinstance(shown, bool):
-            self.window.columns._set_installed_column_visible(shown)
-
-            try:
-                action = self.window.action_group.lookup_action(
-                    "toggle-installed-column"
-                )
-            except Exception:
-                action = None
-
-            if action is not None:
-                action.set_state(GLib.Variant.new_boolean(shown))
+        if "show_installed_column" in state:
+            # The installed column is always visible now; drop the
+            # stale saved value instead of restoring it.
+            state.pop("show_installed_column")
+            write_private_json(self._ui_state_path(), state)
 
 
     def on_map_once(self, *_args):

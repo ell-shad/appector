@@ -249,6 +249,34 @@ APT_MAX_REMOVALS = 100
 # as shell syntax rather than a name. Single definition (F15).
 SAFE_PACKAGE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+:-]*$")
 
+# An APT source line is written verbatim into a root-owned file, so the URL
+# must be a plain HTTPS URL: no whitespace (a space would split the line),
+# no newline (it would inject a second source entry), no control characters.
+# Shared by the root-side helper and the GUI preview (roadmap 6.4f).
+APT_SOURCE_URL_RE = re.compile(
+    r"^https://[A-Za-z0-9.\-]+(?::[0-9]+)?(?:/[A-Za-z0-9._~\-]*)*$"
+)
+
+# The Snap and Flatpak rules sit next to the APT rule so the root-side
+# helper and the client cannot drift apart — the backup loader (roadmap
+# §6.1) re-validates a file that never reaches root, but with these same
+# objects.
+SNAP_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+FLATPAK_REF_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9._-]+)*$")
+# A Flatpak *app id* is narrower than a ref: reverse-DNS with at least two
+# components. A request may legitimately name a branch-qualified ref, so the
+# helper keeps FLATPAK_REF_RE; stored inventory entries are app ids, so the
+# backup loader demands the dotted shape and refuses anything snap-shaped
+# ("firefox") or single-segment.
+FLATPAK_APP_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+)+$")
+
+# A version-pinned APT install spec ("firefox=1:141.0-1") — accepted only
+# for the plan-bound ``apt-install`` restore action (roadmap §6.3). The
+# name half must already be a safe package id and the version half a
+# Debian version (epoch, tilde, plus), so a spec can never read as an
+# option or shell syntax.
+APT_SPEC_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+:-]*=[A-Za-z0-9][A-Za-z0-9.+:~-]*$")
+
 
 def _normalize_package_id(name: str) -> str:
     return str(name or "").strip().split(":")[0].lower()
@@ -346,6 +374,59 @@ def _parse_apt_simulation_removed_packages(output: str):
             unique_removed.append(package_name)
 
     return unique_removed
+
+
+def _parse_apt_simulation_install_set(output: str):
+    """Extract the packages an apt simulation installs *or* upgrades.
+
+    P1-C: the root side re-simulates a reviewed .deb install against the
+    root-owned copies and compares the resulting transaction with the
+    confirmed plan; this is the parse that makes the comparison possible.
+
+    Two sources are unioned so either apt output style works:
+
+    * the per-package ``Inst`` trace lines — the same family as the
+      ``Remv``/``Purg`` lines the removal parser reads (an upgrade also
+      prints ``Inst``);
+    * the human-readable ``The following NEW packages will be
+      installed:`` / ``The following packages will be upgraded:``
+      sections and their two-space-indented continuation lines.
+
+    Architecture qualifiers (``pkg:i386``) are kept verbatim, exactly like
+    the removal parser.
+    """
+    names = []
+
+    for line in output.splitlines():
+        if line.startswith("Inst "):
+            parts = line.split()
+            if len(parts) >= 2:
+                names.append(parts[1])
+
+    section_headers = (
+        "The following NEW packages will be installed:",
+        "The following packages will be upgraded:",
+    )
+    collecting = False
+    for line in output.splitlines():
+        stripped = line.strip()
+        if stripped in section_headers:
+            collecting = True
+            continue
+        if collecting:
+            if line.startswith("  ") and stripped:
+                names.extend(stripped.split())
+            elif stripped:
+                collecting = False
+
+    seen = set()
+    unique_names = []
+    for package_name in names:
+        if package_name not in seen:
+            seen.add(package_name)
+            unique_names.append(package_name)
+
+    return unique_names
 
 
 def _format_package_list(packages, limit=50):

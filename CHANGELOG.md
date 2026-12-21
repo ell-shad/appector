@@ -10,15 +10,154 @@ published as a GitHub pre-release, which GitHub excludes from
 `/releases/latest`; Appector's in-app update check reads that endpoint and
 therefore cannot see pre-releases.
 
-## [Unreleased]
+## [0.5.0] - 2026-12-21
+
+### Added
+
+- Opt-in background update checks. **Settings…** in the main menu stores two
+  toggles and a Daily/Weekly interval, both off by default; a one-time first-run
+  prompt offers to enable them. With both off Appector makes no background
+  network requests of its own.
+- Background checks for installed-app updates. The first run waits for the
+  first scan, then respects the interval, a small random delay, metered
+  connections, the single-operation flow gate and an in-flight guard. Results
+  survive restarts, partial failure names the failed source while keeping the
+  others, and the **Has updates** filter and per-row badge make the report
+  reachable. **Review** re-runs the interactive check for freshness, and
+  **Refresh package sources…** remains a separate explicit privileged action.
+  AppImage and manually installed apps are not covered.
+- Background Appector self-update checks. Appector first reads the locally
+  configured signed APT repository (package lists only, no network or
+  authentication) and offers the upgrade through the existing `apt-upgrade`
+  helper flow. Without an APT source it falls back to GitHub's latest-release
+  endpoint with bounded metadata reads, `ETag`/`If-None-Match` caching and
+  rejection of drafts/pre-releases, and can download the exact release assets
+  `appector_<version>_all.deb`, `SHA256SUMS` and `SHA256SUMS.asc` into a
+  private cache with host allowlists and size/deadline caps. Before any install
+  is offered it checks the manifest against GitHub's own digest, verifies the
+  detached signature when `gpgv` and the shipped keyring are available, and
+  reads the `.deb` metadata with `dpkg-deb` (right package, architecture,
+  version newer than installed). The release notes, size, digest and source
+  are shown before explicit consent hands the package to the ordinary
+  plan-bound package review.
+- Signed release checksums: the release workflow signs `SHA256SUMS` into
+  `SHA256SUMS.asc` inside the `public-release` approval environment and
+  publishes both; the package ships the matching archive public key at
+  `/usr/share/keyrings/appector-archive-keyring.gpg`, verified at build time
+  against the committed keyring.
+- Portable inventory backup and restore (Layer 1). **Backup → Create backup…**
+  writes a schema-1 JSON manifest (`kind`, host, version, settings subset,
+  staged marks, app rows and AppImage launcher pointers) atomically with mode
+  `0600`, optionally gzipped. **Restore from backup…** treats the file as
+  untrusted input (size caps, regular-file/no-symlink reads, kind/schema gate,
+  per-entry package-id validation and duplicate collapse), compares it with a
+  live scan into installed/missing/unavailable groups, and restores through
+  plan-bound helper actions `apt-install`, `snap-install` and
+  `install-flatpak-system`. APT restores simulate first and pin recorded
+  versions where they resolve (falling back per package with a warning); user
+  Flatpak installs and AppImage re-copies stay unprivileged, and AppImages are
+  only copied from an existing local file — never downloaded. Settings and
+  staged marks restore with plain user-only writes, and the original backup is
+  never modified.
+- Flatpak/Snap application-data backup and restore (Layer 2). Manual backups
+  inventory existing Flatpak `~/.var/app/<id>` and Snap
+  `~/snap/<name>/common` directories and archive each with caches excluded
+  into a `<backup>.data` sidecar of `.tar.gz` files, capped at 256 MiB per
+  archive and 1 GiB total. Restore unpacks archives last, unprivileged, only
+  into their recorded destinations under the user's home, rejects unsafe
+  archive members and leaves every existing non-empty destination untouched.
+- Root-owned pre-purge conffile backups under `/var/backups/appector/<uid>/`
+  with manifest completion state, newest-10 retention and a 500 MiB total-size
+  cap. Complete backups can be restored from **Cleanup & residuals… → Browse…
+  → Restore conffiles…**, and **Undo last purge…** restores the newest purge;
+  both preview the exact packages and paths, require confirmation and
+  authorization, resolve backups root-side, enforce the destination allowlist
+  and reject unsafe manifest backup paths.
+- **Tools → Enable APT repository…** and the plan-bound `enable-apt-repo`
+  helper action: HTTPS-only URLs without whitespace are validated client- and
+  root-side, the signing keyring is downloaded before anything is written, and
+  the source line with `signed-by=` and keyring are written atomically.
+- Auto-scheduled inventory backups in the backend: opt-in settings
+  (`auto_backup`, interval, retention count, directory), a GLib timer with
+  random delay and flow-gate retry, timestamped
+  `appector-auto-backup-YYYYMMDD-HHMMSS.json` files, and retention of the
+  newest N scheduled backups. Not yet exposed in the Settings dialog and
+  inventory-only (no app-data archives).
+- AppImage `.upd_info` sections are read with a bounded ELF reader (seeking
+  only headers, string table and section payload instead of reading a
+  multi-hundred-megabyte image into memory) and preserved in backups. AppImages
+  are still not offered as selectable updates because Appector has no updater
+  for them; stale persisted AppImage update entries are dropped on restore.
+- Performance and UI work: update-source checks run concurrently (APT,
+  Flatpak user/system and Snap), scans display results incrementally as each
+  source finishes, and a scan cache shows previous results immediately while a
+  background refresh runs. The main menu is compact with Backup and Tools
+  submenus, Settings is an `Adw.Dialog`, the About dialog carries **Check for
+  Appector updates…**, the Installed column is always shown, and Snap entries
+  are classified from their visible `.desktop` launchers.
+
+### Security
+
+- Strict privileged-helper request validation: booleans and options are
+  type-checked instead of truthiness-coerced, every mutating request is bound
+  to its exact plan action (including batch remove/purge and install plans),
+  and `.deb` installation carries a hash-bound plan that the helper
+  re-simulates against its root-owned copies and refuses on identity drift,
+  unexpected removals or package-set changes.
+- Polkit policy tightened: `allow_any` is `no`, `allow_inactive` is
+  `auth_admin`, and all mutating actions use `auth_admin`; only the four
+  low-risk update actions (`apt-update`, `apt-upgrade`, `snap-update`,
+  `flatpak-update-system`) keep `auth_admin_keep`.
+- Cancellation now reaches every active APT, system-Flatpak and user-Flatpak
+  update group, and a shutdown coordinator intercepts window close/quit while
+  an operation is running: the user can keep working or cancel and exit, which
+  propagates cancellation, waits for the operation's terminal report and
+  reaps children before saving state and quitting. Package configuration is
+  never interrupted mid-dpkg.
+- Restore and purge-backup helper actions are plan-bound `auth_admin`
+  operations: manifest and archive sizes are capped, backup paths are resolved
+  against the root-owned backup root and rejected on traversal, conffile
+  restores write only into allowlisted system directories, and app-data
+  archive names/members are validated before unprivileged extraction.
+
+### Changed
+
+- Shared update grouping/validation and a shared `confirm_flow()` dialog
+  helper remove duplicated flows; root-side backup logic is consolidated in
+  one helper; remaining APT/dpkg subprocess calls in scanners and updater route
+  through the unified process runner with serialization against the APT lock.
+- Update-check results are grouped and counted per source with local counters,
+  so concurrent checks cannot skew counts; settings, scan cache and update
+  status persist atomically under the XDG state directory.
+- Release packages are now covered by a signed `SHA256SUMS.asc` manifest in
+  addition to GitHub provenance attestations; `SECURITY.md` documents the
+  trust chain, backup semantics and key rotation.
+- Documentation and packaging: README, `SECURITY.md`, roadmap and metainfo
+  updated for the 0.5.0 features; German desktop/metainfo/polkit strings
+  remain.
 
 ### Fixed
 
-- The APT repository publish job could race the release workflow on a tag push
-  and fail with HTTP 404 while downloading the release assets — the first
-  v0.4.2 publish attempt gave up 37 seconds before the assets appeared. The
-  download now waits for the release's `.deb` and `SHA256SUMS` (bounded at 10
-  minutes) before the checksum verification decides whether to publish.
+- The APT repository publish workflow could race the release workflow on a
+  tag push and fail with HTTP 404 while downloading release assets. It now
+  waits (bounded) for the `.deb` and `SHA256SUMS` to appear before verifying
+  checksums and publishing.
+- Flatpak update checks query each enabled origin remote of installed refs
+  independently, skipping unused, disabled or removed remotes and reporting
+  failures by remote name without hiding healthy remotes' updates.
+- AppImages are no longer reported as selectable updates, and APT ownership
+  parsing accepts partial `dpkg-query -S` output on exit status 1 while
+  skipping its diagnostics; Snap apps with desktop launchers are classified as
+  GUI apps instead of components.
+- Phase 6 review fixes: restore planning no longer raises `TypeError` for
+  app-data arguments, validation and client wrappers for the three new
+  protocol actions match the helper's schema, app-data restore uses the
+  sidecar instead of destructively copying live directories, scheduled backup
+  naming and retention now agree, and `enable-apt-repo` validates URLs and
+  downloads the keyring before writing anything.
+- The Settings dialog has a pinned readable width, the Installed column is no
+  longer hidden by stale view state, and dialogs show a single framework close
+  control instead of duplicate close buttons.
 
 ## [0.4.2] - 2026-12-12
 

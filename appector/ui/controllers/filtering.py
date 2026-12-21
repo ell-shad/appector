@@ -52,6 +52,13 @@ class FilteringController:
         if self.window.duplicates_only and not getattr(item, "is_duplicate", False):
             return False
 
+        # Phase 2 (R2 step 5): the "Has updates" chip narrows to the
+        # (manager, package_id) pairs the last update check reported.
+        if getattr(self.window, "updates_only", False) and not getattr(
+            item, "has_update", False
+        ):
+            return False
+
         # U9: manager filter chips (APT / Snap / Flatpak / AppImage /
         # Manual / Leftover). An empty selection shows every manager.
         active_managers = getattr(self.window, "active_manager_filters", None)
@@ -98,6 +105,11 @@ class FilteringController:
 
     def on_duplicates_only_toggled(self, button):
         self.window.duplicates_only = button.get_active()
+        self.window.custom_filter.changed(Gtk.FilterChange.DIFFERENT)
+
+    def on_updates_only_toggled(self, button):
+        """Phase 2 (R2 step 5): keep only the rows the check flagged."""
+        self.window.updates_only = button.get_active()
         self.window.custom_filter.changed(Gtk.FilterChange.DIFFERENT)
 
     def on_manager_filter_toggled(self, button, manager):

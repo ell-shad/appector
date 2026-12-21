@@ -132,12 +132,24 @@ class TaskProgressDialog(Adw.Dialog):
         return not self._finished
 
     def _on_cancel_clicked(self, _button):
+        self.request_cancel()
+
+    def request_cancel(self):
+        """Stop the task now — the Cancel button and shutdown share this.
+
+        Propagates to the real child process through the ``CancelToken``
+        and records the intent on the flow, then leaves the dialog open on
+        "Cancelling…" until the worker reports a terminal state; it must
+        never say "Cancelled" while apt is running.
+
+        Returns False when the request was already made or the task has
+        finished, so a second caller (a shutdown racing a click) is a
+        no-op instead of a re-cancel.
+        """
         if self._finished or self._cancel_requested:
-            return
+            return False
         self._cancel_requested = True
         self._cancel_button.set_sensitive(False)
-        # The dialog stays open on "Cancelling…" until the worker reports a
-        # terminal state; it must never say "Cancelled" while apt is running.
         self.set_status("Cancelling…")
         if self._cancel_token is not None:
             self._cancel_token.cancel()
@@ -146,6 +158,7 @@ class TaskProgressDialog(Adw.Dialog):
                 self._flow.request_cancel()
             except Exception:  # state bookkeeping must never block the cancel
                 pass
+        return True
 
     # -- Public API --------------------------------------------------------
 

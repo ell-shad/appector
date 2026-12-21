@@ -49,6 +49,38 @@ apps:
     daemon: forking
 """
 
+THUNDERBIRD_YAML = """\
+name: thunderbird
+version: 162.0-1
+apps:
+  thunderbird:
+    command: thunderbird.launcher
+"""
+
+VISIBLE_DESKTOP = """\
+[Desktop Entry]
+Type=Application
+Name=Thunderbird Mail
+Exec=thunderbird %u
+"""
+
+HIDDEN_DESKTOP = """\
+[Desktop Entry]
+Type=Application
+Name=Prompting Client
+Exec=prompting-client-daemon
+NoDisplay=true
+"""
+
+MESA_YAML = """\
+name: mesa-2404
+version: 25.2.8
+apps:
+  component-monitor:
+    command: bin/component-monitor
+    daemon: simple
+"""
+
 
 class SnapYamlParserTests(unittest.TestCase):
     def test_desktop_entry_is_detected(self):
@@ -110,6 +142,54 @@ class SnapYamlParserTests(unittest.TestCase):
             self.assertIsNone(
                 snap_meta.read_snap_metadata("not-there", roots=[root])
             )
+
+    def test_a_visible_meta_gui_desktop_entry_marks_a_gui_app(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            meta = root / "thunderbird" / "current" / "meta"
+            (meta / "gui").mkdir(parents=True)
+            (meta / "snap.yaml").write_text(THUNDERBIRD_YAML, encoding="utf-8")
+            (meta / "gui" / "thunderbird.desktop").write_text(
+                VISIBLE_DESKTOP, encoding="utf-8"
+            )
+
+            metadata = snap_meta.read_snap_metadata(
+                "thunderbird", roots=[root]
+            )
+
+        self.assertTrue(metadata.has_desktop_entry)
+        self.assertEqual(
+            snap_meta.classify_snap(metadata),
+            ("Apps", True, "Detected from snap list"),
+        )
+
+    def test_a_nodisplay_meta_gui_desktop_entry_stays_cli_only(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            meta = root / "prompting-client" / "current" / "meta"
+            (meta / "gui").mkdir(parents=True)
+            (meta / "snap.yaml").write_text(THUNDERBIRD_YAML, encoding="utf-8")
+            (meta / "gui" / "daemon.desktop").write_text(
+                HIDDEN_DESKTOP, encoding="utf-8"
+            )
+
+            metadata = snap_meta.read_snap_metadata(
+                "prompting-client", roots=[root]
+            )
+
+        self.assertFalse(metadata.has_desktop_entry)
+        self.assertEqual(
+            snap_meta.classify_snap(metadata)[0:2], ("Other", False)
+        )
+
+    def test_a_daemon_only_snap_is_a_component(self):
+        metadata = snap_meta.SnapMetadata(
+            snap_meta.parse_snap_apps(MESA_YAML)
+        )
+        category, is_gui, details = snap_meta.classify_snap(metadata)
+        self.assertEqual(category, "Component")
+        self.assertFalse(is_gui)
+        self.assertIn("daemon-only", details)
 
 
 class SnapScanClassificationTests(unittest.TestCase):
@@ -204,6 +284,39 @@ class SnapScanClassificationTests(unittest.TestCase):
                 ),
             )
         self.assertEqual(apps, {})
+
+    def test_snap_with_only_meta_gui_desktop_is_a_gui_app(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self._write_meta(root, "thunderbird", THUNDERBIRD_YAML)
+            gui = root / "thunderbird" / "current" / "meta" / "gui"
+            gui.mkdir(parents=True)
+            (gui / "thunderbird.desktop").write_text(
+                VISIBLE_DESKTOP, encoding="utf-8"
+            )
+            apps = self._scan(
+                root,
+                self._snap_list(
+                    "thunderbird  162.0  123  latest/stable  Canonical  -"
+                ),
+            )
+        app = apps["thunderbird"]
+        self.assertEqual(app.category, "Apps")
+        self.assertTrue(app.is_gui_app)
+
+    def test_daemon_only_snap_is_a_component_in_the_scan(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self._write_meta(root, "mesa-2404", MESA_YAML)
+            apps = self._scan(
+                root,
+                self._snap_list(
+                    "mesa-2404  25.2.8  42  latest/stable  Canonical  -"
+                ),
+            )
+        app = apps["mesa-2404"]
+        self.assertEqual(app.category, "Component")
+        self.assertFalse(app.is_gui_app)
 
 
 if __name__ == "__main__":

@@ -110,6 +110,7 @@ class EmptyStateController:
             getattr(self.window, "search_text", "")
             or getattr(self.window, "marked_only", False)
             or getattr(self.window, "duplicates_only", False)
+            or getattr(self.window, "updates_only", False)
             or getattr(self.window, "scope", "all") != "all"
         )
         if hasattr(self.window, "clear_filters_button"):
@@ -128,6 +129,8 @@ class EmptyStateController:
             self.window.marked_only_toggle.set_active(False)
         if hasattr(self.window, "duplicates_only_toggle"):
             self.window.duplicates_only_toggle.set_active(False)
+        if hasattr(self.window, "updates_only_toggle"):
+            self.window.updates_only_toggle.set_active(False)
         self.window.set_scope("all")
         self.window.custom_filter.changed(Gtk.FilterChange.DIFFERENT)
         self.update_empty_state()
