@@ -244,10 +244,11 @@ class MainWindow(Adw.ApplicationWindow):
         maintenance_section.append("Cleanup & residuals…", "win.cleanup-residuals")
         primary_menu_model.append_section("Maintenance", maintenance_section)
 
-        # Updates: both update checks belong together.
+        # Updates: operations on the installed-app sources. The Appector
+        # self-update check is not here — it lives in About, next to the
+        # version it would replace.
         updates_section = Gio.Menu()
         updates_section.append("Installed app updates…", "win.check-updates")
-        updates_section.append("Appector updates…", "win.check-appector-updates")
         updates_section.append(
             "Refresh package sources…", "win.refresh-apt-lists"
         )

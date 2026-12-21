@@ -152,6 +152,49 @@ class MaintenanceControllerTests(MainWindowHarness):
         self.assertEqual(title, "No leftover APT configurations")
         self.assertFalse(self.window.coordinator.busy)
 
+    def test_the_cleanup_warning_matches_the_shipped_features(self):
+        # The old warning claimed Appector "does not yet provide a
+        # complete backup or one-click restore system" — purge backups,
+        # Undo last purge and Restore conffiles have since shipped, so
+        # the warning must describe the real residual risk instead.
+        self.controller.on_cleanup_residuals_clicked()
+
+        dialogs = [
+            window
+            for window in Gtk.Window.list_toplevels()
+            if isinstance(window, Gtk.Dialog)
+            and window.get_title() == "Cleanup & residuals"
+        ]
+        self.assertEqual(len(dialogs), 1, "cleanup dialog was not shown")
+        dialog = dialogs[0]
+        try:
+            texts = []
+
+            def collect(widget):
+                if isinstance(widget, Gtk.Label):
+                    texts.append(widget.get_text() or "")
+                child = widget.get_first_child()
+                while child is not None:
+                    collect(child)
+                    child = child.get_next_sibling()
+
+            collect(dialog)
+            warning = next(
+                (text for text in texts if text.startswith("These cleanup")),
+                None,
+            )
+            self.assertIsNotNone(warning, "warning label missing")
+            # What shipped: automatic conffile backups with in-dialog
+            # restore entry points.
+            self.assertIn("not backed up", warning)
+            self.assertIn("Undo last purge…", warning)
+            self.assertIn("Restore conffiles…", warning)
+            # What must no longer be claimed.
+            self.assertNotIn("does not yet provide", warning)
+            self.assertNotIn("experimental", warning)
+        finally:
+            dialog.destroy()
+
     def test_preview_failure_shows_the_mapped_sentence_not_raw_stderr(self):
         raw = (
             "E: Unable to locate package frobnicator\n"

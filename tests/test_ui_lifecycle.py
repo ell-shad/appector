@@ -2515,6 +2515,86 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
 
 
 @unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
+class AboutDialogAndMenuTests(_MainWindowHarness, unittest.TestCase):
+    """The Appector self-update check lives in About, not the menu."""
+
+    @classmethod
+    def _menu_labels(cls, menu):
+        labels = []
+        for index in range(menu.get_n_items()):
+            section = menu.get_item_link(index, "section")
+            if section is not None:
+                labels.extend(cls._menu_labels(section))
+                continue
+            label = menu.get_item_attribute_value(
+                index, "label", GLib.VariantType.new("s")
+            )
+            if label is not None:
+                labels.append(label.get_string())
+        return labels
+
+    @classmethod
+    def _find_button(cls, root, label):
+        if isinstance(root, Gtk.Button) and root.get_label() == label:
+            return root
+        child = root.get_first_child()
+        while child is not None:
+            found = cls._find_button(child, label)
+            if found is not None:
+                return found
+            child = child.get_next_sibling()
+        return None
+
+    @classmethod
+    def _find_by_icon(cls, root, icon_name):
+        if (
+            isinstance(root, Gtk.Button)
+            and root.get_icon_name() == icon_name
+        ):
+            return root
+        child = root.get_first_child()
+        while child is not None:
+            found = cls._find_by_icon(child, icon_name)
+            if found is not None:
+                return found
+            child = child.get_next_sibling()
+        return None
+
+    def test_the_menu_no_longer_offers_the_appector_update_check(self):
+        labels = self._menu_labels(
+            self.window.primary_menu_btn.get_menu_model()
+        )
+        self.assertNotIn("Appector updates…", labels)
+        # The installed-apps check stays where it was.
+        self.assertIn("Installed app updates…", labels)
+
+    def test_the_about_dialog_carries_the_update_check(self):
+        with patch.object(self.window, "on_check_appector_updates") as check:
+            dialog = self.window.dialogs.show_about_dialog()
+
+            # present() attached the dialog to the window; its content
+            # builds even though the harness never maps the window.
+            self.assertIsNotNone(dialog.get_property("parent"))
+            button = self._find_button(
+                dialog, "Check for Appector updates…"
+            )
+            self.assertIsNotNone(button, "no update check in the About dialog")
+            # Adw.Dialog has no built-in chrome; About provides its own
+            # close affordance like the Settings dialog does.
+            self.assertIsNotNone(
+                self._find_by_icon(dialog, "window-close-symbolic")
+            )
+
+            with patch.object(dialog, "close") as close:
+                button.emit("clicked")
+
+            # The dialog closes first, then the check runs on the window
+            # (the same path the old menu item used).
+            close.assert_called_once_with()
+            check.assert_called_once_with()
+
+
+@unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
 class DiffByKeyRebuildTests(_MainWindowHarness, unittest.TestCase):
     """A-04: the store rebuild diffs by key instead of replacing every row.
 

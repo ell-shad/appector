@@ -22,6 +22,7 @@ from datetime import datetime
 from gi.repository import Adw, Gtk
 
 from .. import settings as settings_store
+from .a11y import _set_accessible_label
 
 # Label + hours for the interval combo. Daily and Weekly only (roadmap §3);
 # the value, not the index, is what gets stored.
@@ -112,7 +113,23 @@ class SettingsDialog(Adw.Dialog):
         backup.add(self.backup_row)
         page.add(backup)
 
-        self.set_child(page)
+        # Adw.Dialog ships no chrome of its own: without a header bar the
+        # dialog showed neither its title nor any way to close it except
+        # the Escape key. Add both, the way Adw.PreferencesDialog does.
+        header = Adw.HeaderBar()
+        title_widget = Gtk.Label(label="Settings")
+        title_widget.add_css_class("title")
+        header.set_title_widget(title_widget)
+        close_button = Gtk.Button(icon_name="window-close-symbolic")
+        close_button.set_tooltip_text("Close")
+        _set_accessible_label(close_button, "Close")
+        close_button.connect("clicked", lambda *_button: self.close())
+        header.pack_end(close_button)
+
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(header)
+        toolbar.set_content(page)
+        self.set_child(toolbar)
 
     @staticmethod
     def _last_backup_subtitle(timestamp):

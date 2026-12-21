@@ -277,6 +277,42 @@ class SettingsDialogTests(unittest.TestCase):
         # Populating from the store must not write it back or notify.
         self.on_change.assert_not_called()
 
+    def test_the_dialog_has_a_header_with_a_title_and_a_close_button(self):
+        # Adw.Dialog ships no chrome: without the header the dialog had
+        # no visible title and no way to close it but the Escape key.
+        # The chrome is built on present(), so present first (no parent
+        # needed — the dialog is its own toplevel until attached).
+        dialog = self._dialog()
+        dialog.present()
+
+        titles = []
+        close_buttons = []
+
+        def walk(widget):
+            if (
+                isinstance(widget, Gtk.Label)
+                and widget.get_text() == "Settings"
+            ):
+                titles.append(widget)
+            if (
+                isinstance(widget, Gtk.Button)
+                and widget.get_icon_name() == "window-close-symbolic"
+            ):
+                close_buttons.append(widget)
+            child = widget.get_first_child()
+            while child is not None:
+                walk(child)
+                child = child.get_next_sibling()
+
+        walk(dialog)
+
+        self.assertTrue(titles, "no visible Settings title")
+        self.assertEqual(len(close_buttons), 1, "expected one close button")
+
+        with patch.object(dialog, "close") as close:
+            close_buttons[0].emit("clicked")
+        close.assert_called_once_with()
+
     def test_the_dialog_reflects_stored_values(self):
         settings.update(
             auto_check_app_updates=True,

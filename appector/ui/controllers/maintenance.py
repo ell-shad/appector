@@ -923,14 +923,15 @@ class MaintenanceController:
         warning_icon.set_valign(Gtk.Align.START)
         warning_text = Gtk.Label(
             label=(
-                "These cleanup tools are experimental and may remove packages, "
-                "runtimes, or configuration files. Apart from limited copies of "
-                "dpkg-registered APT conffiles, Appector does not yet provide a "
-                "complete backup or one-click restore system. Purge backups keep "
-                f"only the newest {RESIDUAL_PURGE_BACKUP_KEEP} copies and cover "
-                "conffiles only. Review every "
-                "preview carefully; proceed only if you understand the changes. "
-                "You are responsible for confirming each cleanup."
+                "These cleanup tools may permanently remove packages, "
+                "runtimes, and their data. Before every purge Appector "
+                "copies the affected configuration files into a purge "
+                "backup (newest "
+                f"{RESIDUAL_PURGE_BACKUP_KEEP} kept); restore them from "
+                "this window with 'Undo last purge…' or "
+                "'Restore conffiles…'. App data of removed apps is "
+                "not backed up. Review every preview carefully; proceed "
+                "only if you understand the changes."
             )
         )
         warning_text.set_wrap(True)
@@ -983,7 +984,8 @@ class MaintenanceController:
             "Inspect saved pre-purge backups: which packages each purge "
             "covered, and the file paths and SHA-256 hashes recorded for it. "
             "A backup with no files means those packages registered no "
-            "dpkg configuration files. Appector does not restore files."
+            "dpkg configuration files. Each complete backup can restore its "
+            "files with 'Restore conffiles…'."
         )
 
         def on_prune_clicked(_button):
