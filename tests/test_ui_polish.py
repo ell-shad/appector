@@ -59,17 +59,24 @@ class TablePolishContractTests(unittest.TestCase):
         self.assertIn("Gtk.CustomSorter", source)
         self.assertIn("compare_version_items", source)
 
-    def test_installed_column_is_optional_and_remembered(self):
-        # A-01 seam 23: the persistence half of the contract (the
-        # show_installed_column key) lives with the UI-state module.
-        # Seam 25: the action registration moved with the chrome builders.
+    def test_the_installed_column_is_always_shown(self):
+        # The column used to be optional (a View-menu toggle backed by
+        # the ui-state module and a chrome action). It is now a
+        # permanent part of the main view: no menu item, no action, no
+        # saved visibility state, never hidden at build time.
         source = WINDOW.read_text(encoding="utf-8")
         state_source = UI_STATE.read_text(encoding="utf-8")
         chrome_source = CHROME.read_text(encoding="utf-8")
         self.assertIn('"installed_at"', source)
-        self.assertIn("Show installed column", source)
-        self.assertIn('"toggle-installed-column"', chrome_source)
-        self.assertIn('"show_installed_column"', state_source)
+        self.assertNotIn("Show installed column", source)
+        self.assertNotIn(
+            "installed_column.set_visible(False)", source
+        )
+        self.assertNotIn('"toggle-installed-column"', chrome_source)
+        # Never saved or restored any more (only a stale-key cleanup
+        # in restore_ui_state may still spell the key).
+        self.assertNotIn('state["show_installed_column"]', state_source)
+        self.assertNotIn("_set_installed_column_visible", state_source)
 
     def test_spinner_covers_the_whole_scan(self):
         # A-01 seam 15: the scan flow moved to ScanningController; the

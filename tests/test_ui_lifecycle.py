@@ -1957,16 +1957,14 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
         # Name does not expand: GTK resets a dragged width on an expanding
         # column, which is why Name could not be resized. Only the last
         # visible column expands, so the table reaches the window edge.
+        # Installed is always visible now, so as the last column it
+        # takes the expanding role.
         self.assertFalse(self.window.column_widgets["name"].get_expand())
         self.assertFalse(self.window.column_widgets["source"].get_expand())
-        self.assertTrue(self.window.column_widgets["version"].get_expand())
-
-        # Showing Installed moves the expanding role to that column.
-        self.window.columns._set_installed_column_visible(True)
-        self.assertTrue(self.window.column_widgets["installed"].get_expand())
+        installed = self.window.column_widgets["installed"]
+        self.assertTrue(installed.get_visible())
+        self.assertTrue(installed.get_expand())
         self.assertFalse(self.window.column_widgets["version"].get_expand())
-        self.window.columns._set_installed_column_visible(False)
-        self.assertTrue(self.window.column_widgets["version"].get_expand())
 
     def test_columns_stop_at_a_minimum_width(self):
         # GTK 4 sets fixed-width to 0 on a divider drag to the left edge,
@@ -2077,8 +2075,6 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             "create_name_column",
             "create_manager_column",
             "set_image_from_icon",
-            "_set_installed_column_visible",
-            "on_toggle_installed_column",
             "_icon_pixbuf_cache",
             "on_setup_cell",
             "on_bind_cell",
@@ -2088,6 +2084,20 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
                 f"MainWindow still owns {name}",
             )
             self.assertTrue(hasattr(self.window.columns, name))
+
+        # The installed-column toggle was removed outright: the column
+        # is always visible, so neither the window nor the controller
+        # keeps a visibility switch.
+        for name in (
+            "_set_installed_column_visible",
+            "on_toggle_installed_column",
+        ):
+            self.assertFalse(hasattr(type(self.window), name))
+            self.assertFalse(
+                hasattr(self.window.columns, name),
+                f"columns still owns {name}",
+            )
+        self.assertFalse(hasattr(self.window, "show_installed_column"))
 
     def test_context_menu_region_lives_in_its_own_controller(self):
         # A-01 seam 17: the right-click hit-testing and the context
@@ -2568,6 +2578,14 @@ class AboutDialogAndMenuTests(_MainWindowHarness, unittest.TestCase):
         # The installed-apps check stays where it was.
         self.assertIn("Installed app updates…", labels)
 
+    def test_the_menu_has_no_installed_column_toggle(self):
+        # The Installed column is always part of the main view now.
+        labels = self._menu_labels(
+            self.window.primary_menu_btn.get_menu_model()
+        )
+        self.assertNotIn("Show installed column", labels)
+        self.assertFalse(hasattr(self.window, "show_installed_column"))
+
     def test_the_about_dialog_carries_the_update_check(self):
         with patch.object(self.window, "on_check_appector_updates") as check:
             dialog = self.window.dialogs.show_about_dialog()
@@ -2592,6 +2610,28 @@ class AboutDialogAndMenuTests(_MainWindowHarness, unittest.TestCase):
             # (the same path the old menu item used).
             close.assert_called_once_with()
             check.assert_called_once_with()
+
+    @classmethod
+    def _find_injected_back_button(cls, root):
+        # Adw.HeaderBar injects its own back/close button (an internal
+        # AdwBackButton) unless show-back-button is turned off; the
+        # dialogs suppress it so exactly one close button shows.
+        if type(root).__name__ == "AdwBackButton":
+            return root
+        child = root.get_first_child()
+        while child is not None:
+            found = cls._find_injected_back_button(child)
+            if found is not None:
+                return found
+            child = child.get_next_sibling()
+        return None
+
+    def test_the_about_dialog_suppresses_the_injected_back_button(self):
+        dialog = self.window.dialogs.show_about_dialog()
+        self.assertIsNone(
+            self._find_injected_back_button(dialog),
+            "Adw.HeaderBar's injected back button duplicates the close button",
+        )
 
 
 @unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")

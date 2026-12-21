@@ -18,7 +18,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import Gdk, Gio, GLib, Gtk
+from gi.repository import Gdk, Gio, Gtk
 
 from ..a11y import _set_accessible_label
 from ..shortcuts import SHORTCUT_ACCELERATORS, _SCOPE_ACTIONS
@@ -89,16 +89,6 @@ class ChromeController:
             pass
 
         self.window.action_group = Gio.SimpleActionGroup.new()
-
-        installed_action = Gio.SimpleAction.new_stateful(
-            "toggle-installed-column",
-            None,
-            GLib.Variant.new_boolean(False),
-        )
-        installed_action.connect(
-            "change-state", self.window.columns.on_toggle_installed_column
-        )
-        self.window.action_group.add_action(installed_action)
 
         # ------------------------------------------------------------
         # Context menu / selection actions

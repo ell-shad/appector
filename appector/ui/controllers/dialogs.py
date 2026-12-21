@@ -171,7 +171,10 @@ class DialogsController:
 
         # Adw.Dialog has no built-in chrome: the header carries the
         # title and the only close affordance (Escape also works).
+        # Adw.HeaderBar's own injected back button is suppressed so the
+        # dialog shows exactly one close button.
         header = Adw.HeaderBar()
+        header.set_show_back_button(False)
         title_widget = Gtk.Label(label="About Appector")
         title_widget.add_css_class("title")
         header.set_title_widget(title_widget)

@@ -16,7 +16,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("GdkPixbuf", "2.0")
 
-from gi.repository import GLib, Gtk, GdkPixbuf, Pango
+from gi.repository import Gtk, GdkPixbuf, Pango
 
 from ...actions import app_key
 from ...app_item import AppItem
@@ -102,21 +102,6 @@ class ColumnsController:
             expand = column is last
             if column.get_expand() != expand:
                 column.set_expand(expand)
-
-    def _set_installed_column_visible(self, visible):
-        self.window.show_installed_column = bool(visible)
-        column = getattr(self.window, "installed_column", None)
-
-        if column is not None:
-            column.set_visible(self.window.show_installed_column)
-
-        # Showing or hiding a column changes which one is last.
-        self.sync_last_column_expand()
-
-    def on_toggle_installed_column(self, action, value):
-        visible = bool(value.get_boolean())
-        action.set_state(GLib.Variant.new_boolean(visible))
-        self._set_installed_column_visible(visible)
 
     def create_manager_column(self):
         factory = Gtk.SignalListItemFactory()

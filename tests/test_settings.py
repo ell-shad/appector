@@ -287,6 +287,7 @@ class SettingsDialogTests(unittest.TestCase):
 
         titles = []
         close_buttons = []
+        injected_backs = []
 
         def walk(widget):
             if (
@@ -299,6 +300,10 @@ class SettingsDialogTests(unittest.TestCase):
                 and widget.get_icon_name() == "window-close-symbolic"
             ):
                 close_buttons.append(widget)
+            # Adw.HeaderBar injects its own back/close button unless
+            # show-back-button is off — it would duplicate ours.
+            if type(widget).__name__ == "AdwBackButton":
+                injected_backs.append(widget)
             child = widget.get_first_child()
             while child is not None:
                 walk(child)
@@ -308,6 +313,9 @@ class SettingsDialogTests(unittest.TestCase):
 
         self.assertTrue(titles, "no visible Settings title")
         self.assertEqual(len(close_buttons), 1, "expected one close button")
+        self.assertEqual(
+            injected_backs, [], "injected back button duplicates the close"
+        )
 
         with patch.object(dialog, "close") as close:
             close_buttons[0].emit("clicked")

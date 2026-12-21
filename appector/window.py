@@ -80,7 +80,6 @@ class MainWindow(Adw.ApplicationWindow):
         self.scope = "all"
         # Phase 6 (R2): per-source scan status from the last scan.
         self.scan_source_status = None
-        self.show_installed_column = False
         # Scope-derived visibility flags, kept in sync by
         # `_sync_legacy_scope_flags`.
         self.show_leftovers = True
@@ -270,13 +269,6 @@ class MainWindow(Adw.ApplicationWindow):
         backup_section.append("Restore from backup…", "win.restore-backup")
         primary_menu_model.append_section("Backup", backup_section)
 
-        view_section = Gio.Menu()
-        view_section.append(
-            "Show installed column",
-            "win.toggle-installed-column",
-        )
-        primary_menu_model.append_section("View", view_section)
-
         # Tools / help
         tools_section = Gio.Menu()
         tools_section.append("Activity Log", "win.show-log")
@@ -339,7 +331,6 @@ class MainWindow(Adw.ApplicationWindow):
             "installed_at",
             expand=False,
         )
-        self.installed_column.set_visible(False)
 
         for column in [
             marked_column,

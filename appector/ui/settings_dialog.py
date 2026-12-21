@@ -116,7 +116,11 @@ class SettingsDialog(Adw.Dialog):
         # Adw.Dialog ships no chrome of its own: without a header bar the
         # dialog showed neither its title nor any way to close it except
         # the Escape key. Add both, the way Adw.PreferencesDialog does.
+        # Adw.HeaderBar would inject its own back/close button next to
+        # ours (show-back-button defaults to True), so turn that off —
+        # one clear close button, not two.
         header = Adw.HeaderBar()
+        header.set_show_back_button(False)
         title_widget = Gtk.Label(label="Settings")
         title_widget.add_css_class("title")
         header.set_title_widget(title_widget)
