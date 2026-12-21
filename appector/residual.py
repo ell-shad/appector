@@ -394,20 +394,14 @@ def _backup_residual_conffiles(package_ids, skip_unreadable=False):
             f"Refusing to back up {len(package_ids)} packages at once "
             f"(limit is {RESIDUAL_MAX_PACKAGES}). Purge in smaller batches."
         )
-    state_root = backup_root_dir()
-    state_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    backup_root = backup_root_dir()
+    backup_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     # S-2: root-owned backup directory, not user-writable. The directory
     # itself must not be a symlink (symlink to a world-writable location
-    # would let an attacker redirect backups).
-    if state_root.is_symlink():
-        raise OSError(f"Backup directory is not private: {state_root}")
-    os.chmod(state_root, 0o700)
-    try:
-        os.chown(state_root, 0, 0)
-    except OSError:
-        pass
-    backup_root = state_root / str(os.geteuid())
-    backup_root.mkdir(mode=0o700, exist_ok=True)
+    # would let an attacker redirect backups). ``backup_root_dir`` already
+    # names the per-invoking-uid directory, so backups live directly under
+    # it rather than in a second uid level (which retention would treat as
+    # an unrelated, incomplete backup and delete).
     if backup_root.is_symlink() or not os.path.isdir(backup_root):
         raise OSError(f"Backup directory is not private: {backup_root}")
     os.chmod(backup_root, 0o700)

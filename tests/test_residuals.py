@@ -861,6 +861,52 @@ class BackupSymlinkRefusalTests(unittest.TestCase):
             self.assertEqual(list(outside.iterdir()), [])
 
 
+class PurgeBackupLayoutTests(unittest.TestCase):
+    def test_backup_is_written_directly_under_the_per_uid_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir()
+            source = home / "demo.conf"
+            source.write_text("original\n", encoding="utf-8")
+            backup_override = root / "backup-root"
+            backup_override.mkdir()
+            with (
+                patch.object(Path, "home", return_value=home),
+                patch.dict(
+                    os.environ,
+                    {"APPECTOR_BACKUP_ROOT": str(backup_override)},
+                ),
+                patch.object(
+                    residual,
+                    "_dpkg_conffile_entries",
+                    return_value=[(str(source), "0" * 32)],
+                ),
+                patch("appector.residual._log_action"),
+            ):
+                backup_dir, count = residual._backup_residual_conffiles(
+                    ["demo-pkg"]
+                )
+                expected_root = residual.backup_root_dir()
+                self.assertEqual(count, 1)
+                self.assertEqual(
+                    expected_root, backup_override / str(os.geteuid())
+                )
+                self.assertEqual(backup_dir.parent, expected_root)
+                # Retention treats the uid root's children as backups: the
+                # new backup must survive and be listed, not be nested under
+                # an extra uid directory that pruning discards as incomplete.
+                self.assertEqual(residual.list_purge_backups(), [backup_dir])
+                self.assertEqual(
+                    [
+                        item["status"]
+                        for item in residual.get_purge_backup_summaries()
+                    ],
+                    ["complete"],
+                )
+            self.assertTrue((backup_dir / "manifest.json").is_file())
+
+
 class ManualRemovalSymlinkTests(unittest.TestCase):
     def test_direct_outside_path_is_blocked(self):
         with tempfile.TemporaryDirectory() as tmp:

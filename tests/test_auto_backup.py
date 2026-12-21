@@ -16,13 +16,26 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from appector import settings
-from appector.ui.controllers import auto_backup as module
-from appector.ui.controllers.auto_backup import (
-    AUTO_BACKUP_PREFIX,
-    RETRY_SECONDS,
-    AutoBackupController,
-    auto_backup_name,
-)
+
+try:
+    import gi
+
+    gi.require_version("GLib", "2.0")
+    gi.require_version("Gtk", "4.0")
+
+    # The controller imports gi at module level: keep it inside the guard
+    # so this module still imports on runners without python3-gi.
+    from appector.ui.controllers import auto_backup as module
+    from appector.ui.controllers.auto_backup import (
+        AUTO_BACKUP_PREFIX,
+        RETRY_SECONDS,
+        AutoBackupController,
+        auto_backup_name,
+    )
+
+    GLIB_AVAILABLE = True
+except Exception:
+    GLIB_AVAILABLE = False
 
 
 def _app():
@@ -51,6 +64,7 @@ def _window(flow=None):
     return window
 
 
+@unittest.skipUnless(GLIB_AVAILABLE, "GLib (python3-gi) is not available")
 class AutoBackupNameTests(unittest.TestCase):
     def test_the_name_uses_the_retention_prefix_and_a_timestamp(self):
         name = auto_backup_name(datetime(2026, 12, 20, 13, 45, 6,
@@ -67,6 +81,7 @@ class AutoBackupNameTests(unittest.TestCase):
         self.assertNotEqual(first, second)
 
 
+@unittest.skipUnless(GLIB_AVAILABLE, "GLib (python3-gi) is not available")
 class AutoBackupControllerTests(unittest.TestCase):
     def setUp(self):
         state_home = tempfile.TemporaryDirectory()
