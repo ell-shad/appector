@@ -28,10 +28,10 @@ Flatpak, AppImage, and detected manual installs; install local `.deb`,
 - Uninstall existing apps installed from different sources: manually, APT, snap, AppImage, Flatpak. Batch uninstall is also supported.
 - Install applications from .deb, .AppImage, .flatpakref files or directly from FlatHub URL/ID. Batch install is also supported, as well as drag & drop.
 - Find duplicate application in the system.
-- Check for application updates in one place. (Except manually installed apps)
-- Export existing app list as CSV or JSON.
-- Create a portable inventory backup (app list, settings, staged marks) and
-  restore it on this or another machine.
+- Check for application updates in one place. (APT, Snap and Flatpak
+  installed apps; manually installed apps and AppImages are not checked)- Export existing app list as CSV or JSON.
+- Create a portable backup (app inventory, settings, staged marks, and
+  Flatpak/Snap application data) and restore it on this or another machine.
 - (EXPERIMENTAL)Remove APT, Flatpak residuals.
 - Filter the app list by scope: all items, applications only, or system items only.
 
@@ -70,8 +70,15 @@ silently degrading.
 
 ## Limitations
 - Appector only supports Debian based distributions at the moment.
-- No fully back-up/restor functionality is implemented still, any modifications should be done with caution.
-  
+- Backups cover the app inventory, restorable settings, staged marks, and
+  Flatpak/Snap application data. They do not include application binaries,
+  APT system configuration outside Appector's pre-purge conffile backups,
+  encryption, or conflict handling for an existing non-empty app-data restore
+  destination. For full system recovery use your distribution's tools.
+- Scheduled automatic backups exist in the backend (`auto_backup` settings in
+  `settings.json`), but are not yet configurable in the Settings dialog; they
+  are inventory-only, without app-data archives.
+
 ## Download and install
 
 The source repository is public:
@@ -194,9 +201,9 @@ system dependencies; `apt` installs these. Optional package managers such as
 Snap and Flatpak are not required. `Architecture: all` means the Python files
 are architecture-independent; it does not mean every target architecture has
 been tested. Do not run the GUI as root; privileged operations use system
-authorization prompts when available. Removal of manual app files that require
-administrator privileges is intentionally blocked until a race-resistant
-privileged helper is implemented.
+authorization prompts when available. Removal of manual app files that would
+require administrator privileges is intentionally refused; remove such apps
+with their package manager or another reviewed system-administration method.
 
 `appector --help` shows the available launcher options and `appector --version`
 prints the installed version.
@@ -249,18 +256,20 @@ When Appector purges APT residual configurations it first backs up dpkg-listed
 conffiles under:
 
 ```text
-~/.local/state/appector/purge-backups/
+/var/backups/appector/<uid>/
 ```
 
-The backup includes a `manifest.json` and copies under `files/`. Appector
-keeps only the 10 most recent purge backups and prunes older ones; use
-**Cleanup & residuals… → Browse…** to inspect the saved manifests and file
-records. There is no in-app restore action. To restore a file, inspect its
-manifest record, confirm the target is safe, and restore the saved copy to the
-recorded absolute path with appropriate ownership and mode; system paths
-require administrator privileges. Do not blindly copy an entire backup tree
-over the filesystem. If the backup is incomplete, Appector refuses to start
-the purge.
+The backup is written by the privileged helper and includes a `manifest.json`
+and copies under `files/`. Appector keeps only the newest 10 complete purge
+backups and prunes older ones (incomplete backups are deleted first), with a
+500 MiB total-size cap. Use **Cleanup & residuals… → Browse…** to inspect the
+saved manifests and file records. Every complete backup offers **Restore
+conffiles…**, and the cleanup dialog offers **Undo last purge…** for the
+newest purge. Both preview the exact packages and paths, require confirmation
+and polkit authorization, resolve the root-owned backup root-side, and
+restore only into allowlisted system paths. Do not blindly copy an entire
+backup tree over the filesystem. If the backup is incomplete, Appector refuses
+to start the purge.
 
 Residual purging is gated before anything is removed: package names are
 validated, dpkg residual (`rc`) state is verified, `apt-get --simulate purge`
@@ -277,11 +286,19 @@ additional files, which is why the simulation is the authoritative preview.
 what is installed — one row per app (manager, package id, version, source,
 installation), the restorable settings subset, and the staged removal marks —
 to a file you choose (a `.gz` destination is gzipped). It snapshots the list
-already on screen: no rescan, no privileged commands, and **no application
-binaries, configuration files or personal data**. AppImage entries keep only
-pointers (the installed path and the launcher's recorded `file://` source),
-never the image itself. The file is written atomically with user-only
-permissions; it contains no secrets, because Appector keeps none.
+already on screen: no rescan and no privileged commands. AppImage entries keep
+only pointers (the installed path and the launcher's recorded `file://`
+source), never the image itself, and no APT/system configuration files or
+application binaries are copied. The manifest is written atomically with
+user-only permissions; it contains no secrets, because Appector keeps none.
+
+For installed Flatpak and Snap apps, the backup also inventories each existing
+user-data directory (`~/.var/app/<id>` and `~/snap/<name>/common`) and archives
+it with caches excluded into a `<backup>.data` sidecar directory next to the
+manifest, one `.tar.gz` per directory. Archives are capped at 256 MiB each and
+1 GiB total, and the sidecar directory is private (`0700`). App-data archives
+can contain personal or sensitive application data, so store and transfer the
+backup and its sidecar accordingly.
 
 **Restore from backup…** reads such a file — treating it as untrusted input:
 it is gated on `kind` and `schema`, size-capped, and every entry is
@@ -289,17 +306,20 @@ re-validated with the same package-id rules the privileged helper enforces
 for a request. The backup is compared against a live scan and shown in three
 groups: already installed, missing (the restore selection), and unavailable
 (with the reason — a missing package source, or an AppImage whose local file
-is gone). Restoring is plan-bound like every other mutation: the APT set is
-simulated first (recorded versions are pinned when they still resolve;
-otherwise the planner falls back to the latest available version and says so
-in the summary), and each package manager runs through its own helper action
-— `apt-install`, `snap-install`, `install-flatpak-system` — each
-authenticating on every run. Flatpak user-scope installs and AppImage
-re-copies run unprivileged, and an AppImage is only re-copied from a local
-file that still exists; a backup never downloads anything. The summary
-reports what was restored, what failed and what was unavailable; settings
-and staged marks are written with plain user-only writes; the original
-backup file is never modified.
+is gone); captured app-data directories are listed as well. Restoring is
+plan-bound like every other mutation: the APT set is simulated first
+(recorded versions are pinned when they still resolve; otherwise the planner
+falls back to the latest available version and says so in the summary), and
+each package manager runs through its own helper action — `apt-install`,
+`snap-install`, `install-flatpak-system` — each authenticating on every run.
+Flatpak user-scope installs and AppImage re-copies run unprivileged, and an
+AppImage is only re-copied from a local file that still exists; a backup never
+downloads anything. Captured app-data archives are applied last, unprivileged,
+only to their recorded destinations under your home directory; archives with
+unsafe member paths are refused, and any existing non-empty destination is
+left untouched. The summary reports what was restored, what failed and what
+was unavailable; settings and staged marks are written with plain user-only
+writes; the original backup file is never modified.
 
 App data and activity state are stored per user:
 
@@ -307,14 +327,17 @@ App data and activity state are stored per user:
 - `~/.local/share/applications/` — Appector-created AppImage launchers.
 - `~/.local/state/appector/actions.log` — activity log (rotated at 1 MiB, three generations kept).
 - `~/.local/state/appector/marked.json` — staged removal marks.
-- `~/.local/state/appector/settings.json` — preferences (auto-check toggles, interval, last backup time).
+- `~/.local/state/appector/settings.json` — preferences and cached update-check state (auto-check toggles, interval, last backup time, scheduled auto-backup settings).
 - `~/.local/state/appector/ui.json` — window and view preferences.
-- `~/.local/state/appector/purge-backups/` — pre-purge conffile backups.
+- `~/.local/state/appector/scan_cache.json` — cached scan results for instant startup.
+- `/var/backups/appector/<uid>/` — root-owned pre-purge conffile backups.
 
-The activity log, staged removal marks, purge backups, and newly generated
-CSV/JSON exports are written with user-only permissions. The activity log can
-contain package names, operation results, and local paths; exports can reveal
-software installed on the machine. Review both before sharing.
+The activity log, staged removal marks, and newly generated CSV/JSON exports
+are written with user-only permissions; inventory backups are `0600` with a
+private app-data sidecar, and pre-purge backups live under the root-owned
+backup directory. The activity log can contain package names, operation
+results, and local paths; exports and backups can reveal software installed
+on the machine and application data. Review them before sharing.
 
 Staged removal marks are a to-do list, not a scheduled operation: they are
 restored between sessions so an unfinished selection survives a restart, but
@@ -460,18 +483,23 @@ gh attestation verify ./appector_<version>_all.deb --repo ell-shad/appector
 GitHub-generated source archives are available from the same tag and contain
 the source/build scripts for that binary version.
 
-### The APT repository is signed, and the release packages are not
+### The APT repository is signed, and the release packages are not individually signed
 
 The APT repository metadata is signed with a long-lived OpenPGP archive key,
 so `apt update` can verify it. Release `.deb` assets attached to GitHub
-Releases are **not** individually OpenPGP-signed; they are covered by a SHA-256
-checksum file and a GitHub build-provenance attestation (see above).
+Releases are **not** individually OpenPGP-signed; instead, each release's
+`SHA256SUMS` manifest is detached-signed as `SHA256SUMS.asc` with the same
+archive key (the public half ships at
+`/usr/share/keyrings/appector-archive-keyring.gpg`), and the package has a
+GitHub build-provenance attestation (see above).
 
 That difference is intentional and worth understanding: when you install from
 the APT repository, apt itself verifies a signature over the package index that
-lists the file's hash. When you install a `.deb` downloaded by hand, you are
-relying on the checksum file plus the attestation, which is a weaker but
-practical guarantee. Prefer the APT repository for day-to-day updates.
+lists the file's hash. When you install a `.deb` downloaded by hand, you verify
+the signed checksum manifest (Appector also checks it against GitHub's digest
+and verifies `SHA256SUMS.asc` with `gpgv` when available) plus the attestation,
+which is a weaker but practical guarantee. Prefer the APT repository for
+day-to-day updates.
 
 The archive key's public half is committed at
 [`apt/keys/appector-archive-keyring.asc`](apt/keys/appector-archive-keyring.asc)
@@ -535,10 +563,12 @@ post credentials, private logs, or personal installed-app exports.
 Appector is currently in an experimental/beta stage of development. While it 
 has been developed and tested with the assistance of AI tools under strict 
 human review, it is not yet perfect and may contain bugs.
-• Limited Backup: Appector's inventory backup covers the app list, settings
-and staged marks only — not application data, configuration files or
-binaries. For full system recovery use your distribution's tools (for
-example Timeshift).
+• Limited Backup: Appector's backup covers the app inventory, restorable
+settings, staged marks, and Flatpak/Snap app-data directories (caches
+excluded). It does not cover APT/system configuration outside pre-purge
+conffile backups, application binaries, encryption, or conflict handling for
+an existing non-empty app-data destination. For full system recovery use your
+distribution's tools (for example Timeshift).
 Please modify settings or manage your applications with caution.
 • User Responsibility: Using this software on a live or production system is done 
 entirely at your own risk. The developer(s) assume no responsibility for data loss, 

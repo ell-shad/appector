@@ -17,7 +17,7 @@ installed-application lists.
 ## Supported versions
 
 Appector publishes full releases only; the newest published release is
-**v0.4.2**. Security fixes target that latest release, and older releases are
+**v0.5.0**. Security fixes target that latest release, and older releases are
 not maintained. Upgrade through the APT repository (or install the newest
 `.deb`) and re-check the problem there before reporting an issue that may
 already be fixed.
@@ -82,34 +82,55 @@ There is no silent install, no command executed from the download, and no
 self-replacing binary: the running process keeps its own code until you
 restart it.
 
-## Inventory backup and restore
+## Inventory and app-data backup and restore
 
 A backup file is **untrusted input**, exactly like a request that reaches
 the privileged helper, even though it never does:
 
-1. reading refuses symlinks and non-regular files, caps the size (16 MiB
-   compressed, 64 MiB after decompression), and gates on `kind` and
-   `schema` — an unknown schema is refused outright, never half-applied;
+1. reading refuses symlinks and non-regular files, caps the manifest (16 MiB
+   compressed, 64 MiB after decompression), and gates on `kind` and `schema`
+   — an unknown schema is refused outright, never half-applied;
 2. every `apps[]` entry is re-validated field by field, and each
    `manager`/`package_id` pair must satisfy the *same* regexes the helper
    enforces (`SAFE_PACKAGE_ID_RE`, the snap/flatpak rules) — a package id
    such as `firefox; rm -rf /` or one containing a newline refuses the
    whole file;
-3. a backup contains no secrets (Appector keeps none), no binaries and no
+3. the manifest contains no secrets (Appector keeps none), no binaries and no
    credentials — only inventory rows, preferences the user chose, and
-   `manager::package_id` marks;
-4. creation and restore writes are atomic, symlink-replacing and `0600`.
+   `manager::package_id` marks. Application data lives separately in a
+   `<backup>.data` sidecar: one `.tar.gz` per existing Flatpak
+   `~/.var/app/<id>` or Snap `~/snap/<name>/common` directory, with caches
+   excluded and capped at 256 MiB per archive and 1 GiB total. Sidecars can
+   contain personal or sensitive application data, so treat the backup file
+   and its sidecar as private data;
+4. creation and restore writes are atomic, symlink-safe and user-only
+   (`0600` manifest; the sidecar directory is created `0700`). Sidecar archive
+   names and members are validated before extraction: absolute paths,
+   traversal, duplicate archive names and unsafe member names refuse the
+   restore, and extraction runs unprivileged.
 
 Restore is plan-bound like every mutation: the selection is previewed, the
 APT transaction is simulated (an install that would remove anything is
-refused), and execution runs through three new plan-bound helper actions —
+refused), and execution runs through three plan-bound helper actions —
 `apt-install`, `snap-install`, `install-flatpak-system` — each with its own
 polkit entry requiring authentication on every run (`auth_admin`, never
 cached). Version pins are re-simulated root-side, so a version that
 disappears between preview and execution fails loudly instead of silently
 installing something else. Flatpak user-scope installs and AppImage
 re-copies run unprivileged, an AppImage is only re-copied from a local file
-that still exists, and a backup never downloads anything.
+that still exists, and a backup never downloads anything. App-data archives
+are unpacked last, unprivileged, only into destinations recorded under the
+user's home; every existing non-empty destination is left untouched.
+
+Pre-purge conffile backups are written by the helper under the root-owned
+`/var/backups/appector/<uid>/` tree (newest 10 retained, 500 MiB total-size
+cap, `0700` directories and user-only files). `restore-conffiles` and
+`undo-last-operation` are plan-bound `auth_admin` helper actions that resolve
+backups root-side, enforce a manifest size cap and traversal-safe backup
+paths, and write only into allowlisted system directories. `enable-apt-repo`
+accepts only HTTPS URLs without whitespace, downloads the keyring before
+writing anything, and writes the `signed-by=` source entry and keyring
+atomically.
 
 ## APT repository signing key
 
