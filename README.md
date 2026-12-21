@@ -385,6 +385,9 @@ live in **Settings…** in the main menu and can be changed at any time:
     filter chip narrows the list to them;
   - if one package source fails, the remaining results are still shown
     and marked partial with the time of the last successful check;
+  - Flatpak checks each enabled remote used by installed apps separately
+    (unused, disabled or removed remotes are not contacted), so a broken
+    remote is reported by name without hiding healthy remotes' updates;
   - AppImage and manually installed apps are **not** covered by this
     check — update them from their own source;
   - **Refresh package sources…** (same menu) is a separate action: it is

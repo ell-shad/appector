@@ -597,7 +597,7 @@ def check_available_updates(
             uses_apt=True,
         )
         if returncode == 0:
-            before_count = len(updates)
+            count = 0
             for line in output.splitlines():
                 match = re.match(
                     r"^\s*([^/\s]+)/\S+\s+(\S+)\s+\S+\s+"
@@ -612,7 +612,7 @@ def check_available_updates(
                         "id": package_id,
                         "detail": f"{old_version} → {new_version}",
                     })
-            count = len(updates) - before_count
+                    count += 1
             checks.append(("APT", count))
             sources.append(
                 {"source": "APT", "count": count, "status": "ok"}
@@ -628,74 +628,159 @@ def check_available_updates(
             )
 
     def _flatpak_check(scope):
-        """Check one Flatpak scope for updates."""
+        """Check one Flatpak scope, one enabled origin remote at a time.
+
+        ``flatpak remote-ls --updates`` without a remote argument loads every
+        enabled remote and aborts the whole scope if any summary cannot be
+        loaded (a missing GPG key, an unreachable mirror), hiding healthy
+        remotes' updates. Query the enabled origin remotes of installed refs
+        separately instead: a remote that is unused, disabled or gone cannot
+        contribute to ``flatpak update``, and one failing remote is reported
+        beside the others' results.
+
+        Discovery (installed origins, enabled remotes) and every per-remote
+        query share the existing 120 second scope cap.
+        """
         flatpak_command = shutil.which("flatpak")
         if not flatpak_command:
             return
         scope_name = scope.removeprefix("--")
-        flatpak_timeout = _budgeted_timeout(deadline, 120)
-        if flatpak_timeout is None:
-            errors.append(
-                f"Flatpak update check ({scope_name}) skipped: the check "
-                "ran out of its time budget."
-            )
-            sources.append({
-                "source": f"Flatpak ({scope_name})",
-                "count": 0,
-                "status": "skipped",
-            })
-            return
-        try:
-            result = subprocess.run(
-                [
-                    flatpak_command,
-                    "remote-ls",
-                    "--updates",
-                    scope,
-                    "--columns=application,version,branch,origin",
-                ],
+        source_name = f"Flatpak ({scope_name})"
+        scope_label = f"Flatpak update check ({scope_name})"
+        scope_deadline = time.monotonic() + 120
+        if deadline is not None:
+            scope_deadline = min(scope_deadline, deadline)
+
+        def run(args, timeout):
+            return subprocess.run(
+                [flatpak_command, *args],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                timeout=flatpak_timeout,
+                timeout=timeout,
                 env={**os.environ, "LC_ALL": "C"},
             )
-        except (OSError, subprocess.TimeoutExpired) as error:
-            errors.append(
-                describe_exit(
-                    124
-                    if isinstance(error, subprocess.TimeoutExpired)
-                    else None,
-                    str(error),
-                    f"Flatpak update check ({scope_name})",
-                )
-            )
-            sources.append({
-                "source": f"Flatpak ({scope_name})",
-                "count": 0,
-                "status": "error",
-            })
-            return
-        if result.returncode:
-            output = "\n".join(
+
+        def combined_output(result):
+            return "\n".join(
                 item.strip()
                 for item in (result.stdout, result.stderr)
                 if item.strip()
             )
-            errors.append(
-                describe_exit(
-                    result.returncode,
-                    output,
-                    f"Flatpak update check ({scope_name})",
-                )
+
+        def record_failure(failure, operation):
+            if isinstance(failure, subprocess.TimeoutExpired):
+                returncode, output = 124, str(failure)
+            elif isinstance(failure, OSError):
+                returncode, output = None, str(failure)
+            else:
+                returncode, output = failure.returncode, combined_output(failure)
+            errors.append(describe_exit(returncode, output, operation))
+
+        def run_checked(args, timeout, operation):
+            try:
+                result = run(args, timeout)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                record_failure(error, operation)
+                return None
+            if result.returncode:
+                record_failure(result, operation)
+                return None
+            return result
+
+        def skipped(message, status):
+            errors.append(message)
+            sources.append(
+                {"source": source_name, "count": 0, "status": status}
             )
-            sources.append({
-                "source": f"Flatpak ({scope_name})",
-                "count": 0,
-                "status": "error",
-            })
-        else:
-            before_count = len(updates)
+
+        timeout = _budgeted_timeout(scope_deadline, 120)
+        if timeout is None:
+            skipped(
+                f"{scope_label} skipped: the check ran out of its time budget.",
+                "skipped",
+            )
+            return
+        listing = run_checked(
+            ["list", scope, "--all", "--columns=origin"],
+            timeout,
+            scope_label,
+        )
+        if listing is None:
+            sources.append(
+                {"source": source_name, "count": 0, "status": "error"}
+            )
+            return
+
+        origins = {
+            line.strip()
+            for line in listing.stdout.splitlines()
+            if line.strip()
+        }
+        if not origins:
+            checks.append((source_name, 0))
+            sources.append(
+                {"source": source_name, "count": 0, "status": "ok"}
+            )
+            return
+
+        timeout = _budgeted_timeout(scope_deadline, 120)
+        if timeout is None:
+            skipped(
+                f"{scope_label} skipped: the check ran out of its time budget.",
+                "skipped",
+            )
+            return
+        remotes_result = run_checked(
+            ["remotes", scope, "--columns=name"], timeout, scope_label
+        )
+        if remotes_result is None:
+            sources.append(
+                {"source": source_name, "count": 0, "status": "error"}
+            )
+            return
+        enabled_remotes = {
+            line.strip()
+            for line in remotes_result.stdout.splitlines()
+            if line.strip()
+        }
+        remotes = sorted(origins & enabled_remotes)
+        if not remotes:
+            # Everything installed came from a disabled or removed remote;
+            # Flatpak itself skips those rather than failing the whole scope.
+            checks.append((source_name, 0))
+            sources.append(
+                {"source": source_name, "count": 0, "status": "ok"}
+            )
+            return
+
+        total_count = 0
+        failed = 0
+        for remote in remotes:
+            timeout = _budgeted_timeout(scope_deadline, 120)
+            if timeout is None:
+                errors.append(
+                    f"{scope_label} skipped remaining remotes: the check "
+                    "ran out of its time budget."
+                )
+                failed += 1
+                break
+            operation = f"Flatpak update check ({scope_name}, {remote})"
+            result = run_checked(
+                [
+                    "remote-ls",
+                    "--updates",
+                    scope,
+                    "--columns=application,version,branch,origin",
+                    "--",
+                    remote,
+                ],
+                timeout,
+                operation,
+            )
+            if result is None:
+                failed += 1
+                continue
             for line in result.stdout.splitlines():
                 columns = [part.strip() for part in line.split("\t")]
                 if len(columns) < 4 or columns[0].lower() in {
@@ -708,13 +793,14 @@ def check_available_updates(
                     "id": columns[0],
                     "detail": " · ".join(columns[1:]),
                 })
-            count = len(updates) - before_count
-            checks.append((f"Flatpak ({scope_name})", count))
-            sources.append({
-                "source": f"Flatpak ({scope_name})",
-                "count": count,
-                "status": "ok",
-            })
+                total_count += 1
+
+        checks.append((source_name, total_count))
+        sources.append({
+            "source": source_name,
+            "count": total_count,
+            "status": "ok" if not failed else "error",
+        })
 
     def _snap_check():
         """Check Snap for updates."""
@@ -753,7 +839,7 @@ def check_available_updates(
                     {"source": "Snap", "count": 0, "status": "error"}
                 )
             else:
-                before_count = len(updates)
+                count = 0
                 for line in result.stdout.splitlines():
                     columns = line.split()
                     if not columns or columns[0].lower() in {
@@ -766,7 +852,7 @@ def check_available_updates(
                         "id": columns[0],
                         "detail": " ".join(columns[1:]),
                     })
-                count = len(updates) - before_count
+                    count += 1
                 checks.append(("Snap", count))
                 sources.append(
                     {"source": "Snap", "count": count, "status": "ok"}
