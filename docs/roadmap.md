@@ -367,3 +367,360 @@ All four drafts, after reconciliation, agree on this order: **safety fixes → s
 | 4 inventory backup/restore | R1 §8–9, R2 §5.3–5.4, R3 §8.1, R4 Phase 3 |
 | 5 perf/hygiene batch | R1 §4.1/EH/PERF, R2 §3/Gaps, R4 §4.2, R3 §3.2/§4 |
 | 6 deferred backlog | R2 Phase 2–3/Options, R3 Options 2–3, R4 Phases 4–5 |
+
+---
+
+## 13. New roadmap — cleanup features, startup update check, and discovery fixes
+
+Status: **in progress** (December 2026). This section adds the disk/app-cleanup
+work derived from a review of BleachBit, plus two reported defects. It does
+not replace the phases above; it extends the existing architecture.
+Fixes F-1 (§13.8) and F-2 (§13.9) are **implemented and tested**; phase 0
+(§13.3) and the APT half of phase 1 (§13.4) are **implemented and tested**;
+Snap disabled revisions, phases 2–3 and phase 4 remain to be built, in the
+order given in §13.10.
+
+### 13.1 Scope and sources
+
+Reviewed upstream behaviour, not code: BleachBit's Linux cleaners
+(`cleaners/apt.xml`, `cleaners/snap.xml`, `cleaners/journald.xml`,
+`cleaners/thumbnails.xml`, `cleaners/deepscan.xml`), its system cleaner and
+whitelist logic (`bleachbit/Cleaner.py`), Unix trash/log helpers
+(`bleachbit/Unix.py`), and deletion primitives (`bleachbit/FileUtilities.py`,
+`bleachbit/DeepScan.py`). BleachBit is GPL-3.0-or-later; Appector must
+reimplement equivalent behaviour independently and never copy its code.
+
+Security advisories reviewed and applied as design constraints:
+
+- [GHSA-hgg9-gwwr-5q28](https://github.com/bleachbit/bleachbit/security/advisories/GHSA-hgg9-gwwr-5q28)
+  — symlink race lets root delete outside selected directories; fixed in
+  BleachBit 6.0.7.
+- [GHSA-q5ww-c3j6-8j23](https://github.com/bleachbit/bleachbit/security/advisories/GHSA-q5ww-c3j6-8j23)
+  — user-writable cleaner definitions can execute commands; never load
+  cleaner rules or scripts from user-controlled paths.
+- [GHSA-vcjw-px28-5w94](https://github.com/bleachbit/bleachbit/security/advisories/GHSA-vcjw-px28-5w94)
+  (CVE-2026-55567) and
+  [GHSA-xmf4-gr6g-h3w5](https://github.com/bleachbit/bleachbit/security/advisories/GHSA-xmf4-gr6g-h3w5)
+  — privileged deletion TOCTOU/junction races; reinforce root-side identity
+  revalidation and descriptor-anchored operations.
+
+Functional lessons from upstream issues:
+
+- Delete directory *contents*, never directory roots: [#2123](https://github.com/bleachbit/bleachbit/issues/2123).
+- Fresh IPC/nonce files must not be deleted: [#2226](https://github.com/bleachbit/bleachbit/issues/2226),
+  age-filter requests [#1956](https://github.com/bleachbit/bleachbit/issues/1956),
+  [#1957](https://github.com/bleachbit/bleachbit/issues/1957),
+  [#1958](https://github.com/bleachbit/bleachbit/issues/1958).
+- Overlapping cleaners must not double-target data:
+  [#1798](https://github.com/bleachbit/bleachbit/issues/1798).
+- Keep-lists must prune traversal, not only hide results:
+  [#2610](https://github.com/bleachbit/bleachbit/issues/2610).
+- Broad development-pattern cleaning destroys working environments:
+  [#2321](https://github.com/bleachbit/bleachbit/issues/2321).
+- Browser-profile rules are brittle:
+  [#2261](https://github.com/bleachbit/bleachbit/issues/2261),
+  [#2628](https://github.com/bleachbit/bleachbit/issues/2628).
+- App-data cleanup after uninstall is a real gap:
+  [#1972](https://github.com/bleachbit/bleachbit/issues/1972);
+  Snap disabled revisions [#1052](https://github.com/bleachbit/bleachbit/issues/1052);
+  Flatpak unused runtimes [#1416](https://github.com/bleachbit/bleachbit/issues/1416)/
+  [#1055](https://github.com/bleachbit/bleachbit/issues/1055).
+
+### 13.2 Current coverage vs. missing features
+
+| Capability | BleachBit reference | Appector today | Target |
+|---|---|---|---|
+| APT autoremove | `cleaners/apt.xml` | **Covered** — preview, simulation, plan binding, helper | Keep |
+| APT `clean` / `autoclean` / list cleanup | `cleaners/apt.xml` | **Missing** | Phase 1 |
+| APT residual configurations | package cruft issues [#1130](https://github.com/bleachbit/bleachbit/issues/1130) | **Covered** — stronger than upstream: backup/restore/undo | Keep |
+| Flatpak unused runtimes | [#1416](https://github.com/bleachbit/bleachbit/issues/1416) | **Covered** | Keep |
+| Snap disabled revisions | `cleaners/snap.xml`, [#1052](https://github.com/bleachbit/bleachbit/issues/1052) | **Missing** | Phase 1 |
+| General trash cleanup | `bleachbit/Cleaner.py`, `Unix.py` | **Missing** — only install-source files go to Trash | Phase 2 |
+| `/tmp` and `/var/tmp` | System cleaner | **Missing** | Phase 2 |
+| Thumbnails / XDG caches | `cleaners/thumbnails.xml` | **Missing** | Phase 2 |
+| Recent documents / broken `.desktop` | System cleaner | **Missing** | Phase 2 |
+| Journald / rotated logs | `cleaners/journald.xml`, `Unix.py` | **Missing** | Phase 4 (later) |
+| App data after uninstall | [#1972](https://github.com/bleachbit/bleachbit/issues/1972) | **Partial** — Flatpak/Snap data inventory exists for backup, no cleanup | Phase 3 |
+| Localizations | `cleaners/localizations.xml` | **Missing** | Deferred |
+| Deep-scan patterns / custom folders | `cleaners/deepscan.xml` | **Missing** | **Avoid** — too risky |
+| Free-space wipe / memory / clipboard | System options | **Missing** | **Out of scope** |
+
+### 13.3 Phase 0 — shared safe-cleanup foundation (hard prerequisite)
+
+**Status: implemented** (December 2026), as `appector/cleanup_rules.py`
+(the static catalogue, with a `validate_catalogue()` structural check) and
+`appector/cleanup.py` (`resolve_roots`, `preview_walk`, `delete_walk`,
+the keep list, `apply_overrides`, `build_plan`/`verify_plan`). The walk
+opens the root once with `O_DIRECTORY|O_NOFOLLOW`, pins its device/inode,
+re-opens every child and compares identities before descending, refuses
+another device, ignores symlinks, unlinks only relative to a verified
+parent descriptor, keeps the roots themselves, and stops at the rule's
+file/byte caps — a capped preview never reaches the destructive pass.
+Plan binding lives in `plans.check_cleanup_plan`: the root side
+re-measures and refuses any growth. The keep list applies to
+**user-scoped** rules only, because system rules reach the helper and the
+helper accepts a rule id, never a path. Tests: `tests/test_cleanup.py`.
+
+No user-facing cleaner ships before this phase.
+
+1. **Built-in, read-only cleaner catalogue.** Each rule declares scope
+   (user/system), allowed roots, file types, recursion depth, age cutoff,
+   exclusions, and size/count caps. No user-supplied rule files, no custom
+   commands, no CleanerML-like loading (GHSA-q5ww lesson).
+2. **Separate user and system scopes.**
+   - User-scoped cleanup runs directly as the invoking user, without pkexec.
+   - Only operations that genuinely need root become helper actions. Those
+     actions accept a rule ID and validated parameters, never arbitrary
+     paths from the GUI.
+3. **One descriptor-anchored deletion module.** Pin each starting directory,
+   verify device/inode identity, walk with `openat`/`O_NOFOLLOW`, refuse
+   mount crossing, and unlink relative to the verified parent. Open-file
+   detection is best-effort, not a security boundary.
+4. **Safety defaults:** preserve root directories, skip recent files, skip
+   open files where detectable, skip unexpected file types, abort on identity
+   change, and enforce file-count/byte caps.
+5. **Persistent keep list** with clear precedence, evaluated *before*
+   traversal so ignored trees are never walked.
+6. **Plan binding.** Preview counts/bytes, then execute the same rule ID,
+   roots, age cutoffs and exclusions the user reviewed. Helper actions
+   recompute candidates root-side.
+7. **Deduplicate targets** so thumbnails, caches or app directories cannot
+   be deleted twice by overlapping rules.
+
+Integration points: new `appector/cleanup_rules.py` (static catalogue) and
+`appector/cleanup.py` (preview/plan/execution primitives); extend
+`appector/plans.py` with a cleanup plan type or a rule-bound plan payload;
+extend `appector/settings.py` for keep-list and age-threshold settings;
+add `appector/ui/controllers/cleanup.py` for the workflow.
+
+### 13.4 Phase 1 — package-manager cleanup
+
+**Status: APT implemented** (December 2026); **Snap disabled revisions
+still open**. Shipped as the `clean-apt` helper action plus its polkit
+action, `helper_client.clean_apt()`, and **Tools → Clean package cache…**
+in the main menu (chooser → measured preview → confirm → progress →
+result). The three APT rules are catalogue entries (`apt-cache`,
+`apt-autoclean`, `apt-lists`): the first two run their fixed argv through
+the helper, the lists rule walks `/var/lib/apt/lists` with the phase-0
+walker while holding APT's locks and refusing when a transaction is
+running. Autoclean's preview parses `apt-cache policy` and counts only
+cached versions no source offers, falling back to the full cache size
+when apt cannot answer. Tests: `tests/test_cleanup.py` (validation,
+handler, measurement) plus the packaging parity tests.
+
+Snap disabled revisions are **deferred**: `snap` exposes no supported
+command for deleting a disabled revision, and removing `.snap` files plus
+snapd's state by hand is exactly the kind of unvalidated root deletion
+this roadmap refuses to build. Revisit only if upstream ships a supported
+command.
+
+Implement through package-manager commands and the existing helper, not
+filesystem walks.
+
+- **APT cache cleanup:** `apt-get clean` and `apt-get autoclean`, with
+  preview and disk-space reporting.
+- **APT list cleanup:** optional, separately confirmed action for root-owned
+  files under `/var/lib/apt/lists`, preserving `lock` and `partial`; warn
+  that `apt update` is required afterwards and refuse while APT is locked.
+- **Snap disabled revisions:** remove old disabled revisions using Snap
+  commands, showing revision IDs first.
+- **Keep existing Flatpak unused-runtime and APT autoremove flows unchanged.**
+- Refuse concurrent package cleanup while another APT/dpkg transaction is
+  active; verify command exit status and report partial failure accurately.
+
+Do **not** automatically remove heuristic “unavailable/orphaned” packages;
+report them only.
+
+### 13.5 Phase 2 — user-scoped trash, temp, and caches
+
+- **Trash cleaner:** home trash first; per-mount and Snap trash only with
+  explicit ownership and same-device checks. Support an age threshold and
+  delete only trash contents.
+- **`/tmp` and `/var/tmp`:** fixed roots only; delete only files owned by
+  the invoking user, on the same device, older than a minimum age, and not
+  open. Never delete directories, sockets, or root-owned files; preserve
+  `/tmp/.X11-unix` and similar IPC areas.
+- **Thumbnails:** separate rule for `$XDG_CACHE_HOME/thumbnails` and legacy
+  locations so it is not silently included in another cache rule.
+- **Targeted caches:** start with known-safe regenerable caches rather than
+  deleting all of `~/.cache`.
+- **Optional low-risk items:** broken user `.desktop` files and
+  recent-document entries; parse defensively and never touch a dangling
+  symlink's target.
+
+### 13.6 Phase 3 — application remnants after uninstall
+
+Addresses [#1972](https://github.com/bleachbit/bleachbit/issues/1972) without
+becoming a heuristic file shredder.
+
+- Derive candidates from **exact application identity**:
+  - Flatpak: `~/.var/app/<app-id>`.
+  - Snap: `~/snap/<name>/common` and explicitly identified revision data.
+  - APT: only with a reliable package-to-desktop/config mapping; otherwise
+    require explicit user selection.
+- Offer cleanup **after confirmed uninstall only**, never automatically.
+  Refuse while the package is still installed or the application appears to
+  be running.
+- Never delete shared runtime/dependency directories or a path another
+  installed application references.
+- Show exact paths and sizes, respect the keep list, and warn clearly about
+  permanence. Offer the existing backup path where supported (Flatpak/Snap
+  app-data archives); do not imply arbitrary APT app data is recoverable.
+- Defer browser-profile and developer-directory cleaners; do not implement
+  generic patterns such as `venv`, `node_modules`, `__pycache__`, or `*.bak`
+  as default cleaners.
+
+### 13.7 Phase 4 — optional / deliberately excluded
+
+- **Later, system-scope only:** journald vacuuming and rotated-log cleanup as
+  narrow helper actions with configurable retention, open-log checks, and
+  descriptor-anchored deletion of only conservatively recognised rotated
+  files.
+- **Low priority:** localization cleanup.
+- **Do not build:** free-space overwriting, clipboard/memory wiping,
+  arbitrary custom-folder deletion, deep-scan pattern cleaners,
+  browser-profile-specific cleaners, or executable cleaner rules.
+
+### 13.8 Fix F-1 — automatic update check at startup
+
+**Status: implemented** (December 2026). Shipped as: `DEFAULTS` now carries
+`auto_check_app_updates`/`auto_check_self_updates` = **True** with
+`*_set` companion keys recording an explicit user choice (a legacy
+opt-in-default file migrates to on once, a recorded opt-out survives);
+`schedule()` and the self-update arm use `FIRST_CHECK_DELAY_SECONDS` +
+`FIRST_CHECK_JITTER_SECONDS` (10–15 s) when a check has never run, and keep
+settle+jitter afterwards; `MainWindow.show_update_notice()` replaces the old
+opt-in prompt with an informational `OK` dialog that changes no setting; the
+README section and §9.1 above were rewritten to match. Tests:
+`tests/test_settings.py` (defaults, migration, explicit opt-out, notice),
+`tests/test_auto_updates.py` (first-ever delay, explicit opt-out, isolation).
+
+**Reported behaviour:** Appector does not check for updates when it starts;
+the user must open the menu and run a check before updates appear.
+
+**Current cause (verified in code):**
+
+- `appector/settings.py` defaults `auto_check_app_updates` and
+  `auto_check_self_updates` to **False**.
+- `appector/ui/controllers/auto_updates.py::schedule()` returns immediately
+  when the toggle is off, so no timer is ever armed.
+- `appector/window.py::check_update_opt_in()` shows a one-time prompt whose
+  default response is “Not now”; declining leaves both toggles off.
+- Even when enabled, `schedule()` adds `SETTLE_SECONDS + JITTER_SECONDS`
+  (up to ~5.5 minutes) after the first scan, so the first check is not
+  immediate.
+
+**Required behaviour:**
+
+1. Installed-app background checks become **on by default** for new and
+   existing installs; self-update checks follow the same policy (both remain
+   read-only checks — nothing is downloaded or installed without
+   confirmation).
+2. After the first successful scan, if a check is due (never checked, or the
+   interval has elapsed), run it shortly after startup instead of waiting
+   out the full jitter. Keep the interval, metered-link, budget, and
+   in-flight guards.
+3. Replace the opt-in prompt with a one-time informational notice explaining
+   that Appector checks for updates in the background and that Settings…
+   can disable it. Existing installs migrate to the new default unless an
+   explicit opt-out is recorded; if preserving a prior “Not now” matters,
+   add an explicit opt-out key before shipping.
+4. Update README §“Background update checks (opt-in)” and roadmap §9.1 to
+   reflect default-on; auto-*install* stays off.
+5. Manual menu checks continue to work and remain the way to force an
+   immediate fresh check.
+
+**Acceptance tests:**
+
+- Fresh settings → first scan completes → update check runs without opening
+  the menu; banner/toast appears if updates exist.
+- Existing settings migration enables checks unless an explicit opt-out is
+  present.
+- Check runs at most once per interval; a second launch inside the interval
+  does not duplicate work.
+- Metered link, busy flow gate, offline, and partial-source failures behave
+  as today (no auth prompt, no silent install).
+- Self-update and app-update timers do not block each other; destroying the
+  window cancels pending timers.
+
+### 13.9 Fix F-2 — .deb-installed apps missing from the list (SoftMaker FreeOffice)
+
+**Status: implemented** (December 2026). `scan_apt()` now sorts every owned
+desktop file (package-stem match first, then alphabetical), parses them in
+order, and accepts the first visible entry with a non-empty name —
+continuing to a named entry without `Exec` only when no candidate launched.
+A package is marked seen only once an entry is accepted; when every owned
+file is unusable a warning lists the candidates (hidden-only packages stay
+quiet, since `NoDisplay` helpers are normal). Regression tests:
+`tests/test_regressions.py::F2DebDiscoveryTests` (six-file FreeOffice
+fixture, plus an only-broken-files case). Live check on a machine with
+SoftMaker installed lists `FreeOffice 2024 PlanMaker`.
+
+**Reported behaviour:** a locally installed `.deb` (example:
+`softmaker-freeoffice-2024`, status `ii`, version `3714`) does not appear in
+Appector's app list.
+
+**Verified root cause:**
+
+- `scan_apt()` correctly finds the package and its six owned desktop files:
+  `textmaker-free24.desktop`, `planmaker-free24.desktop`,
+  `presentations-free24.desktop`, `textmaker-2024.desktop`,
+  `planmaker-2024.desktop`, `presentations-2024.desktop`.
+- When a package owns several desktop files and none matches the package
+  name, `scan_apt()` picks `names[0]` (alphabetically first:
+  `planmaker-2024.desktop`) and parses **only that one**.
+- `planmaker-2024.desktop` has no `[Desktop Entry]` header, so
+  `parse_desktop_file()` returns an empty name; the code then `continue`s and
+  the package is skipped entirely. It never falls back to the valid
+  `*-free24.desktop` entries, which parse correctly with name, category and
+  executable.
+- The `seen_packages` bookkeeping also risks marking a package seen for an
+  invalid candidate in variants of this code path.
+
+**Required fix:**
+
+1. In `scan_apt()`, parse **all** desktop files owned by a package.
+2. Choose the first entry that is visible, has a non-empty name, and has a
+   usable `Exec`/`TryExec`; prefer an entry whose stem matches the package
+   name, then any valid visible entry.
+3. Never mark a package seen until a valid entry has been accepted; if no
+   owned entry is valid, report the package in diagnostics rather than
+   silently dropping it (and consider a metadata-only fallback row).
+4. Salvage malformed-but-parseable entries where safe: a missing
+   `[Desktop Entry]` header should not hide a package when another owned
+   entry is valid; if only malformed entries exist, show a warning instead of
+   an invisible app.
+5. Keep multiarch `name:arch` identities, source detection, install-date
+   lookup, and the existing deduplication rules.
+
+**Acceptance tests (fixture-based, no live system dependency):**
+
+- One package owns six desktop files; two are valid (`*-free24`), several
+  lack the header or leading whitespace — package appears exactly once with a
+  valid name/exec.
+- Package-name-matching entry preferred when multiple valid entries exist.
+- Package with only invalid/unowned entries is reported as a diagnostic, not
+  silently omitted.
+- Existing single-entry, multi-app, multiarch, and `NoDisplay`/`Hidden`
+  cases continue to pass.
+- Regression test named for SoftMaker FreeOffice so the real-world case stays
+  covered.
+
+### 13.10 Sequencing and definition of done
+
+1. ~~**Fix F-2 first**~~ **done** (scanner correctness; small, testable, no
+   security surface).
+2. ~~**Fix F-1 second**~~ **done** (settings/scheduler/product-policy change;
+   README and tests updated).
+3. ~~**Phase 0 cleanup foundation**~~ **done** — walker, catalogue, keep list,
+   plan binding, tests.
+4. **Phase 1**: APT `clean`/`autoclean`/lists **done**; Snap disabled
+   revisions deferred (no supported command). Then **Phase 2 user
+   trash/temp/caches**, then **Phase 3 app remnants**.
+5. Phase 4 items remain deferred unless a concrete need appears.
+
+Done means: FreeOffice-class `.deb` apps are listed; a normal startup checks
+for updates automatically without menu interaction; cleanup features use the
+Phase 0 safety model; every new feature has the tests listed above; README
+and this roadmap agree with the shipped defaults; no code or rules are
+copied from GPL BleachBit.

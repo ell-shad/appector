@@ -36,6 +36,7 @@ from .plans import (
     check_apt_install_plan,
     check_apt_removal_plan,
     check_apt_upgrade_plan,
+    check_cleanup_plan,
     removal_grew,
 )
 # ASYNC-1: the helper's `message` is what a dialog renders, so every
@@ -53,6 +54,10 @@ from .policy import (
     _parse_apt_simulation_removed_packages,
 )
 from . import residual
+# Phase 0/1 of the cleanup roadmap: the built-in catalogue and the
+# descriptor-anchored walker are shared with the GUI, so the root side
+# re-computes a preview with exactly the rules the user confirmed.
+from . import cleanup, cleanup_rules
 
 PROTOCOL_VERSION = 1
 
@@ -67,6 +72,8 @@ MAX_PACKAGES = {
     "apt-install": 1000,
     "snap-install": 100,
     "install-flatpak-system": 100,
+    # A cleanup names exactly one rule from the built-in catalogue.
+    "clean-apt": 1,
 }
 
 # Per-action `options` surface (P1-A). An action absent from this map must
@@ -102,6 +109,9 @@ ALLOWED_ACTIONS = {
     "undo-last-operation",
     # Enable APT repository (roadmap Phase 6, item 6.4f).
     "enable-apt-repo",
+    # Package-manager cleanup (roadmap §13.4): names one built-in rule,
+    # never a path or a command line.
+    "clean-apt",
 }
 
 NONCE_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -206,7 +216,7 @@ def validate_request(request):
     if action in {"remove-apt", "purge-residual", "remove-snap",
                   "remove-flatpak-system", "apt-upgrade", "flatpak-update-system",
                   "snap-update", "apt-install", "snap-install",
-                  "install-flatpak-system"}:
+                  "install-flatpak-system", "clean-apt"}:
         packages = _string_list(request.get("packages"), "packages",
                                 MAX_PACKAGES.get(action, 100))
         _require(packages, "At least one package identity is required.")
@@ -249,7 +259,7 @@ def validate_request(request):
                   # must be parsed here or the per-action plan checks below
                   # raise KeyError instead of a clean RequestError.
                   "restore-conffiles", "undo-last-operation",
-                  "enable-apt-repo"}:
+                  "enable-apt-repo", "clean-apt"}:
         # The plan binds execution to the previewed transaction (S4).
         plan_payload = request.get("plan")
         _require(isinstance(plan_payload, dict), "A confirmed plan is required.")
@@ -542,6 +552,33 @@ def validate_request(request):
         _require(
             normalized["plan"].package_ids == [repo_url],
             "Plan package does not match the requested repository.",
+        )
+
+    if action == "clean-apt":
+        # Roadmap §13.4: the request names one built-in rule and the
+        # confirmed plan that measured it. Paths, commands and ages all
+        # come from the compiled catalogue — nothing here is attacker- or
+        # GUI-supplied, so a request can only ever ask for a cleaner the
+        # program already contains.
+        _require(
+            normalized["plan"].action == "cleanup",
+            "Plan action does not match a cleanup.",
+        )
+        rule_id = normalized["packages"][0]
+        rule = cleanup_rules.get_rule(rule_id)
+        _require(rule is not None, f"Unknown cleaner: {rule_id!r}.")
+        _require(
+            rule.scope == cleanup_rules.SCOPE_SYSTEM,
+            "Only a system cleaner runs through the helper.",
+        )
+        _require(rule.requires_root, "That cleaner does not need root.")
+        _require(
+            rule.kind in (cleanup_rules.KIND_COMMAND, cleanup_rules.KIND_WALK),
+            f"Unsupported cleaner kind: {rule.kind!r}.",
+        )
+        _require(
+            normalized["plan"].package_ids == [rule_id],
+            "Plan does not match the requested cleaner.",
         )
 
     return normalized
@@ -1587,6 +1624,73 @@ def handle_apt_autoremove(request, stream):
     }
 
 
+def handle_clean_apt(request, stream):
+    """Run one built-in package cleaner as root (roadmap §13.4).
+
+    The catalogue is compiled into this process: a request may name a
+    rule id, and the rule alone decides what is measured and what is
+    deleted — no path, command or age ever arrives from the GUI
+    (GHSA-q5ww: user-supplied cleaner definitions must never execute as
+    root). Everything is re-measured root-side and bound to the plan the
+    user confirmed, so a preview that no longer matches reality refuses
+    before a single file goes.
+    """
+    rule_id = request["packages"][0]
+    rule = cleanup_rules.get_rule(rule_id)
+    if rule is None:
+        return {"ok": False, "message": f"Unknown cleaner: {rule_id!r}."}
+
+    preview = cleanup.system_rule_preview(rule)
+    ok, message = check_cleanup_plan(
+        request["plan"], rule_id, preview.files, preview.bytes
+    )
+    if not ok:
+        return {"ok": False, "message": message}
+
+    if rule.kind == cleanup_rules.KIND_COMMAND:
+        executable = shutil.which(rule.command[0])
+        if not executable:
+            return {
+                "ok": False,
+                "message": f"{rule.command[0]} is not available.",
+            }
+        # apt takes its own locks; holding them here would deadlock the
+        # very command we are about to run.
+        result = _run_streaming(
+            stream, [executable, *rule.command[1:]], uses_apt=True
+        )
+        message = (
+            f"{rule.title} cleaned up."
+            if result.success
+            else describe_exit(result.returncode, result.output, rule.title)
+        )
+        return {
+            "ok": result.success,
+            "message": message,
+            "returncode": result.returncode,
+        }
+
+    # A walk rule (the APT lists): hold APT's locks across the deletion
+    # so a concurrent `apt update` cannot write into a tree we are
+    # emptying, and refuse politely when a transaction is already running.
+    try:
+        with cleanup.hold_apt_lock():
+            deleted = cleanup.delete_walk(rule)
+    except cleanup.CleanupError as error:
+        return {"ok": False, "message": str(error)}
+
+    stream.emit("cleaned", files=deleted.files, bytes=deleted.bytes)
+    if deleted.files == 0:
+        return {"ok": True, "message": "Nothing to clean up."}
+    message = (
+        f"Removed {deleted.files} file(s), "
+        f"{cleanup.format_bytes(deleted.bytes)}."
+    )
+    if deleted.capped:
+        message += " A safety cap was reached, so more data is still there."
+    return {"ok": True, "message": message}
+
+
 def handle_apt_update(request, stream):
     """F-03: refresh the APT package lists as root.
 
@@ -1854,6 +1958,7 @@ HANDLERS = {
     "restore-conffiles": handle_restore_conffiles,
     "undo-last-operation": handle_undo_last_operation,
     "enable-apt-repo": handle_enable_apt_repo,
+    "clean-apt": handle_clean_apt,
 }
 
 

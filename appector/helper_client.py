@@ -665,3 +665,21 @@ def enable_apt_repo(repo_url, keyring_url=None, output_callback=None, cancel=Non
         output_callback=output_callback,
         cancel=cancel,
     )
+
+
+def clean_apt(rule_id, plan, output_callback=None, cancel=None) -> HelperResult:
+    """Run one built-in package cleaner as root (roadmap §13.4).
+
+    Only the rule's *id* travels: the helper owns the catalogue and the
+    path/age/cap parameters, so a tampered request cannot point root at
+    an arbitrary directory. The plan carries the amounts the user saw in
+    the preview, and the helper refuses to run when its own
+    re-measurement is larger than them.
+    """
+    return run_helper(
+        "clean-apt",
+        packages=[rule_id],
+        plan=plan,
+        output_callback=output_callback,
+        cancel=cancel,
+    )

@@ -261,4 +261,18 @@
     </defaults>
   </action>
 
+  <action id="com.appector.appector.clean-apt">
+    <description>Clean the APT package cache and lists</description>
+    <description xml:lang="de">APT- Paketcache und Paketlisten bereinigen</description>
+    <message>Appector needs root rights to delete the APT package cache and package lists you previewed and confirmed.</message>
+    <message xml:lang="de">Appector benötigt Root-Rechte, um den von Ihnen geprüften und bestätigten APT- Paketcache und die Paketlisten zu löschen.</message>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">clean-apt</annotate>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+
 </policyconfig>

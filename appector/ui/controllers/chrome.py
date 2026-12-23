@@ -150,6 +150,7 @@ class ChromeController:
         add_window_action("install", "on_install_clicked")
 
         add_window_action("cleanup-residuals", "on_cleanup_residuals_clicked")
+        add_window_action("clean-package-cache", "on_package_cleanup_clicked")
         add_window_action("check-updates", "on_check_updates_clicked")
         add_window_action("check-appector-updates", "on_check_appector_updates")
         add_window_action("export-app-list", "on_export_app_list_clicked")

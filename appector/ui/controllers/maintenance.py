@@ -19,9 +19,10 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import GLib, Gtk
+from gi.repository import Adw, GLib, Gtk
 
 from ..._proc import _log_action
+from ... import cleanup, cleanup_rules
 from ...actions import (
     app_key,
     execute_apt_autoremove,
@@ -29,7 +30,13 @@ from ...actions import (
     get_removal_size_estimate,
 )
 from ...flow import FlowState
-from ...helper_client import HelperUnavailable, enable_apt_repo, restore_conffiles, undo_last_operation
+from ...helper_client import (
+    HelperUnavailable,
+    clean_apt,
+    enable_apt_repo,
+    restore_conffiles,
+    undo_last_operation,
+)
 from ...plans import Plan
 from ...managers.flatpak import (
     execute_flatpak_unused_cleanup,
@@ -742,6 +749,205 @@ class MaintenanceController:
         else:
             self.window._release_flow(flow)
 
+        return False
+
+    # ------------------------------------------------------------
+    # Package cache / list cleanup (roadmap §13.4)
+    # ------------------------------------------------------------
+
+    def on_package_cleanup_clicked(self, button=None):
+        """Offer the built-in system cleaners, then preview the chosen one.
+
+        The chooser names rules from the compiled catalogue: the user
+        picks a rule id, never a path, and every later step — measure,
+        confirm, execute — works from that same rule object.
+        """
+        if not shutil.which("apt-get"):
+            self.window.show_message(
+                "APT not available",
+                "The apt-get command was not found on this system.",
+                Gtk.MessageType.WARNING,
+            )
+            return
+
+        rules = cleanup_rules.rules_for_scope(cleanup_rules.SCOPE_SYSTEM)
+        if not rules:
+            return
+
+        alert = Adw.AlertDialog.new(
+            "Clean package cache",
+            "Each option shows what it would remove before anything is "
+            "deleted.\n\n"
+            + "\n\n".join(f"{rule.title}\n{rule.summary}" for rule in rules),
+        )
+        for rule in rules:
+            alert.add_response(rule.rule_id, rule.title)
+        alert.add_response("cancel", "Cancel")
+        # The safe answer owns the keyboard default: a reflexive Enter
+        # must not start a cleaner.
+        alert.set_default_response("cancel")
+        alert.set_close_response("cancel")
+        alert.connect("response", self._on_package_cleanup_chosen)
+        alert.present(self.window)
+
+    def _on_package_cleanup_chosen(self, _alert, response):
+        rule = cleanup_rules.get_rule(response)
+        if rule is None:
+            return  # "cancel" — or anything that is not a catalogue rule
+
+        flow = self.window.begin_flow("package cleanup")
+        if flow is None:
+            return
+
+        dialog = TaskProgressDialog(self.window, "Measuring reclaimable space")
+        self.window.coordinator.attach_dialog(dialog)
+        dialog.present(self.window)
+        dialog.set_status(f"Measuring {rule.title}…")
+
+        run_async(
+            lambda: self._package_cleanup_preview_worker(flow, dialog, rule),
+            on_error=lambda error: self.window._worker_failed(
+                "package cleanup preview", error
+            ),
+            name="cleanup-preview",
+        )
+
+    def _package_cleanup_preview_worker(self, flow, dialog, rule):
+        try:
+            preview = cleanup.measure(rule)
+            error_message = ""
+        except OSError as error:
+            preview = None
+            error_message = str(error)
+
+        GLib.idle_add(
+            self._on_package_cleanup_preview_finished,
+            flow,
+            dialog,
+            rule,
+            preview,
+            error_message,
+        )
+
+    def _on_package_cleanup_preview_finished(
+        self, flow, dialog, rule, preview, error_message
+    ):
+        if preview is None:
+            self.window._finish_flow(flow, "failed")
+            self.window._close_flow_dialog(dialog, "failed", flow=flow)
+            self.window.show_message(
+                "Cleanup check failed",
+                f"Could not measure {rule.title}: {error_message}",
+                Gtk.MessageType.ERROR,
+            )
+            return False
+
+        # The measuring dialog is done; the flow waits for consent, so
+        # the gate stays closed (release=False).
+        self.window._close_flow_dialog(dialog, "ok", release=False)
+
+        if preview.empty:
+            self.window.show_message(
+                "Nothing to clean up",
+                f"{rule.title} has nothing to remove right now.",
+                Gtk.MessageType.INFO,
+            )
+            self.window._finish_flow(flow, "ok")
+            self.window._release_flow(flow)
+            return False
+
+        # Built while the numbers are on screen: the helper re-measures
+        # root-side and refuses when reality grew past this plan.
+        plan = cleanup.build_plan(rule, preview)
+
+        lines = [preview.describe(), "", rule.summary]
+        if rule.rule_id == "apt-lists":
+            lines += [
+                "",
+                "Afterwards Appector and APT show no available updates "
+                "until the package lists are updated again.",
+            ]
+        message = "\n".join(lines)
+
+        def do_clean():
+            flow.start_running()
+            dialog = TaskProgressDialog(self.window, rule.title)
+            self.window.coordinator.attach_dialog(dialog)
+            dialog.connect(
+                "closed", lambda *_args: self.window._release_flow(flow)
+            )
+            dialog.present(self.window)
+            dialog.set_status(f"Cleaning {rule.title}…")
+            run_async(
+                lambda: self._package_cleanup_worker(flow, dialog, rule, plan),
+                on_error=lambda error: self.window._worker_failed(
+                    "cleanup", error
+                ),
+                name="cleanup",
+            )
+
+        def do_decline():
+            # Nothing has mutated the system: the flow ends right here.
+            self.window._finish_flow(flow, "cancelled")
+            self.window._release_flow(flow)
+
+        flow.ask_confirmation()
+        self.window._show_confirm_dialog(
+            f"Clean {rule.title}?",
+            message,
+            "Clean",
+            do_clean,
+            on_decline=do_decline,
+        )
+        return False
+
+    def _package_cleanup_worker(self, flow, dialog, rule, plan):
+        def output_callback(line):
+            if dialog is not None:
+                GLib.idle_add(dialog.append_output, line)
+
+        error_message = ""
+        try:
+            result = clean_apt(
+                rule.rule_id, plan, output_callback=output_callback
+            )
+        except HelperUnavailable as error:
+            result = None
+            error_message = str(error)
+
+        GLib.idle_add(
+            self._on_package_cleanup_finished,
+            flow,
+            dialog,
+            rule,
+            result,
+            error_message,
+        )
+
+    def _on_package_cleanup_finished(
+        self, flow, dialog, rule, result, error_message
+    ):
+        success = result is not None and result.ok
+        self.window._finish_flow(flow, "ok" if success else "failed")
+        _log_action(
+            f"CLEAN_APT rule={rule.rule_id} ok={success} "
+            f"message={(result.message if result else error_message)[:200]}"
+        )
+        if dialog is None:
+            self.window._release_flow(flow)
+            return False
+
+        if not success:
+            detail = error_message if result is None else result.message
+            # Kept open for review; the "closed" handler releases the gate.
+            dialog.finish_failure(f"{rule.title} failed:\n{detail}")
+            return False
+
+        self.window._close_flow_dialog(dialog, "ok", flow=flow)
+        self.window.reload()
+        self.window.show_message(
+            "Cleanup finished", result.message, Gtk.MessageType.INFO
+        )
         return False
 
     # ------------------------------------------------------------
