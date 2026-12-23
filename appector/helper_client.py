@@ -14,6 +14,7 @@ backups had already been made.
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import stat
@@ -94,6 +95,34 @@ class HelperResult:
     events: list[dict] = field(default_factory=list)
     returncode: int | None = None
     cancelled: bool = False
+
+
+# An installed helper that predates an action rejects it by name: its
+# polkit policy authorizes the generic run, so pkexec lets it through and
+# the old action table does the refusing. That is a package/version
+# mismatch the user cannot fix by retrying, so the raw rejection is
+# rewritten once, here, for every action instead of per consumer.
+_UNKNOWN_ACTION_RE = re.compile(
+    r"^Rejected: Unknown action: '(?P<action>[A-Za-z0-9._+-]+)'\.?$"
+)
+
+
+def _curate_rejection(message: str) -> str:
+    """Replace an old helper's unknown-action rejection with advice.
+
+    Any other rejection (bad nonce, refused plan, …) passes through
+    untouched: only the version-mismatch signature is rewritten.
+    """
+    match = _UNKNOWN_ACTION_RE.match((message or "").strip())
+    if match is None:
+        return message
+    action = match.group("action")
+    return (
+        f"The installed Appector helper does not know the {action!r} "
+        "action, so nothing ran. The installed Appector package is "
+        "older than this version of the app; upgrade the Appector "
+        "package and retry."
+    )
 
 
 def helper_path() -> Path | None:
@@ -463,9 +492,13 @@ def run_helper(
         # before acting on the request, that is a completed operation, not a
         # cancellation the UI should claim.
         cancelled = bool(result_event.get("cancelled"))
+        ok = bool(result_event.get("ok")) and not cancelled
+        message = str(result_event.get("message", ""))
+        if not ok:
+            message = _curate_rejection(message)
         return HelperResult(
-            ok=bool(result_event.get("ok")) and not cancelled,
-            message=str(result_event.get("message", "")),
+            ok=ok,
+            message=message,
             events=events,
             returncode=result_event.get("returncode", returncode),
             cancelled=cancelled,

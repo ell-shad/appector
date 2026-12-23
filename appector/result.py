@@ -100,15 +100,48 @@ def drift(message: str, *, details: str = "") -> OpResult:
 
 
 def _first_error_line(text: str) -> str:
-    """apt/dpkg's own one-line summary, if the output carries one."""
-    for line in text.splitlines():
+    """apt/dpkg's own one-line summary, if the output carries one.
+
+    apt's per-source fetch failures (``Err:8 <url>``) put their reason on
+    the indented lines beneath — a 404, a DNS failure, a TLS error.
+    Quoting only the first line would show the user an error number and a
+    URL with no clue why, so the reason lines are folded into the
+    summary; the rest of the stream is still dropped. Only ``Err:`` blocks
+    are folded: ``E:``/``W:`` summaries carry their own wording and their
+    following lines belong to the next message.
+    """
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
         stripped = line.strip()
         lowered = stripped.lower()
         if stripped.startswith(("E:", "W:")) or lowered.startswith(
             ("error:", "err:", "fatal:")
         ):
+            if lowered.startswith("err:"):
+                reasons = []
+                for follow in lines[index + 1 :]:
+                    if not follow.strip() or not follow[:1].isspace():
+                        break
+                    reasons.append(follow.strip())
+                    if len(reasons) == 2:
+                        break
+                if reasons:
+                    return f"{stripped} — {' — '.join(reasons)}"
             return stripped
     return ""
+
+
+def has_fetch_error(text: str) -> bool:
+    """True when apt reported a per-source fetch failure (``Err:N``).
+
+    ``apt-get update`` can exit non-zero because one source failed while
+    every other source refreshed fine; the caller needs to say that the
+    lists already on disk were kept, not imply a total failure.
+    """
+    for line in (text or "").splitlines():
+        if line.strip().lower().startswith("err:"):
+            return True
+    return False
 
 
 def describe_exit(exit_code: int | None, output: str, operation: str) -> str:

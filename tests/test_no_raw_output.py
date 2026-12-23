@@ -389,6 +389,39 @@ class HelperHandlerMessageTests(unittest.TestCase):
         self.assertIn(_REASON, note)
         self.assertNotIn("second line", note)
 
+    def test_a_fetch_error_quotes_the_reason_and_says_what_was_kept(self):
+        # Screenshot regression: a bare "Err:8 <url>" told the user
+        # nothing about the 404 underneath, and looked like every list
+        # was lost when only one source failed.
+        output = (
+            "Err:8 https://ell-shad.github.io/appector stable InRelease\n"
+            "  404  Not Found [IP: 185.199.108.153 443]\n"
+            "W: Some index files failed to download. They have been "
+            "ignored, or old ones used instead.\n"
+        )
+        with (
+            patch(
+                "appector.actions.running_package_manager", return_value=None
+            ),
+            patch(
+                "appector.helper_client.apt_update",
+                return_value=HelperResult(
+                    ok=False, message=output, returncode=100
+                ),
+            ),
+        ):
+            refreshed, note = actions._refresh_apt_lists()
+
+        self.assertFalse(refreshed)
+        self.assertIn(
+            "Err:8 https://ell-shad.github.io/appector stable InRelease",
+            note,
+        )
+        self.assertIn("404", note)
+        self.assertIn("Not Found", note)
+        self.assertIn("already on disk were kept", note)
+        self.assertNotIn("Some index files failed", note)
+
     def test_a_held_lists_lock_is_named_in_the_note(self):
         with (
             patch(
