@@ -376,9 +376,10 @@ Status: **in progress** (December 2026). This section adds the disk/app-cleanup
 work derived from a review of BleachBit, plus two reported defects. It does
 not replace the phases above; it extends the existing architecture.
 Fixes F-1 (§13.8) and F-2 (§13.9) are **implemented and tested**; phase 0
-(§13.3), the APT half of phase 1 (§13.4) and phase 2 (§13.5) are
-**implemented and tested**; Snap disabled revisions, phase 3 and phase 4
-remain to be built, in the order given in §13.10.
+(§13.3), the APT half of phase 1 (§13.4), phase 2 (§13.5) and phase 3
+(§13.6) are **implemented and tested**; Snap disabled revisions have no
+supported snap command and phase 4 stays deliberately deferred until a
+concrete need appears (§13.7), in the order given in §13.10.
 
 ### 13.1 Scope and sources
 
@@ -431,16 +432,16 @@ Functional lessons from upstream issues:
 | Capability | BleachBit reference | Appector today | Target |
 |---|---|---|---|
 | APT autoremove | `cleaners/apt.xml` | **Covered** — preview, simulation, plan binding, helper | Keep |
-| APT `clean` / `autoclean` / list cleanup | `cleaners/apt.xml` | **Missing** | Phase 1 |
+| APT `clean` / `autoclean` / list cleanup | `cleaners/apt.xml` | **Covered** — preview, simulation, plan binding, helper | Keep |
 | APT residual configurations | package cruft issues [#1130](https://github.com/bleachbit/bleachbit/issues/1130) | **Covered** — stronger than upstream: backup/restore/undo | Keep |
 | Flatpak unused runtimes | [#1416](https://github.com/bleachbit/bleachbit/issues/1416) | **Covered** | Keep |
-| Snap disabled revisions | `cleaners/snap.xml`, [#1052](https://github.com/bleachbit/bleachbit/issues/1052) | **Missing** | Phase 1 |
-| General trash cleanup | `bleachbit/Cleaner.py`, `Unix.py` | **Missing** — only install-source files go to Trash | Phase 2 |
-| `/tmp` and `/var/tmp` | System cleaner | **Missing** | Phase 2 |
-| Thumbnails / XDG caches | `cleaners/thumbnails.xml` | **Missing** | Phase 2 |
-| Recent documents / broken `.desktop` | System cleaner | **Missing** | Phase 2 |
+| Snap disabled revisions | `cleaners/snap.xml`, [#1052](https://github.com/bleachbit/bleachbit/issues/1052) | **Missing** — no supported snap command | Deferred |
+| General trash cleanup | `bleachbit/Cleaner.py`, `Unix.py` | **Covered** — in-process, age threshold and keep list | Keep |
+| `/tmp` and `/var/tmp` | System cleaner | **Covered** — the invoking user's own stale files only | Keep |
+| Thumbnails / XDG caches | `cleaners/thumbnails.xml` | **Covered** | Keep |
+| Recent documents / broken `.desktop` | System cleaner | **Missing** — optional low-risk items | Deferred |
 | Journald / rotated logs | `cleaners/journald.xml`, `Unix.py` | **Missing** | Phase 4 (later) |
-| App data after uninstall | [#1972](https://github.com/bleachbit/bleachbit/issues/1972) | **Partial** — Flatpak/Snap data inventory exists for backup, no cleanup | Phase 3 |
+| App data after uninstall | [#1972](https://github.com/bleachbit/bleachbit/issues/1972) | **Covered** — user scope, exact-identity evidence, re-verify before delete | Keep; system scope → Phase 4 |
 | Localizations | `cleaners/localizations.xml` | **Missing** | Deferred |
 | Deep-scan patterns / custom folders | `cleaners/deepscan.xml` | **Missing** | **Avoid** — too risky |
 | Free-space wipe / memory / clipboard | System options | **Missing** | **Out of scope** |
@@ -543,7 +544,10 @@ preserve; system rules never see it). The confirm dialog repeats the keep
 list, a capped preview refuses instead of half-deleting, and deletion
 goes through the phase-0 walker (owner/age/kind filters, identity
 re-check, roots preserved). Tests: `tests/test_maintenance_controller.py`
-(`UserCleanupFlowTests`) and `tests/test_settings.py`.
+(`UserCleanupFlowTests`) and `tests/test_settings.py`. Not shipped from
+the original list below: targeted `~/.cache` sub-cleans and the optional
+broken-`.desktop`/recent-document items — no concrete need appeared, so
+they stay deferred rather than half-built.
 
 - **Trash cleaner:** home trash first; per-mount and Snap trash only with
   explicit ownership and same-device checks. Support an age threshold and
@@ -562,29 +566,75 @@ re-check, roots preserved). Tests: `tests/test_maintenance_controller.py`
 
 ### 13.6 Phase 3 — application remnants after uninstall
 
+**Status: implemented** (December 2026), user scope only: everything runs
+in-process against the invoking user's own folders — no helper, no polkit,
+no root. Shipped as **Tools → Clean up app leftovers…**
+(`win.clean-app-leftovers`, action handler `on_app_leftovers_clicked`,
+core in `appector/app_leftovers.py`, picker in
+`appector/ui/leftover_selection.py`). Tests: `tests/test_app_leftovers.py`
+(evidence rules, measurement, capped/kept folders, re-verify, prune) and
+`AppLeftoverFlowTests` in `tests/test_maintenance_controller.py`.
+
 Addresses [#1972](https://github.com/bleachbit/bleachbit/issues/1972) without
 becoming a heuristic file shredder.
 
-- Derive candidates from **exact application identity**:
-  - Flatpak: `~/.var/app/<app-id>`.
-  - Snap: `~/snap/<name>/common` and explicitly identified revision data.
-  - APT: only with a reliable package-to-desktop/config mapping; otherwise
-    require explicit user selection.
-- Offer cleanup **after confirmed uninstall only**, never automatically.
-  Refuse while the package is still installed or the application appears to
-  be running.
-- Never delete shared runtime/dependency directories or a path another
-  installed application references.
-- Show exact paths and sizes, respect the keep list, and warn clearly about
-  permanence. Offer the existing backup path where supported (Flatpak/Snap
-  app-data archives); do not imply arbitrary APT app data is recoverable.
-- Defer browser-profile and developer-directory cleaners; do not implement
-  generic patterns such as `venv`, `node_modules`, `__pycache__`, or `*.bak`
-  as default cleaners.
+- Candidates derive from **exact application identity**, never from names a
+  repository merely knows:
+  - Debian/Ubuntu: the folder's exact name equals a package that dpkg's
+    *status* database records as **removed** (`rc`/`rn` — never `un`, which
+    is the never-installed state), and no installed package owns the name
+    in either `-` direction (a `libreoffice` folder next to an installed
+    `libreoffice-core` is refused). Multiarch collapses to one base name.
+  - Flatpak: `~/.var/app/<app-id>` with no registration in
+    `flatpak list --app` (no `flatpak` binary ⇒ every folder, since flatpak
+    alone creates that tree).
+  - Snap: `~/snap/<name>` with no registration in `snap list`.
+  - **Evidence rejected on purpose:** APT-repository-known package names
+    (that rule offered the *live* data of a running `zeitgeist` daemon and
+    of a three-days-old `libreoffice` folder on the development machine)
+    and dpkg's `available` database (`un` entries).
+- Offered only **after confirmation**, never automatically. The Settings
+  keep list and minimum age apply *before* anything is offered; a folder
+  over the safety cap (50 000 files) is refused with a warning instead of
+  being half-promised; a scan lists at most 100 folders and says how many
+  were left out.
+- The dialog shows each folder's kind, exact path, file count and measured
+  size, with a live "space to be freed" row; nothing can be confirmed with
+  an empty selection.
+- Re-verified **right before deletion** (the confirm dialog can sit open
+  while the system changes): an app that came back, a registry that can no
+  longer be read, or a folder swapped for a symlink ⇒ skipped with a
+  warning — failing closed is the only safe direction.
+- Deletion uses the phase-0 walker (mount-safe, never follows links, keep
+  list honoured), then removes the **emptied folder root** itself, including
+  links and empty folders inside it. That is the documented deviation from
+  "roots are never removed": a leftover's root belongs to an application
+  that is gone (BleachBit #2123's concern does not apply to it).
+
+Documented gaps (accepted for v1, recorded here so they are not rediscovered):
+
+- **Purge history is not parsed:** whether dpkg keeps an entry after
+  `apt purge` is unresolved, and `/var/log/apt/history.log` is not read, so
+  a fully purged package can be a false negative (its folder simply is not
+  offered).
+- **System scope deferred:** `/var/lib/flatpak/app`, `/var/snap` and other
+  users' folders would need a root helper action — see §13.7.
+- **AppImage and manual installs have no registry**, so nothing can be
+  proven about their folders; deliberately not offered.
+- A still-running process of a removed package is not detected; on Linux
+  the deletion would only unlink its open files.
+- The confirm dialog does not yet hand off to the existing backup/archive
+  path for Flatpak/Snap app data (follow-up, not blocking).
+- Browser-profile and developer-directory cleaners stay deferred, and no
+  generic patterns (`venv`, `node_modules`, `__pycache__`, `*.bak`) become
+  default cleaners.
 
 ### 13.7 Phase 4 — optional / deliberately excluded
 
-- **Later, system-scope only:** journald vacuuming and rotated-log cleanup as
+- **Later, system-scope only:** leftovers of uninstalled apps outside the
+  invoking user's home (`/var/lib/flatpak/app`, `/var/snap`, other users)
+  as narrow root-helper actions; journald vacuuming and rotated-log
+  cleanup as
   narrow helper actions with configurable retention, open-log checks, and
   descriptor-anchored deletion of only conservatively recognised rotated
   files.
@@ -729,7 +779,9 @@ Appector's app list.
 4. **Phase 1**: APT `clean`/`autoclean`/lists **done**; Snap disabled
    revisions deferred (no supported command). **Phase 2 user
    trash/temp/caches done** — in-process walker, Settings age threshold
-   and keep list. Then **Phase 3 app remnants**.
+   and keep list. **Phase 3 app leftovers done** — exact-identity
+   detection (§13.6), re-verify before delete, emptied roots removed;
+   system-scope leftovers stay deferred with phase 4.
 5. Phase 4 items remain deferred unless a concrete need appears.
 
 Done means: FreeOffice-class `.deb` apps are listed; a normal startup checks

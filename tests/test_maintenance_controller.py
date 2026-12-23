@@ -20,8 +20,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from appector import cleanup_rules, settings
+from appector import app_leftovers, cleanup_rules, settings
 from appector.actions import app_key
+from appector.flow import FlowState
 from appector.models import AppEntry
 from appector.result import apt_lock_busy_message
 
@@ -711,6 +712,7 @@ class Phase6ActionGuiTests(MainWindowHarness):
         self.window._release_flow(flow)
 
 
+@unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
 class UserCleanupFlowTests(MainWindowHarness):
     """Roadmap §13.5: user-scoped cleaners run in-process, no helper.
 
@@ -880,6 +882,206 @@ class UserCleanupFlowTests(MainWindowHarness):
 
         self.assertEqual(message.call_args.args[0], "Nothing to clean up")
         self.assertFalse(self.window.coordinator.busy)
+
+
+@unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
+class AppLeftoverFlowTests(MainWindowHarness):
+    """Roadmap §13.6: leftovers are found, picked, confirmed and removed.
+
+    The scan, the re-verify and the delete are patched at the module
+    seam; what these tests own is the flow: consent decides, declining
+    deletes nothing, a failed folder ends the flow failed with its
+    dialog up for review, and the gate is freed on every path out.
+    """
+
+    def setUp(self):
+        super().setUp()
+        settings.reset()
+        self.addCleanup(settings.reset)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "org.example.App"
+        self.root.mkdir()
+        (self.root / "data.bin").write_bytes(b"x" * 16)
+
+    @staticmethod
+    def _leftover(root):
+        return app_leftovers.Leftover(
+            path=str(root),
+            kind=app_leftovers.KIND_FLATPAK,
+            name="org.example.App",
+            files=1,
+            bytes=16,
+        )
+
+    def _scan_finds(self, leftovers, warnings=()):
+        """Patch the scan (the only thing that touches the machine)."""
+        return patch.object(
+            maintenance.app_leftovers,
+            "find_leftovers",
+            return_value=(list(leftovers), list(warnings)),
+        )
+
+    @staticmethod
+    def _plan_dialog():
+        """The plan is a widget: patch it and read back its calls."""
+        return patch.object(maintenance, "ConfirmPlanDialog")
+
+    def test_no_leftovers_reports_and_frees_the_gate(self):
+        with self._scan_finds([]) as find, patch.object(
+            self.window, "show_message"
+        ) as message:
+            self.controller.on_app_leftovers_clicked()
+            self.assertTrue(
+                _wait_until(lambda: message.called), "no report"
+            )
+
+        find.assert_called_once()
+        self.assertEqual(message.call_args.args[0], "No leftover files")
+        self.assertEqual(
+            self.async_mock.call_args.kwargs.get("name"),
+            "app-leftover-scan",
+        )
+        self.assertFalse(self.window.coordinator.busy)
+
+    def test_leftovers_are_picked_confirmed_and_removed(self):
+        leftover = self._leftover(self.root)
+        with self._scan_finds([leftover]), self._plan_dialog() as plan_cls, \
+                patch.object(
+                    maintenance.app_leftovers,
+                    "reverify",
+                    side_effect=lambda items: (list(items), []),
+                ) as reverify, patch.object(
+                    maintenance.app_leftovers,
+                    "clean",
+                    return_value=(True, 1, 16, ""),
+                ) as clean, patch.object(
+                    self.window, "show_message"
+                ) as message:
+            self.controller.on_app_leftovers_clicked()
+            self.assertTrue(
+                _wait_until(lambda: plan_cls.called), "no plan dialog"
+            )
+
+            # The plan carries the checkable rows, one per folder.
+            plan = plan_cls.return_value
+            selection = plan_cls.call_args.kwargs["extra_widget"]
+            self.assertEqual(selection.__class__.__name__, "LeftoverSelection")
+            self.assertEqual(len(selection.selected()), 1)
+
+            plan._on_confirm()  # consent
+            self.assertTrue(
+                _wait_until(lambda: message.called), "no result shown"
+            )
+
+        reverify.assert_called_once()
+        clean.assert_called_once()
+        self.assertEqual(clean.call_args.args[0], leftover)
+        self.assertEqual(message.call_args.args[0], "Leftover files removed")
+        self.assertEqual(
+            self.async_mock.call_args.kwargs.get("name"),
+            "app-leftover-remove",
+        )
+        self.assertFalse(self.window.coordinator.busy)
+
+    def test_declining_the_plan_deletes_nothing(self):
+        leftover = self._leftover(self.root)
+        with self._scan_finds([leftover]), self._plan_dialog() as plan_cls, \
+                patch.object(
+                    maintenance.app_leftovers, "clean"
+                ) as clean:
+            self.controller.on_app_leftovers_clicked()
+            self.assertTrue(
+                _wait_until(lambda: plan_cls.called), "no plan dialog"
+            )
+            self.assertTrue(
+                self.window.coordinator.busy, "the gate must be held"
+            )
+
+            # Closing the plan without pressing Remove runs the decline
+            # path: the flow ends cancelled and nothing is touched.
+            plan_cls.return_value.connect.call_args.args[1]()
+            self.assertTrue(
+                _wait_until(lambda: not self.window.coordinator.busy),
+                "declining must free the gate",
+            )
+
+        clean.assert_not_called()
+        self.assertTrue(self.root.exists(), "declining deletes nothing")
+
+    def test_a_failed_folder_ends_the_flow_failed_for_review(self):
+        leftover = self._leftover(self.root)
+        with self._scan_finds([leftover]), self._plan_dialog() as plan_cls, \
+                patch.object(
+                    maintenance.app_leftovers,
+                    "reverify",
+                    side_effect=lambda items: (list(items), []),
+                ), patch.object(
+                    maintenance.app_leftovers,
+                    "clean",
+                    return_value=(False, 0, 0, "permission denied"),
+                ):
+            self.controller.on_app_leftovers_clicked()
+            self.assertTrue(
+                _wait_until(lambda: plan_cls.called), "no plan dialog"
+            )
+            plan_cls.return_value._on_confirm()
+
+            self.assertTrue(
+                _wait_until(
+                    lambda: self.window.coordinator.flow is not None
+                    and self.window.coordinator.flow.state
+                    == FlowState.FAILED
+                ),
+                "the flow must end failed",
+            )
+            # The failure dialog stays up for review; closing it is what
+            # frees the gate (CONCUR-1).
+            self.window.coordinator.dialog.close()
+            self.assertTrue(
+                _wait_until(lambda: not self.window.coordinator.busy),
+                "closing the review dialog must free the gate",
+            )
+
+        self.assertTrue(self.root.exists())
+
+    def test_an_empty_selection_can_never_hold_the_gate(self):
+        flow = self.window.begin_flow("app leftovers")
+        self.assertIsNotNone(flow)
+        selection = Mock()
+        selection.selected.return_value = []
+
+        # The confirm button is blocked with nothing checked; this is
+        # the defensive branch behind that, and it must not deadlock.
+        self.controller._start_app_leftover_removal(flow, selection, (), 0)
+
+        self.assertFalse(self.window.coordinator.busy)
+
+    def test_the_window_menu_action_reaches_the_controller(self):
+        # The menu item activates win.clean-app-leftovers: without the
+        # window's delegating method the action would report "Not
+        # available" instead of starting the scan.
+        with patch.object(
+            self.controller, "on_app_leftovers_clicked"
+        ) as handler:
+            self.window.on_app_leftovers_clicked()
+        handler.assert_called_once_with(None)
+
+    def test_the_settings_controls_reach_the_scan(self):
+        settings.update(
+            cleanup_keep_paths=["/tmp/appector-kept"],
+            cleanup_min_age_hours=24,
+        )
+        with self._scan_finds([]) as find, patch.object(
+            self.window, "show_message"
+        ):
+            self.controller.on_app_leftovers_clicked()
+            self.assertTrue(_wait_until(lambda: find.called), "no scan")
+
+        self.assertEqual(
+            find.call_args.kwargs["keep"], ("/tmp/appector-kept",)
+        )
+        self.assertEqual(find.call_args.kwargs["min_age_hours"], 24)
 
 
 if __name__ == "__main__":

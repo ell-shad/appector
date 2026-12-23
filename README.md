@@ -40,6 +40,10 @@ Flatpak, AppImage, and detected manual installs; install local `.deb`,
   through the privileged helper against a built-in rule, with no custom
   paths or scripts. Age threshold and keep list live in **Settings… →
   Cleanup**.
+- Remove folders left behind by applications you uninstalled
+  (**Tools → Clean up app leftovers…**): offered only when the system's
+  own records prove the app is gone, with exact paths and sizes, your
+  keep list and age threshold, and a re-check right before deletion.
 - Filter the app list by scope: all items, applications only, or system items only.
 
 ## Architecture
@@ -287,7 +291,7 @@ blocks a purge whose simulation touches packages beyond the selection, and
 only covers dpkg-registered conffiles: maintainer `postrm` scripts can delete
 additional files, which is why the simulation is the authoritative preview.
 
-### Cleaning files and the APT cache
+### Cleaning files, caches and app leftovers
 
 **Tools → Clean up files…** offers built-in cleaners in two groups.
 
@@ -313,6 +317,25 @@ running; afterwards Appector and APT show no available updates until the
 package lists are updated again (**Tools → Refresh package sources…**).
 Packages themselves are never removed by these cleaners — use autoremove
 for orphaned dependencies.
+
+**Your uninstalled apps' leftovers** (**Tools → Clean up app leftovers…**)
+are found in-process, without administrator rights: this touches only your
+own folders. A folder is offered only when the system's own records prove
+its application is gone, matched by **exact name** — a Debian package
+sitting in dpkg's *removed* state, a Flatpak app id no longer registered
+with `flatpak list`, or a Snap name no longer registered with `snap list`.
+Names that only a repository knows are deliberately not evidence: on a
+real machine such a rule offered the live data of a running daemon and of
+an office suite installed by other means, so those folders are refused
+today as well, and an installed suite that owns a folder's name (a
+`libreoffice` folder next to `libreoffice-core`) protects it. The dialog
+lists every folder with its exact path and measured size, applies your
+keep list and minimum age before anything is shown, and the check runs
+again right before deletion in case the application came back meanwhile.
+Deleting removes the files and then — once nothing else is left — the
+emptied folder itself, including links and empty folders inside it; that
+is the one place Appector removes a directory root, because the
+application that expected it is gone.
 
 ### Inventory backup and restore
 

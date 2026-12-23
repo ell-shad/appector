@@ -22,7 +22,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, GLib, Gtk
 
 from ..._proc import _log_action
-from ... import cleanup, cleanup_rules, settings
+from ... import app_leftovers, cleanup, cleanup_rules, settings
 from ...actions import (
     app_key,
     execute_apt_autoremove,
@@ -57,6 +57,7 @@ from ...result import describe_exit
 from ...scanners import scan_leftover_configs
 from ..confirm_dialog import ConfirmPlanDialog
 from ..dialogs import confirm_flow
+from ..leftover_selection import LeftoverSelection
 from ..progress_dialog import TaskProgressDialog
 from ..tasks import CancelToken, run_async
 
@@ -1004,6 +1005,257 @@ class MaintenanceController:
             f"{cleanup.format_bytes(deleted.bytes)}.",
             Gtk.MessageType.INFO,
         )
+        return False
+
+    # ------------------------------------------------------------
+    # Leftover files of uninstalled applications (§13.6)
+    # ------------------------------------------------------------
+
+    def on_app_leftovers_clicked(self, button=None):
+        """Find the folders uninstalled applications left behind.
+
+        The scan runs in one worker; the picker and the confirmation
+        follow on the main loop. Everything stays in-process — these are
+        this user's own folders, so there is no helper and no polkit —
+        and the Settings controls apply before anything is offered.
+        """
+        flow = self.window.begin_flow("app leftovers")
+        if flow is None:
+            return
+        dialog = TaskProgressDialog(
+            self.window, "Looking for leftover files"
+        )
+        self.window.coordinator.attach_dialog(dialog)
+        dialog.present(self.window)
+        dialog.set_status(
+            "Checking for folders left by applications that are no "
+            "longer installed…"
+        )
+        values = settings.current()
+        keep = tuple(values["cleanup_keep_paths"])
+        min_age_hours = values["cleanup_min_age_hours"]
+        run_async(
+            lambda: self._app_leftover_scan_worker(
+                flow, dialog, keep, min_age_hours
+            ),
+            on_error=lambda error: self.window._worker_failed(
+                "leftover file check", error
+            ),
+            name="app-leftover-scan",
+        )
+
+    def _app_leftover_scan_worker(self, flow, dialog, keep, min_age_hours):
+        try:
+            leftovers, warnings = app_leftovers.find_leftovers(
+                keep=keep, min_age_hours=min_age_hours
+            )
+        except OSError as error:
+            # ASYNC-1: the scan's failures arrive as curated sentences;
+            # the dialog is already gone, so they ride along as notes.
+            leftovers, warnings = [], [str(error)]
+        GLib.idle_add(
+            self._on_app_leftover_scan_finished,
+            flow,
+            dialog,
+            leftovers,
+            warnings,
+            keep,
+            min_age_hours,
+        )
+
+    def _on_app_leftover_scan_finished(
+        self, flow, dialog, leftovers, warnings, keep, min_age_hours
+    ):
+        # The measuring dialog is done; the flow waits for consent, so
+        # the gate stays closed (release=False).
+        self.window._close_flow_dialog(dialog, "ok", release=False)
+
+        if not leftovers:
+            body = (
+                "No folders left by uninstalled applications were found."
+            )
+            if warnings:
+                body += "\n\n" + "\n".join(warnings)
+            self.window.show_message(
+                "No leftover files",
+                body,
+                Gtk.MessageType.WARNING
+                if warnings
+                else Gtk.MessageType.INFO,
+            )
+            self.window._finish_flow(flow, "ok")
+            self.window._release_flow(flow)
+            return False
+
+        notes = [
+            "A folder is offered only when the system's own records "
+            "show its application is gone: a removed package with the "
+            "exact same name, or an uninstalled Flatpak or Snap app.",
+            "Removal is permanent: these files are not moved to the "
+            "Trash and cannot be undone.",
+            "Only files inside the selected folders are removed; each "
+            "folder itself goes once it is empty.",
+            "Folders in your Settings keep list are never offered, and "
+            "the minimum file age applies.",
+        ]
+
+        selection = LeftoverSelection(leftovers)
+        plan = ConfirmPlanDialog(
+            self.window,
+            f"Remove leftover files from {len(leftovers)} app(s)?",
+            heading=(
+                "These folders belong to applications that are no "
+                "longer installed. Nothing has been deleted yet — "
+                "select the folders to remove."
+            ),
+            warnings=warnings or None,
+            notes=notes,
+            extra_widget=selection,
+            confirm_label="Remove",
+            destructive=True,
+            on_confirm=None,
+        )
+
+        def space_estimate():
+            total = sum(item.bytes for item in selection.selected())
+            return (
+                "Estimated space to be freed: "
+                f"{cleanup.format_bytes(total)}"
+            )
+
+        plan.set_disk_estimate(space_estimate())
+
+        def on_selection_changed():
+            plan.set_disk_estimate(space_estimate())
+            plan.set_blocked(
+                None
+                if selection.selected()
+                else "Select at least one folder."
+            )
+
+        selection.on_changed = on_selection_changed
+
+        on_confirm, connect_closed = confirm_flow(
+            self.window,
+            flow,
+            on_confirmed=lambda: self._start_app_leftover_removal(
+                flow, selection, keep, min_age_hours
+            ),
+        )
+        plan._on_confirm = on_confirm
+        connect_closed(plan)
+        plan.present(self.window)
+        return False
+
+    def _start_app_leftover_removal(
+        self, flow, selection, keep, min_age_hours
+    ):
+        """Consent given: delete the selected folders off the main loop."""
+        selected = selection.selected()
+        if not selected:
+            # The confirm button is blocked with nothing checked, so
+            # this only guards a defensive call: a consent that already
+            # happened must never leave the flow waiting for another.
+            self.window._finish_flow(flow, "cancelled")
+            self.window._release_flow(flow)
+            return
+        flow.start_running()
+        dialog = TaskProgressDialog(
+            self.window, "Removing leftover files"
+        )
+        self.window.coordinator.attach_dialog(dialog)
+        dialog.connect(
+            "closed", lambda *_args: self.window._release_flow(flow)
+        )
+        dialog.present(self.window)
+        dialog.set_status("Removing leftover files…")
+        run_async(
+            lambda: self._app_leftover_remove_worker(
+                flow, dialog, selected, keep, min_age_hours
+            ),
+            on_error=lambda error: self.window._worker_failed(
+                "leftover file removal", error
+            ),
+            name="app-leftover-remove",
+        )
+
+    def _app_leftover_remove_worker(
+        self, flow, dialog, selected, keep, min_age_hours
+    ):
+        # Re-verify right before deleting: the confirmation can sit open
+        # while the system changes around it (a terminal running
+        # apt install is enough), and a folder whose application came
+        # back must survive.
+        still_left, warnings = app_leftovers.reverify(selected)
+        results = []
+        for leftover in still_left:
+            ok, count, size, message = app_leftovers.clean(
+                leftover, keep=keep, min_age_hours=min_age_hours
+            )
+            results.append((leftover, ok, count, size, message))
+        GLib.idle_add(
+            self._on_app_leftover_remove_finished,
+            flow,
+            dialog,
+            results,
+            warnings,
+        )
+
+    def _on_app_leftover_remove_finished(
+        self, flow, dialog, results, warnings
+    ):
+        ok_results = [result for result in results if result[1]]
+        failed = [result for result in results if not result[1]]
+        files = sum(result[2] for result in ok_results)
+        freed = sum(result[3] for result in ok_results)
+        folders = len(ok_results)
+        # Caveats (a capped pass, unreadable entries) and re-verify skips
+        # belong with the result either way.
+        notes = warnings + [
+            result[4] for result in ok_results if result[4]
+        ]
+
+        _log_action(
+            f"CLEAN_APP_LEFTOVERS ok={not failed} folders={folders} "
+            f"files={files} bytes={freed} "
+            f"message={('; '.join(notes) or '-')[:200]}"
+        )
+
+        if failed:
+            # Kept open for review; the "closed" handler releases the
+            # gate. The folders that *were* cleaned are reported in the
+            # same sentence — a partial clean is not a silent one.
+            self.window._finish_flow(flow, "failed")
+            if ok_results:
+                detail = (
+                    f"Removed {files} file(s) from {folders} folder(s), "
+                    "but some folders could not be cleaned:"
+                )
+            else:
+                detail = "Some folders could not be cleaned:"
+            detail += "\n" + "\n".join(
+                f"{result[0].path}: {result[4]}" for result in failed
+            )
+            if notes:
+                detail += "\n\n" + "\n".join(notes)
+            dialog.finish_failure(detail)
+            return False
+
+        self.window._close_flow_dialog(dialog, "ok", flow=flow)
+        if folders:
+            title = "Leftover files removed"
+            body = (
+                f"Removed {files} file(s), "
+                f"{cleanup.format_bytes(freed)} from {folders} folder(s)."
+            )
+        else:
+            # Everything was skipped by the re-verify; the warnings say
+            # why, so nothing was deleted and nothing went wrong.
+            title = "Nothing to remove"
+            body = "Nothing was removed."
+        if notes:
+            body += "\n\n" + "\n".join(notes)
+        self.window.show_message(title, body, Gtk.MessageType.INFO)
         return False
 
     def _start_system_cleanup(self, rule):
