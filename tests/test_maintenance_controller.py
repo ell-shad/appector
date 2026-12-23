@@ -15,9 +15,12 @@ import tempfile
 import time
 import unittest
 import uuid
+from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from appector import cleanup_rules, settings
 from appector.actions import app_key
 from appector.models import AppEntry
 from appector.result import apt_lock_busy_message
@@ -706,6 +709,177 @@ class Phase6ActionGuiTests(MainWindowHarness):
 
         dialog.finish_results.assert_called_once_with("APT repository enabled.")
         self.window._release_flow(flow)
+
+
+class UserCleanupFlowTests(MainWindowHarness):
+    """Roadmap §13.5: user-scoped cleaners run in-process, no helper.
+
+    The chooser offers catalogue rules (never paths), the preview runs
+    against this user's own trash under a temp ``XDG_DATA_HOME``, and
+    consent — plus the keep list from Settings — decides what is
+    actually deleted.
+    """
+
+    def setUp(self):
+        super().setUp()
+        data_home = tempfile.TemporaryDirectory()
+        self.addCleanup(data_home.cleanup)
+        self.data_home = data_home.name
+        env_patcher = patch.dict(
+            os.environ, {"XDG_DATA_HOME": self.data_home}
+        )
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        # The state home changed under the settings cache: reload it.
+        settings.reset()
+        self.addCleanup(settings.reset)
+
+    def _trash_file(self, name):
+        files = Path(self.data_home) / "Trash" / "files"
+        files.mkdir(parents=True, exist_ok=True)
+        path = files / name
+        path.write_text("x" * 10, encoding="utf-8")
+        info = Path(self.data_home) / "Trash" / "info"
+        info.mkdir(parents=True, exist_ok=True)
+        (info / f"{name}.trashinfo").write_text(
+            "[Trash Info]\nPath=/somewhere\n", encoding="utf-8"
+        )
+        return path
+
+    @staticmethod
+    def _chooser_ids():
+        """Patch the alert so the chooser's responses can be inspected."""
+        return patch.object(maintenance, "Adw")
+
+    def test_the_chooser_offers_user_rules_even_without_apt(self):
+        with self._chooser_ids() as adw, patch.object(
+            maintenance.shutil, "which", return_value=None
+        ):
+            alert = adw.AlertDialog.new.return_value
+            self.controller.on_package_cleanup_clicked()
+
+        ids = [call.args[0] for call in alert.add_response.call_args_list]
+        self.assertIn("user-trash", ids)
+        self.assertIn("thumbnails", ids)
+        self.assertNotIn("apt-cache", ids, "no APT rules without apt-get")
+        # The safe answer still owns the keyboard default.
+        alert.set_default_response.assert_called_once_with("cancel")
+
+    def test_the_chooser_offers_system_rules_when_apt_exists(self):
+        with self._chooser_ids() as adw, patch.object(
+            maintenance.shutil, "which", return_value="/usr/bin/apt-get"
+        ):
+            alert = adw.AlertDialog.new.return_value
+            self.controller.on_package_cleanup_clicked()
+
+        ids = [call.args[0] for call in alert.add_response.call_args_list]
+        self.assertIn("apt-cache", ids)
+        self.assertIn("user-trash", ids)
+
+    def test_an_unknown_response_never_starts_a_cleaner(self):
+        flow_patcher = patch.object(self.window, "begin_flow")
+        with flow_patcher as begin:
+            self.controller._on_package_cleanup_chosen(None, "cancel")
+            self.controller._on_package_cleanup_chosen(None, "../../etc")
+        begin.assert_not_called()
+
+    def test_user_cleanup_previews_confirms_and_deletes(self):
+        victim = self._trash_file("old.txt")
+
+        with patch.object(
+            self.window, "_show_confirm_dialog"
+        ) as confirm, patch.object(self.window, "show_message") as message:
+            self.controller._on_package_cleanup_chosen(None, "user-trash")
+            self.assertTrue(
+                _wait_until(lambda: confirm.called), "no consent dialog"
+            )
+            title, body, label = confirm.call_args.args[:3]
+            self.assertEqual(title, "Clean Trash?")
+            self.assertEqual(label, "Clean")
+            self.assertIn("file(s)", body)
+            confirm.call_args.args[3]()  # accept
+
+            self.assertTrue(
+                _wait_until(lambda: message.called), "no result shown"
+            )
+
+        self.assertFalse(victim.exists(), "the trashed file must be gone")
+        self.assertEqual(message.call_args.args[0], "Cleanup finished")
+        self.assertEqual(
+            self.async_mock.call_args.kwargs.get("name"), "cleanup"
+        )
+        self.assertFalse(self.window.coordinator.busy)
+
+    def test_declining_the_cleanup_deletes_nothing_and_frees_the_gate(self):
+        victim = self._trash_file("keep.txt")
+
+        with patch.object(
+            self.window, "_show_confirm_dialog"
+        ) as confirm:
+            self.controller._on_package_cleanup_chosen(None, "user-trash")
+            self.assertTrue(
+                _wait_until(lambda: confirm.called), "no consent dialog"
+            )
+            confirm.call_args.kwargs["on_decline"]()
+
+        self.assertTrue(victim.exists(), "declining must delete nothing")
+        self.assertFalse(self.window.coordinator.busy)
+
+    def test_the_keep_list_from_settings_survives_the_cleanup(self):
+        protected = self._trash_file("protected.txt")
+        doomed = self._trash_file("doomed.txt")
+        settings.update(cleanup_keep_paths=[str(protected)])
+
+        with patch.object(
+            self.window, "_show_confirm_dialog"
+        ) as confirm, patch.object(self.window, "show_message") as message:
+            self.controller._on_package_cleanup_chosen(None, "user-trash")
+            self.assertTrue(
+                _wait_until(lambda: confirm.called), "no consent dialog"
+            )
+            # The keep list is announced before consent, not sprung after.
+            self.assertIn(str(protected), confirm.call_args.args[1])
+            confirm.call_args.args[3]()
+
+            self.assertTrue(
+                _wait_until(lambda: message.called), "no result shown"
+            )
+
+        self.assertTrue(protected.exists(), "the keep list must hold")
+        self.assertFalse(doomed.exists(), "everything else is removable")
+
+    def test_a_capped_preview_refuses_instead_of_half_deleting(self):
+        first = self._trash_file("one.txt")
+        second = self._trash_file("two.txt")
+        rule = replace(
+            cleanup_rules.RULES["user-trash"],
+            title="Trash",
+            max_files=1,
+        )
+
+        with patch.object(self.window, "show_message") as message:
+            self.controller._start_user_cleanup(rule)
+
+            self.assertTrue(
+                _wait_until(lambda: message.called), "no result shown"
+            )
+
+        title, text = message.call_args.args[0], message.call_args.args[1]
+        self.assertEqual(title, "Too many files to clean")
+        self.assertIn("Nothing was deleted", text)
+        self.assertTrue(first.exists() and second.exists())
+        self.assertFalse(self.window.coordinator.busy)
+
+    def test_an_empty_trash_reports_nothing_to_do(self):
+        with patch.object(self.window, "show_message") as message:
+            self.controller._on_package_cleanup_chosen(None, "user-trash")
+
+            self.assertTrue(
+                _wait_until(lambda: message.called), "no result shown"
+            )
+
+        self.assertEqual(message.call_args.args[0], "Nothing to clean up")
+        self.assertFalse(self.window.coordinator.busy)
 
 
 if __name__ == "__main__":

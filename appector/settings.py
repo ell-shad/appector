@@ -83,6 +83,12 @@ DEFAULTS = {
     "auto_backup_keep": 10,  # how many scheduled backups to retain
     "auto_backup_dir": "",  # destination directory; empty = state_dir/auto-backups
     "last_auto_backup": 0.0,  # unix timestamp of last scheduled backup
+    # Cleanup preferences (roadmap §13.3/§13.5): the keep list is only
+    # ever *read* by user-scoped cleaners — it can only narrow what a rule
+    # deletes, never widen it — and system rules never see it at all,
+    # because the root helper accepts a rule id and no path.
+    "cleanup_keep_paths": [],  # absolute paths user rules must preserve
+    "cleanup_min_age_hours": 0,  # 0 = each rule's own age cutoff
 }
 
 # The subset a backup may carry and a restore may write back (roadmap
@@ -109,6 +115,21 @@ def _is_interval(value):
 
 def _is_timestamp(value):
     return type(value) in (int, float) and value >= 0
+
+
+def _is_keep_paths(value):
+    """An absolute-path keep list: bounded, every entry an absolute path."""
+    if type(value) is not list or len(value) > 256:
+        return False
+    return all(
+        type(item) is str and item.startswith("/") and len(item) <= 4096
+        for item in value
+    )
+
+
+def _is_age_hours(value):
+    """A whole-hour age threshold: 0 means each rule's own cutoff."""
+    return type(value) is int and 0 <= value <= 10 * 365 * 24
 
 
 def _is_update_cache(value):
@@ -187,6 +208,10 @@ _VALIDATORS = {
     "auto_backup_keep": _is_count,
     "auto_backup_dir": _is_optional_text,
     "last_auto_backup": _is_timestamp,
+    # Cleanup preferences: a keep list of absolute paths (it only ever
+    # narrows a rule) and an age threshold in whole hours.
+    "cleanup_keep_paths": _is_keep_paths,
+    "cleanup_min_age_hours": _is_age_hours,
 }
 
 

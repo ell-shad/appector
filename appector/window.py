@@ -255,7 +255,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         tools_menu = Gio.Menu()
         tools_menu.append("Refresh package sources…", "win.refresh-apt-lists")
-        tools_menu.append("Clean package cache…", "win.clean-package-cache")
+        tools_menu.append("Clean up files…", "win.clean-package-cache")
         tools_menu.append("Enable APT repository…", "win.enable-apt-repo")
         tools_menu.append("Activity Log", "win.show-log")
         tools_menu.append("Keyboard Shortcuts", "win.shortcuts")
@@ -784,7 +784,7 @@ class MainWindow(Adw.ApplicationWindow):
         return self.maintenance.on_cleanup_residuals_clicked(button)
 
     def on_package_cleanup_clicked(self, button=None):
-        """Roadmap §13.4: the built-in package cleaners live in the controller."""
+        """Roadmap §13.4/§13.5: the built-in cleaners live in the controller."""
         return self.maintenance.on_package_cleanup_clicked(button)
 
     def on_view_mode_toggled(self, button, mode):

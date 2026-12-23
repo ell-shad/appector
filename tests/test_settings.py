@@ -255,6 +255,27 @@ class SettingsStoreTests(unittest.TestCase):
         self.assertEqual(on_disk, settings.DEFAULTS)
         self.assertNotIn("unexpected", on_disk)
 
+    def test_invalid_cleanup_values_fall_back_one_key_at_a_time(self):
+        # A relative path in the keep list and a bogus age must not
+        # poison the file: each key falls back on its own.
+        self._write(
+            {
+                "schema": 1,
+                "cleanup_keep_paths": ["relative/path", "/abs/ok"],
+                "cleanup_min_age_hours": -3,
+                "auto_check_opt_in_shown": True,
+            }
+        )
+
+        loaded = settings.load()
+
+        # The whole list is rejected when any entry is invalid: a
+        # partially-applied keep list would silently unprotected paths
+        # the user meant to save.
+        self.assertEqual(loaded["cleanup_keep_paths"], [])
+        self.assertEqual(loaded["cleanup_min_age_hours"], 0)
+        self.assertTrue(loaded["auto_check_opt_in_shown"])
+
     def test_update_persists_and_returns_the_shared_store(self):
         store = settings.update(auto_check_app_updates=True)
 
@@ -419,6 +440,52 @@ class SettingsDialogTests(unittest.TestCase):
         self.assertEqual(
             [hours for _label, hours in INTERVAL_CHOICES], [24, 168]
         )
+
+    def test_the_cleanup_rows_start_from_the_defaults(self):
+        dialog = self._dialog()
+
+        # Roadmap §13.5: rule's own age cutoff, empty keep list.
+        self.assertEqual(dialog.cleanup_age_row.get_selected(), 0)
+        self.assertEqual(dialog.cleanup_keep_row.get_text(), "")
+        self.on_change.assert_not_called()
+
+    def test_the_cleanup_age_combo_persists_and_can_only_tighten(self):
+        dialog = self._dialog()
+
+        dialog.cleanup_age_row.set_selected(2)  # 1 week
+
+        self.assertEqual(settings.current()["cleanup_min_age_hours"], 168)
+        self.assertEqual(self._on_disk()["cleanup_min_age_hours"], 168)
+        self.on_change.assert_called_once()
+
+        dialog.cleanup_age_row.set_selected(0)  # back to the rule default
+        self.assertEqual(settings.current()["cleanup_min_age_hours"], 0)
+
+    def test_the_keep_list_drops_relative_and_duplicate_entries(self):
+        dialog = self._dialog()
+
+        dialog.cleanup_keep_row.set_text(
+            "/home/me/keep, relative/path, /home/me/keep, /var/data"
+        )
+        dialog.cleanup_keep_row.emit("apply")
+
+        stored = settings.current()["cleanup_keep_paths"]
+        self.assertEqual(stored, ["/home/me/keep", "/var/data"])
+        # The row is rewritten with what was stored, so the text never
+        # promises protection the settings file does not carry.
+        self.assertEqual(
+            dialog.cleanup_keep_row.get_text(), "/home/me/keep, /var/data"
+        )
+        self.on_change.assert_called_once()
+
+    def test_an_empty_keep_list_is_valid(self):
+        dialog = self._dialog()
+
+        dialog.cleanup_keep_row.set_text("  ")
+        dialog.cleanup_keep_row.emit("apply")
+
+        self.assertEqual(settings.current()["cleanup_keep_paths"], [])
+        self.on_change.assert_called_once()
 
 
 @unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")

@@ -22,7 +22,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, GLib, Gtk
 
 from ..._proc import _log_action
-from ... import cleanup, cleanup_rules
+from ... import cleanup, cleanup_rules, settings
 from ...actions import (
     app_key,
     execute_apt_autoremove,
@@ -752,17 +752,27 @@ class MaintenanceController:
         return False
 
     # ------------------------------------------------------------
-    # Package cache / list cleanup (roadmap §13.4)
+    # File cleanup: user trash/temp/caches and APT (roadmap §13.4/§13.5)
     # ------------------------------------------------------------
 
     def on_package_cleanup_clicked(self, button=None):
-        """Offer the built-in system cleaners, then preview the chosen one.
+        """Offer the built-in cleaners, then preview the chosen one.
 
         The chooser names rules from the compiled catalogue: the user
         picks a rule id, never a path, and every later step — measure,
-        confirm, execute — works from that same rule object.
+        confirm, execute — works from that same rule object. User-scoped
+        rules run in-process against this user's files; system rules are
+        handed to the privileged helper, which re-measures root-side
+        before it deletes anything.
         """
-        if not shutil.which("apt-get"):
+        user_rules = cleanup_rules.rules_for_scope(cleanup_rules.SCOPE_USER)
+        system_rules = (
+            cleanup_rules.rules_for_scope(cleanup_rules.SCOPE_SYSTEM)
+            if shutil.which("apt-get")
+            else []
+        )
+        rules = user_rules + system_rules
+        if not rules:
             self.window.show_message(
                 "APT not available",
                 "The apt-get command was not found on this system.",
@@ -770,15 +780,25 @@ class MaintenanceController:
             )
             return
 
-        rules = cleanup_rules.rules_for_scope(cleanup_rules.SCOPE_SYSTEM)
-        if not rules:
-            return
-
+        sections = []
+        if user_rules:
+            sections.append(
+                "Your files\n"
+                + "\n\n".join(
+                    f"{rule.title} — {rule.summary}" for rule in user_rules
+                )
+            )
+        if system_rules:
+            sections.append(
+                "System (administrator)\n"
+                + "\n\n".join(
+                    f"{rule.title} — {rule.summary}" for rule in system_rules
+                )
+            )
         alert = Adw.AlertDialog.new(
-            "Clean package cache",
+            "Clean up files",
             "Each option shows what it would remove before anything is "
-            "deleted.\n\n"
-            + "\n\n".join(f"{rule.title}\n{rule.summary}" for rule in rules),
+            "deleted.\n\n" + "\n\n".join(sections),
         )
         for rule in rules:
             alert.add_response(rule.rule_id, rule.title)
@@ -795,7 +815,199 @@ class MaintenanceController:
         if rule is None:
             return  # "cancel" — or anything that is not a catalogue rule
 
-        flow = self.window.begin_flow("package cleanup")
+        if rule.scope == cleanup_rules.SCOPE_USER:
+            self._start_user_cleanup(rule)
+        else:
+            self._start_system_cleanup(rule)
+
+    def _start_user_cleanup(self, rule):
+        """Preview and delete a user-scoped rule in-process (§13.5).
+
+        No helper and no polkit: the walk only ever touches this user's
+        files, so the gate, the confirmation and the keep list from
+        Settings are the whole safety story.
+        """
+        values = settings.current()
+        effective = cleanup.apply_overrides(
+            rule, min_age_hours=values["cleanup_min_age_hours"]
+        )
+        keep = tuple(values["cleanup_keep_paths"])
+
+        flow = self.window.begin_flow("cleanup")
+        if flow is None:
+            return
+
+        dialog = TaskProgressDialog(self.window, "Measuring reclaimable space")
+        self.window.coordinator.attach_dialog(dialog)
+        dialog.present(self.window)
+        dialog.set_status(f"Measuring {rule.title}…")
+
+        run_async(
+            lambda: self._user_cleanup_preview_worker(
+                flow, dialog, effective, keep
+            ),
+            on_error=lambda error: self.window._worker_failed(
+                "cleanup preview", error
+            ),
+            name="cleanup-preview",
+        )
+
+    def _user_cleanup_preview_worker(self, flow, dialog, rule, keep):
+        try:
+            preview = cleanup.preview_walk(rule, keep=keep)
+            error_message = ""
+        except OSError as error:
+            preview = None
+            error_message = str(error)
+
+        GLib.idle_add(
+            self._on_user_cleanup_preview_finished,
+            flow,
+            dialog,
+            rule,
+            keep,
+            preview,
+            error_message,
+        )
+
+    def _on_user_cleanup_preview_finished(
+        self, flow, dialog, rule, keep, preview, error_message
+    ):
+        if preview is None:
+            self.window._finish_flow(flow, "failed")
+            self.window._close_flow_dialog(dialog, "failed", flow=flow)
+            self.window.show_message(
+                "Cleanup check failed",
+                f"Could not measure {rule.title}: {error_message}",
+                Gtk.MessageType.ERROR,
+            )
+            return False
+
+        # The measuring dialog is done; the flow waits for consent, so
+        # the gate stays closed (release=False).
+        self.window._close_flow_dialog(dialog, "ok", release=False)
+
+        if preview.empty:
+            self.window.show_message(
+                "Nothing to clean up",
+                f"{rule.title} has nothing to remove right now.",
+                Gtk.MessageType.INFO,
+            )
+            self.window._finish_flow(flow, "ok")
+            self.window._release_flow(flow)
+            return False
+
+        if preview.capped:
+            # The delete pass refuses a capped preview too (nothing would
+            # be removed), so say that now instead of offering a
+            # confirmation that cannot do anything.
+            self.window.show_message(
+                "Too many files to clean",
+                f"{rule.title} holds more than the safety limit "
+                f"({rule.max_files} files). Nothing was deleted.",
+                Gtk.MessageType.WARNING,
+            )
+            self.window._finish_flow(flow, "cancelled")
+            self.window._release_flow(flow)
+            return False
+
+        lines = [preview.describe(), "", rule.summary]
+        if keep:
+            lines += ["", "Keep list: " + ", ".join(keep)]
+        message = "\n".join(lines)
+
+        def do_clean():
+            flow.start_running()
+            dialog = TaskProgressDialog(self.window, rule.title)
+            self.window.coordinator.attach_dialog(dialog)
+            dialog.connect(
+                "closed", lambda *_args: self.window._release_flow(flow)
+            )
+            dialog.present(self.window)
+            dialog.set_status(f"Cleaning {rule.title}…")
+            run_async(
+                lambda: self._user_cleanup_worker(
+                    flow, dialog, rule, keep
+                ),
+                on_error=lambda error: self.window._worker_failed(
+                    "cleanup", error
+                ),
+                name="cleanup",
+            )
+
+        def do_decline():
+            # Nothing has been modified: the flow ends right here.
+            self.window._finish_flow(flow, "cancelled")
+            self.window._release_flow(flow)
+
+        flow.ask_confirmation()
+        self.window._show_confirm_dialog(
+            f"Clean {rule.title}?",
+            message,
+            "Clean",
+            do_clean,
+            on_decline=do_decline,
+        )
+        return False
+
+    def _user_cleanup_worker(self, flow, dialog, rule, keep):
+        error_message = ""
+        try:
+            deleted = cleanup.delete_walk(rule, keep=keep)
+        except OSError as error:
+            deleted = None
+            error_message = str(error)
+
+        GLib.idle_add(
+            self._on_user_cleanup_finished,
+            flow,
+            dialog,
+            rule,
+            deleted,
+            error_message,
+        )
+
+    def _on_user_cleanup_finished(
+        self, flow, dialog, rule, deleted, error_message
+    ):
+        if deleted is None:
+            success = False
+            detail = error_message
+        else:
+            # A capped delete pass removes nothing, so it is a refusal,
+            # not a partial success.
+            success = not deleted.capped or deleted.files > 0
+            detail = (
+                "The safety cap was reached mid-delete; "
+                f"{deleted.files} file(s) were removed."
+            )
+        self.window._finish_flow(flow, "ok" if success else "failed")
+        _log_action(
+            f"CLEAN_USER rule={rule.rule_id} ok={success} "
+            f"files={deleted.files if deleted else 0} "
+            f"bytes={deleted.bytes if deleted else 0} "
+            f"message={(detail if not success else error_message)[:200]}"
+        )
+        if dialog is None:
+            self.window._release_flow(flow)
+            return False
+
+        if not success:
+            # Kept open for review; the "closed" handler releases the gate.
+            dialog.finish_failure(f"{rule.title} failed:\n{detail}")
+            return False
+
+        self.window._close_flow_dialog(dialog, "ok", flow=flow)
+        self.window.show_message(
+            "Cleanup finished",
+            f"Removed {deleted.files} file(s), "
+            f"{cleanup.format_bytes(deleted.bytes)}.",
+            Gtk.MessageType.INFO,
+        )
+        return False
+
+    def _start_system_cleanup(self, rule):
+        flow = self.window.begin_flow("cleanup")
         if flow is None:
             return
 

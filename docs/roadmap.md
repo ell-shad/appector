@@ -376,9 +376,9 @@ Status: **in progress** (December 2026). This section adds the disk/app-cleanup
 work derived from a review of BleachBit, plus two reported defects. It does
 not replace the phases above; it extends the existing architecture.
 Fixes F-1 (§13.8) and F-2 (§13.9) are **implemented and tested**; phase 0
-(§13.3) and the APT half of phase 1 (§13.4) are **implemented and tested**;
-Snap disabled revisions, phases 2–3 and phase 4 remain to be built, in the
-order given in §13.10.
+(§13.3), the APT half of phase 1 (§13.4) and phase 2 (§13.5) are
+**implemented and tested**; Snap disabled revisions, phase 3 and phase 4
+remain to be built, in the order given in §13.10.
 
 ### 13.1 Scope and sources
 
@@ -532,6 +532,18 @@ Do **not** automatically remove heuristic “unavailable/orphaned” packages;
 report them only.
 
 ### 13.5 Phase 2 — user-scoped trash, temp, and caches
+
+**Status: implemented** (December 2026), as user-scoped catalogue rules
+(`user-trash`, `user-tmp`, `thumbnails`) run in-process by **Tools →
+Clean up files…** — no helper and no polkit, because the walk only ever
+touches the invoking user's files. Settings… → Cleanup adds
+`cleanup_min_age_hours` (an age threshold that can only tighten a rule's
+own cutoff) and `cleanup_keep_paths` (absolute paths the user rules must
+preserve; system rules never see it). The confirm dialog repeats the keep
+list, a capped preview refuses instead of half-deleting, and deletion
+goes through the phase-0 walker (owner/age/kind filters, identity
+re-check, roots preserved). Tests: `tests/test_maintenance_controller.py`
+(`UserCleanupFlowTests`) and `tests/test_settings.py`.
 
 - **Trash cleaner:** home trash first; per-mount and Snap trash only with
   explicit ownership and same-device checks. Support an age threshold and
@@ -715,8 +727,9 @@ Appector's app list.
 3. ~~**Phase 0 cleanup foundation**~~ **done** — walker, catalogue, keep list,
    plan binding, tests.
 4. **Phase 1**: APT `clean`/`autoclean`/lists **done**; Snap disabled
-   revisions deferred (no supported command). Then **Phase 2 user
-   trash/temp/caches**, then **Phase 3 app remnants**.
+   revisions deferred (no supported command). **Phase 2 user
+   trash/temp/caches done** — in-process walker, Settings age threshold
+   and keep list. Then **Phase 3 app remnants**.
 5. Phase 4 items remain deferred unless a concrete need appears.
 
 Done means: FreeOffice-class `.deb` apps are listed; a normal startup checks

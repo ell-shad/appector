@@ -33,10 +33,13 @@ Flatpak, AppImage, and detected manual installs; install local `.deb`,
 - Create a portable backup (app inventory, settings, staged marks, and
   Flatpak/Snap application data) and restore it on this or another machine.
 - (EXPERIMENTAL)Remove APT, Flatpak residuals.
-- Clean the APT package cache, obsolete cached package versions and the
-  cached package lists (**Tools → Clean package cache…**): each option is
-  measured first, confirmed, and executed through the privileged helper
-  against a built-in rule — no custom paths or scripts.
+- Clean your Trash, your stale `/tmp`/`/var/tmp` files and the thumbnail
+  cache, plus the APT package cache, obsolete cached package versions and
+  the cached package lists (**Tools → Clean up files…**): each option is
+  measured first, confirmed, and — for the system rules — executed
+  through the privileged helper against a built-in rule, with no custom
+  paths or scripts. Age threshold and keep list live in **Settings… →
+  Cleanup**.
 - Filter the app list by scope: all items, applications only, or system items only.
 
 ## Architecture
@@ -284,24 +287,32 @@ blocks a purge whose simulation touches packages beyond the selection, and
 only covers dpkg-registered conffiles: maintainer `postrm` scripts can delete
 additional files, which is why the simulation is the authoritative preview.
 
-### Cleaning the APT cache and lists
+### Cleaning files and the APT cache
 
-**Tools → Clean package cache…** offers three built-in cleaners: the
-downloaded `.deb` files under `/var/cache/apt/archives` (**APT package
-cache**), only the cached versions no source offers anymore (**Obsolete
-APT package versions**), and the cached package lists under
-`/var/lib/apt/lists` (**APT package lists**).
+**Tools → Clean up files…** offers built-in cleaners in two groups.
 
-Each option measures what it would remove and shows that number before
-anything is deleted, then asks for confirmation and polkit
-authorization. The rules live in the program itself: the request sent to
-the root helper names a rule, never a path, a command or an age, and the
-helper re-measures the target and refuses to run if it grew past the
-previewed amounts. Cleaning the lists holds APT's locks while it works
-and refuses if a transaction is running; afterwards Appector and APT
-show no available updates until the package lists are updated again
-(**Tools → Refresh package sources…**). Packages themselves are never
-removed by these cleaners — use autoremove for orphaned dependencies.
+**Your files** (no administrator rights needed): your **Trash**, your own
+stale files in `/tmp` and `/var/tmp` (six hours old or more, never
+directories, sockets or other users' files), and the **Thumbnail cache**.
+Each measures what it would remove and shows that number before anything
+is deleted, then asks for confirmation. **Settings… → Cleanup** tightens
+the age threshold (only ever to delete less) and holds a keep list of
+absolute paths the cleaners must preserve; the confirm dialog repeats the
+keep list so you see what is protected.
+
+**System (administrator)**: the downloaded `.deb` files under
+`/var/cache/apt/archives` (**APT package cache**), only the cached
+versions no source offers anymore (**Obsolete APT package versions**),
+and the cached package lists under `/var/lib/apt/lists` (**APT package
+lists**). These ask for polkit authorization. The rules live in the
+program itself: the request sent to the root helper names a rule, never
+a path, a command or an age, and the helper re-measures the target and
+refuses to run if it grew past the previewed amounts. Cleaning the lists
+holds APT's locks while it works and refuses if a transaction is
+running; afterwards Appector and APT show no available updates until the
+package lists are updated again (**Tools → Refresh package sources…**).
+Packages themselves are never removed by these cleaners — use autoremove
+for orphaned dependencies.
 
 ### Inventory backup and restore
 
