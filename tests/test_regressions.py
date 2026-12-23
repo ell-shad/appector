@@ -469,6 +469,119 @@ class F4AptStatusTests(unittest.TestCase):
         self.assertEqual(package_ids, {"vim:amd64"})
 
 
+class F2DebDiscoveryTests(unittest.TestCase):
+    """F-2: a package's broken first desktop file hid the whole .deb app."""
+
+    def test_scan_apt_falls_back_to_a_valid_owned_desktop_file(self):
+        """SoftMaker FreeOffice: one package, six files, three valid."""
+        import tempfile
+
+        package_id = "softmaker-freeoffice-2024"
+        valid_free = (
+            "[Desktop Entry]\nType=Application\n"
+            "Name=FreeOffice 2024 {app}\n"
+            "Exec=/usr/bin/{app}24free %F\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            desktop_dir = Path(temporary) / "applications"
+            desktop_dir.mkdir()
+
+            # Alphabetically first, and malformed: no [Desktop Entry] header.
+            (desktop_dir / "planmaker-2024.desktop").write_text(
+                "Version=1.0\nName=PlanMaker 2024\n"
+                "TryExec=/usr/bin/planmaker24\nExec=/usr/bin/planmaker24 %F\n",
+                encoding="utf-8",
+            )
+            (desktop_dir / "presentations-2024.desktop").write_text(
+                "Version=1.0\nName=Presentations 2024\n"
+                "TryExec=/usr/bin/presentations24\n"
+                "Exec=/usr/bin/presentations24 %F\n",
+                encoding="utf-8",
+            )
+            (desktop_dir / "textmaker-2024.desktop").write_text(
+                "\nVersion=1.0\nName=TextMaker 2024\n"
+                "TryExec=/usr/bin/textmaker24\nExec=/usr/bin/textmaker24 %F\n",
+                encoding="utf-8",
+            )
+
+            valid_files = {}
+            for app in ("planmaker", "presentations", "textmaker"):
+                path = desktop_dir / f"{app}-free24.desktop"
+                path.write_text(
+                    valid_free.format(app=app.title()), encoding="utf-8"
+                )
+                valid_files[str(path)] = package_id
+
+            dpkg_output = f"{package_id}\tii\t3714\n"
+            with (
+                patch(
+                    "appector.scanners._run_command_raw",
+                    return_value=(0, dpkg_output),
+                ),
+                patch.object(
+                    scanners,
+                    "get_package_owners",
+                    return_value=valid_files,
+                ),
+                patch.object(
+                    scanners, "_desktop_directories", lambda: [desktop_dir]
+                ),
+                patch.object(
+                    scanners, "get_apt_install_dates", return_value={}
+                ),
+                patch.object(
+                    scanners, "get_apt_source_map", return_value={}
+                ),
+            ):
+                apps = scanners.scan_apt()
+
+        matching = [app for app in apps if app.package_id == package_id]
+        self.assertEqual(len(matching), 1)
+        app = matching[0]
+        self.assertEqual(app.name, "FreeOffice 2024 Planmaker")
+        self.assertEqual(app.manager, "APT")
+        self.assertTrue(app.is_gui_app)
+        self.assertIn("planmaker-free24.desktop", app.details)
+        self.assertEqual(app.exec_name, "planmaker24free")
+
+    def test_scan_apt_does_not_mark_a_package_seen_for_an_invalid_entry(self):
+        """If the only owned file is unusable, the package is not listed."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as temporary:
+            desktop_dir = Path(temporary) / "applications"
+            desktop_dir.mkdir()
+            broken = desktop_dir / "broken.desktop"
+            broken.write_text(
+                "Version=1.0\nName=Broken\nExec=broken\n", encoding="utf-8"
+            )
+
+            dpkg_output = "brokenpkg\tii\t1.0\n"
+            with (
+                patch(
+                    "appector.scanners._run_command_raw",
+                    return_value=(0, dpkg_output),
+                ),
+                patch.object(
+                    scanners,
+                    "get_package_owners",
+                    return_value={str(broken): "brokenpkg"},
+                ),
+                patch.object(
+                    scanners, "_desktop_directories", lambda: [desktop_dir]
+                ),
+                patch.object(
+                    scanners, "get_apt_install_dates", return_value={}
+                ),
+                patch.object(
+                    scanners, "get_apt_source_map", return_value={}
+                ),
+            ):
+                apps = scanners.scan_apt()
+
+        self.assertEqual(apps, [])
+
+
 class F5HistoryLogParsingTests(unittest.TestCase):
     """F5: history.log "(1.0, automatic)" produced a bogus package token."""
 

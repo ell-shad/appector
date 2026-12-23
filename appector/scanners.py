@@ -886,22 +886,56 @@ def scan_apt() -> list[AppEntry]:
             if package_id in seen_packages:
                 continue
 
-            preferred = next(
-                (
-                    name for name in names
-                    if name.rsplit(".", 1)[0].lower()
-                    == _base_package_name(package_id).lower()
+            # A package may own several launchers, and some of them can be
+            # malformed (missing the [Desktop Entry] header, for example).
+            # Try every candidate rather than parsing only names[0]: one
+            # broken file must not hide the whole package — SoftMaker
+            # FreeOffice owns six desktop files, three valid and three
+            # header-less, and the old first-only choice dropped it.
+            base_name = _base_package_name(package_id).lower()
+            candidates = sorted(
+                names,
+                key=lambda value: (
+                    value.rsplit(".", 1)[0].lower() != base_name,
+                    value.lower(),
                 ),
-                names[0],
             )
-            path = directory / preferred
 
-            name, categories, no_display, hidden, icon, exec_line = (
-                parse_desktop_file(str(path))
-            )
-            if no_display or hidden or not name:
+            chosen = None
+            parsed = None
+            saw_hidden = False
+            malformed = False
+            for candidate in candidates:
+                path = directory / candidate
+                parsed = parse_desktop_file(str(path))
+                name, _categories, no_display, hidden, _icon, exec_line = parsed
+                if no_display or hidden:
+                    # Intentionally hidden launchers are normal, not a
+                    # discovery failure (NoDisplay helper entries, for
+                    # example): stay quiet about them.
+                    saw_hidden = True
+                    continue
+                if not name:
+                    malformed = True
+                    continue
+                # Prefer an entry that can actually launch, but accept a
+                # named entry without Exec to match the historical fallback
+                # to the package id in exec_name.
+                chosen = path
+                if exec_line:
+                    break
+            if chosen is None or parsed is None:
+                if malformed or not saw_hidden:
+                    logger.warning(
+                        "APT package %s owns desktop files but none is a "
+                        "usable launcher: %s",
+                        package_id,
+                        ", ".join(candidates),
+                    )
                 continue
 
+            path = chosen
+            name, categories, _no_display, _hidden, icon, exec_line = parsed
             seen_packages.add(package_id)
 
             exec_name = normalize_exec(exec_line) or package_id.lower()
