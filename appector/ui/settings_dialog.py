@@ -5,9 +5,9 @@ Every change is written straight through :mod:`appector.settings`, so the
 values are on disk before the dialog closes and the next scheduler run
 (phase 2) reads them back.
 
-Both toggles start **off** (roadmap §9.1): the dialog is where the user
-opts in, either from the one-time first-run prompt or later from the main
-menu. The rows are built from the current values *before* the change
+Both toggles start **on** (roadmap 13.8): the dialog is where the user
+opts *out*, either after the one-time first-run notice or later from the
+main menu. The rows are built from the current values *before* the change
 handlers are connected, so constructing the dialog never fires a spurious
 save.
 """
@@ -47,8 +47,9 @@ class SettingsDialog(Adw.Dialog):
         updates = Adw.PreferencesGroup()
         updates.set_title("Update checks")
         updates.set_description(
-            "Appector can look for updates in the background and show you "
-            "what is available. Both checks are off until you turn them on."
+            "Appector looks for updates in the background and shows you "
+            "what is available. Both checks are on by default; turn them "
+            "off here if you prefer to check manually."
         )
 
         self.app_updates_row = Adw.SwitchRow()

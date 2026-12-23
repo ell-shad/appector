@@ -2,8 +2,8 @@
 
 Wires the engine that already exists — ``check_available_updates(
 interactive=False)`` never asks polkit, so a background run can never pop
-an authentication prompt — to a scheduler that respects the opt-in
-toggles from the settings store:
+an authentication prompt — to a scheduler that respects the toggles from
+the settings store (both default on, roadmap 13.8):
 
 - armed once the **first scan** finishes (never at startup-block) and
   never while another operation holds the CONCUR-1 gate: a busy gate
@@ -20,8 +20,8 @@ What it deliberately never does: install anything. The banner's Review
 button re-runs the interactive check, so the report the user acts on is
 always fresh and always consented to.
 
-It also owns the *self*-update check (roadmap 5.2 + 5.3): same opt-in
-toggle, same interval, same guards, but a worker that first looks for a
+It also owns the *self*-update check (roadmap 5.2 + 5.3): same toggle,
+same interval, same guards, but a worker that first looks for a
 newer Appector in the signed APT repository — local, no polkit — and,
 when that has no answer, falls back to the GitHub release check. Only
 the fallback leg touches the network, only on a link that allows
@@ -62,6 +62,13 @@ JITTER_SECONDS = 300
 
 # Never race the scan that armed us.
 SETTLE_SECONDS = 30
+
+# A first-ever check (or one that has never run) should happen shortly
+# after the first scan instead of waiting out the full settle+jitter delay:
+# users expect a startup check to be visible without opening the menu
+# (roadmap 13.8). Subsequent checks keep the interval and the full jitter.
+FIRST_CHECK_DELAY_SECONDS = 10
+FIRST_CHECK_JITTER_SECONDS = 5
 
 # Managers execute_available_updates() can actually update. Anything else
 # in a persisted report is stale metadata, not a selectable update.
@@ -113,7 +120,15 @@ class AutoUpdateController:
             + values["auto_check_interval_hours"] * 3600
             - time.time(),
         )
-        delay = int(due) + SETTLE_SECONDS + secrets.randbelow(JITTER_SECONDS + 1)
+        if values["last_app_update_check"] <= 0:
+            # Never checked: run soon after the first scan (roadmap 13.8).
+            delay = FIRST_CHECK_DELAY_SECONDS + secrets.randbelow(
+                FIRST_CHECK_JITTER_SECONDS + 1
+            )
+        else:
+            delay = int(due) + SETTLE_SECONDS + secrets.randbelow(
+                JITTER_SECONDS + 1
+            )
         self._source_id = GLib.timeout_add_seconds(delay, self._run)
 
     def cancel(self):
@@ -138,7 +153,14 @@ class AutoUpdateController:
             + values["auto_check_interval_hours"] * 3600
             - time.time(),
         )
-        delay = int(due) + SETTLE_SECONDS + secrets.randbelow(JITTER_SECONDS + 1)
+        if values["last_self_update_check"] <= 0:
+            delay = FIRST_CHECK_DELAY_SECONDS + secrets.randbelow(
+                FIRST_CHECK_JITTER_SECONDS + 1
+            )
+        else:
+            delay = int(due) + SETTLE_SECONDS + secrets.randbelow(
+                JITTER_SECONDS + 1
+            )
         self._self_source_id = GLib.timeout_add_seconds(delay, self._run_self)
 
     def cancel_self(self):

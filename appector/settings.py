@@ -7,9 +7,10 @@ state, and the backup (roadmap phase 4) restores settings on its own — and
 it has no GSettings dependency, consistent with the rest of the file-based
 state (roadmap §3).
 
-Both auto-check toggles default to **off** (roadmap §9.1): the README
-promises no background update check, so the feature is opt-in through a
-one-time prompt on first run rather than a silent default.
+Both auto-check toggles default to **on** (roadmap 13.8): a startup check
+is expected behaviour. The ``*_set`` keys record an explicit user choice so
+a legacy opt-in-default file can be migrated once without overriding a
+deliberate opt-out.
 
 The load is defensive in the same way ``UiState.load_ui_state`` is: a
 missing, corrupt, symlinked or hand-edited file falls back to ``DEFAULTS``
@@ -50,9 +51,16 @@ SOURCE_STATUSES = ("ok", "error", "skipped", "missing")
 
 DEFAULTS = {
     "schema": SCHEMA,
-    "auto_check_app_updates": False,  # installed apps, silent (opt-in)
-    "auto_check_self_updates": False,  # Appector itself (opt-in)
-    "auto_check_opt_in_shown": False,  # one-time opt-in prompt was shown
+    # Both background checks are on by default (roadmap 13.8): a startup
+    # check is expected behaviour, not a silent network surprise. The two
+    # *_set keys record an explicit user choice so a schema-1 file that
+    # still carries the old opt-in default can be migrated once instead of
+    # fighting the new default forever.
+    "auto_check_app_updates": True,  # installed apps, silent
+    "auto_check_self_updates": True,  # Appector itself
+    "auto_check_app_updates_set": False,  # user explicitly chose the app toggle
+    "auto_check_self_updates_set": False,  # user explicitly chose the self toggle
+    "auto_check_opt_in_shown": False,  # one-time notice was shown
     "auto_check_interval_hours": 24,  # minimum gap between checks
     "last_app_update_check": 0.0,  # unix timestamps
     "last_self_update_check": 0.0,
@@ -69,7 +77,7 @@ DEFAULTS = {
     "app_update_ids": [],  # last seen "manager:id" set (change detection)
     "app_update_sources": [],  # [{"source", "count", "status"}, …]
     # Auto-scheduled backups (roadmap Phase 6, item 4): off by default,
-    # opt-in like the background update check.
+    # opt-in (unlike the background update check, on by default since 13.8).
     "auto_backup": False,  # enable scheduled inventory backups
     "auto_backup_interval_hours": 24,  # minimum gap between scheduled backups
     "auto_backup_keep": 10,  # how many scheduled backups to retain
@@ -158,6 +166,8 @@ _VALIDATORS = {
     "schema": lambda value: type(value) is int and value == SCHEMA,
     "auto_check_app_updates": _is_bool,
     "auto_check_self_updates": _is_bool,
+    "auto_check_app_updates_set": _is_bool,
+    "auto_check_self_updates_set": _is_bool,
     "auto_check_opt_in_shown": _is_bool,
     "auto_check_interval_hours": _is_interval,
     "last_app_update_check": _is_timestamp,
@@ -239,6 +249,22 @@ def load():
             logger.warning("settings.json: dropping invalid %r (value %r)", key, value)
             continue
         merged[key] = value
+
+    # One-time migration from the old opt-in defaults (roadmap 13.8): a
+    # schema-1 file that never recorded an explicit choice gets the new
+    # default-on behaviour. A file that *does* carry an explicit opt-out
+    # (the *_set keys) keeps the user's decision.
+    if stored.get("schema") == SCHEMA:
+        for toggle, marker in (
+            ("auto_check_app_updates", "auto_check_app_updates_set"),
+            ("auto_check_self_updates", "auto_check_self_updates_set"),
+        ):
+            if (
+                type(stored.get(toggle)) is bool
+                and stored[toggle] is False
+                and not stored.get(marker)
+            ):
+                merged[toggle] = True
     return merged
 
 
@@ -255,7 +281,7 @@ def save(settings):
 
 
 # The process-wide settings: the window, the Settings dialog, the app's
-# first-run prompt and (phase 2) the background scheduler must all read and
+# one-time notice and (phase 2) the background scheduler must all read and
 # write the same dict, so it is loaded once and shared.
 _current = None
 
@@ -272,7 +298,7 @@ def update(**values):
     """Apply *values* to the process-wide settings and persist them.
 
     A failed write is logged instead of raised: the callers are UI
-    callbacks (a toggle in the dialog, the first-run prompt) where an
+    callbacks (a toggle in the dialog, the one-time notice) where an
     exception would interrupt the interaction, and the in-memory values
     are already current for the rest of the session. This mirrors how
     ``UiState.save_ui_state`` reports a failure — an audit line, never a
@@ -280,6 +306,12 @@ def update(**values):
     """
     store = current()
     store.update(values)
+    # Writing a toggle through the API is an explicit user choice: record
+    # it so the schema-1 migration above never flips it back on later.
+    if "auto_check_app_updates" in values:
+        store["auto_check_app_updates_set"] = True
+    if "auto_check_self_updates" in values:
+        store["auto_check_self_updates_set"] = True
     try:
         save(store)
     except OSError as error:

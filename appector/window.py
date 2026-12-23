@@ -722,17 +722,16 @@ class MainWindow(Adw.ApplicationWindow):
         """A-01/phase 2: the privileged list refresh lives in updates."""
         return self.updates.on_refresh_package_sources()
 
-    def check_update_opt_in(self):
-        """The one-time first-run prompt for the auto-check toggles (§9.1).
+    def show_update_notice(self):
+        """The one-time informational notice about background checks (13.8).
 
-        Both toggles default off, so the first launch offers to turn them
-        on instead of assuming consent (R2 §4.2, R3 §6.3). The prompt is
-        recorded as shown *before* it is presented: declining — or closing
-        the window — is a decision, not a reset, and the user can still
-        opt in later from Settings…. Called from ``do_activate`` rather
-        than the map handler so it runs once per launch with a mapped
-        window to present on, and never from the tests' direct window
-        construction.
+        Both checks are on by default now, so the first launch *informs*
+        instead of asking for consent. The notice is recorded as shown
+        before it is presented: closing the window is not a reset, and the
+        user can turn checks off later from Settings…. Called from
+        ``do_activate`` rather than the map handler so it runs once per
+        launch with a mapped window to present on, and never from the
+        tests' direct window construction.
         """
         values = settings.current()
         if values.get("auto_check_opt_in_shown"):
@@ -740,32 +739,22 @@ class MainWindow(Adw.ApplicationWindow):
         settings.update(auto_check_opt_in_shown=True)
 
         alert = Adw.AlertDialog.new(
-            "Check for updates in the background?",
-            "Appector can periodically check whether updates are available "
-            "for your installed apps and for Appector itself. Nothing is "
-            "downloaded or installed without you, and with this off no "
-            "background check ever runs.\n\n"
-            "You can change this at any time in Settings…",
+            "Background update checks are on",
+            "Appector periodically checks whether updates are available for "
+            "your installed apps and for Appector itself. Nothing is "
+            "downloaded or installed without your confirmation.\n\n"
+            "You can turn these checks off at any time in Settings…",
         )
-        alert.add_response("not-now", "Not now")
-        alert.add_response("settings", "Settings…")
-        alert.add_response("enable", "Enable checks")
-        alert.set_response_appearance("enable", Adw.ResponseAppearance.SUGGESTED)
-        # The safe answer owns the keyboard default: a reflexive Enter must
-        # not turn background checks on, only a deliberate click may.
-        alert.set_default_response("not-now")
-        alert.set_close_response("not-now")
-        alert.connect("response", self._on_update_opt_in_response)
+        alert.add_response("ok", "OK")
+        alert.set_default_response("ok")
+        alert.set_close_response("ok")
+        alert.connect("response", self._on_update_notice_response)
         alert.present(self)
 
-    def _on_update_opt_in_response(self, _alert, response):
-        if response == "enable":
-            settings.update(
-                auto_check_app_updates=True,
-                auto_check_self_updates=True,
-            )
-        elif response == "settings":
-            self.open_settings()
+    def _on_update_notice_response(self, _alert, _response):
+        # Informational only: dismissing the notice must never change the
+        # default-on checks (roadmap 13.8).
+        return
 
     def on_check_appector_updates(self):
         """A-01: the self-update workflow lives in the controller."""

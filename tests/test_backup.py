@@ -137,7 +137,7 @@ class BuildTests(BackupTestCase):
             {
                 "auto_check_app_updates": True,
                 "auto_check_opt_in_shown": False,
-                "auto_check_self_updates": False,
+                "auto_check_self_updates": True,
                 "auto_check_interval_hours": 24,
             },
         )

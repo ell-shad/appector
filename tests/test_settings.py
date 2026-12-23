@@ -65,9 +65,9 @@ class SettingsStoreTests(unittest.TestCase):
     def test_a_missing_file_yields_the_defaults(self):
         loaded = settings.load()
         self.assertEqual(loaded, settings.DEFAULTS)
-        # The resolved conflict (§9.1): both auto-check toggles are opt-in.
-        self.assertFalse(loaded["auto_check_app_updates"])
-        self.assertFalse(loaded["auto_check_self_updates"])
+        # Roadmap 13.8: background checks are on by default.
+        self.assertTrue(loaded["auto_check_app_updates"])
+        self.assertTrue(loaded["auto_check_self_updates"])
         self.assertFalse(loaded["auto_check_opt_in_shown"])
         self.assertEqual(loaded["auto_check_interval_hours"], 24)
         self.assertEqual(loaded["schema"], settings.SCHEMA)
@@ -126,7 +126,9 @@ class SettingsStoreTests(unittest.TestCase):
         )
 
         loaded = settings.load()
-        self.assertFalse(loaded["auto_check_app_updates"])
+        # An invalid toggle falls back to the new default (on), not the
+        # old opt-in default.
+        self.assertTrue(loaded["auto_check_app_updates"])
         self.assertEqual(loaded["pending_app_updates"], 0)
         self.assertEqual(loaded["auto_check_interval_hours"], 24)
         self.assertTrue(loaded["auto_check_opt_in_shown"])
@@ -151,6 +153,46 @@ class SettingsStoreTests(unittest.TestCase):
 
         settings.save({**loaded, "self_update_etag": "x" * 513})
         self.assertEqual(settings.load()["self_update_etag"], "")
+
+    def test_legacy_opt_in_defaults_migrate_to_on(self):
+        """A schema-1 file that never recorded a choice gets the new default."""
+        self._write(
+            {
+                "schema": 1,
+                "auto_check_app_updates": False,
+                "auto_check_self_updates": False,
+            }
+        )
+
+        loaded = settings.load()
+        self.assertTrue(loaded["auto_check_app_updates"])
+        self.assertTrue(loaded["auto_check_self_updates"])
+
+    def test_an_explicit_legacy_opt_out_survives_the_migration(self):
+        """A file that recorded a deliberate choice keeps it."""
+        self._write(
+            {
+                "schema": 1,
+                "auto_check_app_updates": False,
+                "auto_check_app_updates_set": True,
+                "auto_check_self_updates": True,
+            }
+        )
+
+        loaded = settings.load()
+        self.assertFalse(loaded["auto_check_app_updates"])
+        self.assertTrue(loaded["auto_check_self_updates"])
+
+    def test_toggling_through_the_api_records_an_explicit_choice(self):
+        settings.update(auto_check_app_updates=False)
+
+        self.assertFalse(settings.current()["auto_check_app_updates"])
+        on_disk = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertTrue(on_disk["auto_check_app_updates_set"])
+
+        # The explicit opt-out must survive a reload.
+        settings.reset()
+        self.assertFalse(settings.load()["auto_check_app_updates"])
 
     def test_an_unrecognised_schema_ignores_the_whole_file(self):
         self._write({"schema": 2, "auto_check_app_updates": True})
@@ -180,8 +222,9 @@ class SettingsStoreTests(unittest.TestCase):
         )
         self.path.symlink_to(target)
 
-        # S-08: reading through the planted link must not happen.
-        self.assertFalse(settings.load()["auto_check_app_updates"])
+        # S-08: reading through the planted link must not happen; the
+        # defaults (background checks on) are returned instead.
+        self.assertTrue(settings.load()["auto_check_app_updates"])
 
     def test_interval_bounds(self):
         for value in (0, -1, 24 * 31, True, "24"):
@@ -271,8 +314,9 @@ class SettingsDialogTests(unittest.TestCase):
     def test_the_dialog_starts_from_the_defaults(self):
         dialog = self._dialog()
 
-        self.assertFalse(dialog.app_updates_row.get_active())
-        self.assertFalse(dialog.self_updates_row.get_active())
+        # Roadmap 13.8: both checks are on by default.
+        self.assertTrue(dialog.app_updates_row.get_active())
+        self.assertTrue(dialog.self_updates_row.get_active())
         self.assertEqual(dialog.interval_row.get_selected(), 0)
         # Populating from the store must not write it back or notify.
         self.on_change.assert_not_called()
@@ -328,6 +372,7 @@ class SettingsDialogTests(unittest.TestCase):
     def test_the_dialog_reflects_stored_values(self):
         settings.update(
             auto_check_app_updates=True,
+            auto_check_self_updates=False,
             auto_check_interval_hours=168,
         )
 
@@ -341,16 +386,18 @@ class SettingsDialogTests(unittest.TestCase):
     def test_toggling_a_switch_persists_and_notifies(self):
         dialog = self._dialog()
 
-        dialog.app_updates_row.set_active(True)
-
-        self.assertTrue(settings.current()["auto_check_app_updates"])
-        self.assertTrue(self._on_disk()["auto_check_app_updates"])
-        self.on_change.assert_called_once()
-
+        # The default is on, so the first meaningful toggle is "off".
         dialog.app_updates_row.set_active(False)
 
         self.assertFalse(settings.current()["auto_check_app_updates"])
         self.assertFalse(self._on_disk()["auto_check_app_updates"])
+        self.assertTrue(self._on_disk()["auto_check_app_updates_set"])
+        self.on_change.assert_called_once()
+
+        dialog.app_updates_row.set_active(True)
+
+        self.assertTrue(settings.current()["auto_check_app_updates"])
+        self.assertTrue(self._on_disk()["auto_check_app_updates"])
         self.assertEqual(self.on_change.call_count, 2)
 
     def test_the_interval_combo_persists_the_hours(self):
@@ -376,7 +423,7 @@ class SettingsDialogTests(unittest.TestCase):
 
 @unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
 class SettingsWiringTests(unittest.TestCase):
-    """The menu action, the first-run prompt and the activation hook."""
+    """The menu action, the one-time notice and the activation hook."""
 
     def setUp(self):
         state_home = tempfile.TemporaryDirectory()
@@ -426,10 +473,10 @@ class SettingsWiringTests(unittest.TestCase):
         self.assertIn("on_change", factory.call_args.kwargs)
         factory.return_value.present.assert_called_once_with(self.window)
 
-    def test_the_prompt_is_offered_only_once(self):
+    def test_the_notice_is_shown_only_once(self):
         with patch("appector.window.Adw.AlertDialog.new") as new_alert:
-            self.window.check_update_opt_in()
-            self.window.check_update_opt_in()
+            self.window.show_update_notice()
+            self.window.show_update_notice()
 
         new_alert.assert_called_once()
         alert = new_alert.return_value
@@ -437,24 +484,17 @@ class SettingsWiringTests(unittest.TestCase):
         alert.connect.assert_called_once()
         self.assertTrue(settings.current()["auto_check_opt_in_shown"])
 
-    def test_the_safe_answer_owns_the_keyboard_default(self):
-        """A reflexive Enter or Escape must not turn the checks on."""
+    def test_the_notice_is_informational_only(self):
+        """Dismissing the one-time notice never changes the checks."""
         with patch("appector.window.Adw.AlertDialog.new") as new_alert:
-            self.window.check_update_opt_in()
+            self.window.show_update_notice()
         alert = new_alert.return_value
+        response_handler = alert.connect.call_args.args[1]
 
-        alert.set_default_response.assert_called_once_with("not-now")
-        alert.set_close_response.assert_called_once_with("not-now")
-        # "Enable checks" stays the visually recommended response.
-        args, _kwargs = alert.set_response_appearance.call_args
-        self.assertEqual(args[0], "enable")
+        alert.set_default_response.assert_called_once_with("ok")
+        alert.set_close_response.assert_called_once_with("ok")
 
-    def test_accepting_the_prompt_enables_both_checks(self):
-        with patch("appector.window.Adw.AlertDialog.new") as new_alert:
-            self.window.check_update_opt_in()
-        response_handler = new_alert.return_value.connect.call_args.args[1]
-
-        response_handler(new_alert.return_value, "enable")
+        response_handler(alert, "ok")
 
         values = settings.current()
         self.assertTrue(values["auto_check_app_updates"])
@@ -465,25 +505,9 @@ class SettingsWiringTests(unittest.TestCase):
             )
         )
         self.assertTrue(on_disk["auto_check_app_updates"])
+        self.assertTrue(on_disk["auto_check_self_updates"])
 
-    def test_declining_the_prompt_leaves_the_defaults(self):
-        with patch("appector.window.Adw.AlertDialog.new") as new_alert:
-            self.window.check_update_opt_in()
-        response_handler = new_alert.return_value.connect.call_args.args[1]
-
-        response_handler(new_alert.return_value, "not-now")
-
-        values = settings.current()
-        self.assertFalse(values["auto_check_app_updates"])
-        self.assertFalse(values["auto_check_self_updates"])
-
-    def test_choosing_settings_from_the_prompt_opens_the_dialog(self):
-        with patch("appector.window.SettingsDialog") as factory:
-            self.window._on_update_opt_in_response(Mock(), "settings")
-
-        factory.return_value.present.assert_called_once_with(self.window)
-
-    def test_activation_offers_the_opt_in_prompt(self):
+    def test_activation_shows_the_one_time_notice(self):
         from appector.app import AppectorApp
 
         window = Mock()
@@ -491,7 +515,7 @@ class SettingsWiringTests(unittest.TestCase):
             app = AppectorApp()
             app.do_activate()
 
-        window.check_update_opt_in.assert_called_once()
+        window.show_update_notice.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -91,7 +91,7 @@ These come from R4's roadmap Phase 0 and gate Phases 1–4 (R4 §1: "close the h
 - **New module:** `appector/settings.py` (~60 lines) — R1 §7.1 gives the reference implementation: `DEFAULTS` dict (schema, `auto_check_app_updates`, `auto_check_self_updates`, `auto_check_interval_hours`, `last_app_update_check`, `last_self_update_check`, `available_self_update`, `pending_app_updates`), `load()` with `O_NOFOLLOW` regular-file read + unknown-key filtering, `save()` via `paths.write_private_json`.
 - **File:** `~/.local/state/appector/settings.json` (state dir, not `ui.json` — avoids mixing preferences with transient UI state; R4 §5.1 explicitly warns against extending `ui.json`).
 - **UI:** "Settings…" section in the primary menu → `Adw.SwitchRow`s for the two auto-check toggles + interval combo (Daily / Weekly). No GSettings (consistent with file-based state; keeps settings backup-able).
-- **Opt-in default (resolved conflict — see §9.1):** both auto-check toggles default **off**, with a one-time `Adw.AlertDialog` opt-in on first run; update README/privacy text (R2 §4.2, R3 §6.3).
+- **Opt-in default (resolved conflict — see §9.1; superseded by §13.8):** both auto-check toggles originally defaulted **off**, with a one-time `Adw.AlertDialog` opt-in on first run; they are now **on** by default with a one-time informational notice (R2 §4.2, R3 §6.3).
 - **Tests:** round-trip, unknown-key filtering, schema defaulting, corrupt-file recovery.
 - **Effort:** ~1 day incl. tests. **Sources:** R1 §7.1; R2 §4.2 step 1; R3 §6.3 table; R4 Phase 1 step 1.
 
@@ -279,10 +279,18 @@ Tests: `tests/test_appdata.py` (34) — inventory (only existing dirs, cache-exc
 
 ## 9. Resolved conflicts between drafts
 
-### 9.1 Auto-check default: **opt-in (off by default)**
+### 9.1 Auto-check default: **on by default (updated, roadmap 13.8)**
 
-- R1 (`DEFAULTS` `True`) and R4 (§5.1 "recommend enabled but quiet") vs. R2 (README promises "no background update check" → must be opt-in) and R3 (privacy rationale, default off).
-- **Resolution:** default **off** + one-time `Adw.AlertDialog` opt-in on first run + README/privacy update. This honors the published README promise and all four agree auto-*install* stays off regardless. *(Product decision — flip the `DEFAULTS` values in `settings.py` if the maintainer prefers quiet-on; everything else is unaffected.)*
+- Original consensus (R1/R4 vs. R2/R3) was opt-in/off by default, but the
+  reported product defect is that a normal start shows no update check until
+  the menu is used.
+- **Current resolution:** both installed-app and self-update background
+  checks default **on**, run shortly after the first scan when due, and keep
+  the interval/metered/no-auth guards. A one-time informational notice
+  replaces the old opt-in prompt; Settings… remains the opt-out. The
+  `*_set` settings keys record an explicit choice so legacy opt-in-default
+  files migrate once without overriding a deliberate opt-out. Auto-*install*
+  remains off regardless.
 
 ### 9.2 Backup format: **single versioned JSON (R1 §9.2)**
 

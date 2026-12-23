@@ -389,19 +389,20 @@ Nothing is ever executed from the cache: it is read only by the package
 review and by the privileged helper's own staging step. Delete the directory
 at any time — it holds only files you were offered.
 
-### Background update checks (opt-in)
+### Background update checks (on by default)
 
-Background checks are **off by default**. On first launch Appector offers to
-enable them once; the two toggles and the check interval (Daily or Weekly)
-live in **Settings…** in the main menu and can be changed at any time:
+Background checks are **on by default**. On first launch Appector shows a
+one-time notice explaining them; the two toggles and the check interval
+(Daily or Weekly) live in **Settings…** in the main menu and can be changed
+at any time:
 
 - **Check for installed app updates** runs the same availability check as
   **Check for installed app updates…** — silently, and never prompting for
   authentication. The result is shown as a banner you open when you choose
   to; nothing is updated without your confirmation. Details:
-  - the first check runs only after the first scan has finished, at most
-    once per interval, with a small random delay, never on a metered
-    connection, and never while another operation is running;
+  - the first check runs shortly after the first scan has finished, at most
+    once per interval, never on a metered connection, and never while
+    another operation is running;
   - the banner offers **Review**, which re-runs the interactive check so
     the report you act on is always fresh, and rows found to have an
     update are badged with **Update available** — the **Has updates**
@@ -430,8 +431,9 @@ live in **Settings…** in the main menu and can be changed at any time:
   or skipped check keeps the last offer rather than clearing it, and the
   offer survives a restart.
 
-With both toggles off — the default — Appector makes no background network requests of its own.
-The opt-in prompt is off by default too; declining it only stops the prompt from reappearing.
+With both toggles off — an explicit choice in Settings — Appector makes no
+background network requests of its own. The one-time notice does not change
+the toggles; it only explains that the checks are on.
 
 There is no telemetry or analytics. Package
 installation and update actions use the locally configured APT, Snap, or
