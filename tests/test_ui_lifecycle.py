@@ -1176,6 +1176,36 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             self.assertEqual(self._marked_file()["marked"], [app_key(vim)])
             self.assertEqual(flow.requests[-1], "scan")
 
+    def test_the_batch_finish_runs_the_shared_auto_clean_policy(self):
+        # §13.6/§13.11: both removal completion paths call the one
+        # app_leftovers.auto_clean_after policy; the batch path appends
+        # its outcome to the still-open result dialog.
+        apps = self._populate()
+        flow = self.window.begin_flow("removal")
+        self.assertIsNotNone(flow)
+        dialog = Mock()
+        results = [(apps[0], True, "Removed"), (apps[1], False, "FAIL")]
+
+        with patch(
+            "appector.ui.controllers.removal.app_leftovers.auto_clean_after",
+            return_value=(2, 3, 120, ["note"]),
+        ) as policy:
+            self.window.removal.on_batch_finished(
+                flow, dialog, results, "done"
+            )
+
+        # Only successful removals reach the policy.
+        policy.assert_called_once_with(apps[0].manager, apps[0].package_id)
+        outputs = [
+            call.args[0] for call in dialog.append_output.call_args_list
+        ]
+        self.assertIn(
+            "Leftovers removed: 2 folder(s), 3 file(s), 120 bytes", outputs
+        )
+        self.assertIn("  note", outputs)
+        # One row failed, so the batch reports failure, not success.
+        dialog.finish_failure.assert_called_once()
+
 
 @unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
 class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):

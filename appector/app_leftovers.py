@@ -45,6 +45,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import settings
 from .cleanup import (
     _keep_rels,
     apply_overrides,
@@ -672,3 +673,30 @@ def clean_after_removal(
             warnings.append(f"{leftover.path}: {message}")
 
     return total_folders, total_files, total_bytes, warnings
+
+
+def auto_clean_after(manager, package_id, *, values=None):
+    """The auto-clean pass for one just-removed package (§13.6).
+
+    Returns ``(folders, files, bytes, notes)`` when the Settings toggle
+    is on and folders were actually removed, else ``None`` — the toggle
+    is off, the identity is not a package-backed one whose folders we
+    can prove orphaned, or nothing survived the keep list and the age
+    rule. Both removal completion paths (batch and the details window)
+    call this, so the policy lives in exactly one place and each caller
+    only formats the outcome.
+    """
+    values = settings.current() if values is None else values
+    if not values.get("auto_clean_leftovers"):
+        return None
+    if str(manager) not in {"APT", "Flatpak", "Snap"} or not package_id:
+        return None
+    folders, files, size, notes = clean_after_removal(
+        str(manager),
+        package_id,
+        keep=tuple(values["cleanup_keep_paths"]),
+        min_age_hours=values["cleanup_min_age_hours"],
+    )
+    if not folders:
+        return None
+    return folders, files, size, notes

@@ -509,5 +509,97 @@ class CleanAfterRemovalTests(unittest.TestCase):
         self.assertTrue(any("could not be read" in n for n in notes))
 
 
+class AutoCleanAfterTests(unittest.TestCase):
+    """``auto_clean_after``: the one policy both removal paths share."""
+
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.home = Path(home.name)
+        home_patcher = patch.dict(os.environ, {"HOME": home.name})
+        home_patcher.start()
+        self.addCleanup(home_patcher.stop)
+
+    @staticmethod
+    def _values(**overrides):
+        values = {
+            "auto_clean_leftovers": True,
+            "cleanup_keep_paths": [],
+            "cleanup_min_age_hours": 0,
+        }
+        values.update(overrides)
+        return values
+
+    def _folder(self, relative, file_bytes=4):
+        path = self.home / relative
+        path.mkdir(parents=True, exist_ok=True)
+        if file_bytes:
+            (path / "data.bin").write_bytes(b"x" * file_bytes)
+        return path
+
+    def test_the_toggle_off_makes_it_a_no_op(self):
+        target = self._folder(".var/app/org.example.Gone")
+        with patch.object(
+            app_leftovers, "_flatpak_installed_ids", return_value=set()
+        ):
+            cleaned = app_leftovers.auto_clean_after(
+                "Flatpak",
+                "org.example.Gone",
+                values=self._values(auto_clean_leftovers=False),
+            )
+        self.assertIsNone(cleaned)
+        self.assertTrue(target.exists(), "a disabled toggle deletes nothing")
+
+    def test_the_enabled_toggle_cleans_a_proven_leftover(self):
+        target = self._folder(".var/app/org.example.Gone")
+        with patch.object(
+            app_leftovers, "_flatpak_installed_ids", return_value=set()
+        ):
+            cleaned = app_leftovers.auto_clean_after(
+                "Flatpak", "org.example.Gone", values=self._values()
+            )
+        self.assertIsNotNone(cleaned)
+        folders, files, size, _notes = cleaned
+        self.assertEqual((folders, files, size), (1, 1, 4))
+        self.assertFalse(target.exists())
+
+    def test_only_package_backed_managers_reach_the_cleaner(self):
+        # AppImage/Manual folders have no registry proof that they are
+        # orphaned, and an empty identity proves nothing at all.
+        self.assertIsNone(
+            app_leftovers.auto_clean_after(
+                "AppImage", "/opt/Gone.AppImage", values=self._values()
+            )
+        )
+        self.assertIsNone(
+            app_leftovers.auto_clean_after("Flatpak", "", values=self._values())
+        )
+
+    def test_the_keep_list_from_the_settings_travel(self):
+        target = self._folder(".config/keptapp")
+        with patch.object(
+            app_leftovers,
+            "_dpkg_package_states",
+            return_value=(set(), {"keptapp"}),
+        ):
+            cleaned = app_leftovers.auto_clean_after(
+                "APT",
+                "keptapp",
+                values=self._values(cleanup_keep_paths=[str(target)]),
+            )
+        self.assertIsNone(cleaned, "nothing removed reports as no-op")
+        self.assertTrue(target.exists())
+
+    def test_without_explicit_values_it_reads_the_settings_store(self):
+        with patch.object(
+            app_leftovers.settings,
+            "current",
+            return_value=self._values(auto_clean_leftovers=False),
+        ):
+            self.assertIsNone(
+                app_leftovers.auto_clean_after("Flatpak", "org.example.Gone")
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

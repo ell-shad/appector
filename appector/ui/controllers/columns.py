@@ -99,7 +99,6 @@ class ColumnsController:
         factory.connect("unbind", self.on_unbind_updates_cell)
 
         column = Gtk.ColumnViewColumn.new("Updates", factory)
-        expression = Gtk.PropertyExpression.new(AppItem, None, "has_update")
         sorter = Gtk.CustomSorter.new(
             lambda a, b, _ud=None: (bool(b.has_update) - bool(a.has_update))
         )

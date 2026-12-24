@@ -102,6 +102,11 @@ RESTOREABLE = (
     "auto_check_opt_in_shown",
     "auto_check_self_updates",
     "auto_check_interval_hours",
+    # Cleanup preferences are user choices, not caches: a backup that
+    # dropped them would silently revert how cleanup behaves on restore.
+    "cleanup_min_age_hours",
+    "cleanup_keep_paths",
+    "auto_clean_leftovers",
 )
 
 
@@ -351,3 +356,19 @@ def reset():
     """Drop the cached settings so the next ``current()`` re-reads the file."""
     global _current
     _current = None
+
+
+def valid_restore(values):
+    """The RESTOREABLE keys from *values* that pass their own validator.
+
+    A backup file is untrusted input: dropping an invalid value (and
+    keeping the current one) mirrors what ``load`` does with a corrupt
+    settings.json, and keeps ``update`` — which trusts its caller — from
+    putting an unvalidated keep list or age into the live session.
+    """
+    values = values or {}
+    return {
+        key: values[key]
+        for key in RESTOREABLE
+        if key in values and _VALIDATORS[key](values[key])
+    }

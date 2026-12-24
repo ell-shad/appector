@@ -23,7 +23,7 @@ from ..actions import (
     get_removal_size_estimate,
     prepare_apt_removal,
 )
-from .. import settings
+from .. import app_leftovers
 from ..policy import can_remove_single, get_removal_risk
 from .confirm_dialog import ConfirmPlanDialog
 from .dialogs import confirm_flow
@@ -596,26 +596,22 @@ class DetailsWindow(DetailsCard):
         self.show_result(success, message)
 
         if success:
-            # Auto-clean leftovers after a successful removal (Settings toggle).
-            auto_clean = settings.current().get("auto_clean_leftovers", False)
-            if auto_clean:
-                from .. import app_leftovers as _al
-                manager = str(getattr(self.app, "manager", ""))
-                pkg = str(getattr(self.app, "package_id", ""))
-                if pkg and manager in {"APT", "Flatpak", "Snap"}:
-                    keep = tuple(settings.current()["cleanup_keep_paths"])
-                    min_age = settings.current()["cleanup_min_age_hours"]
-                    folders, files, size, notes = _al.clean_after_removal(
-                        manager, pkg, keep=keep, min_age_hours=min_age
-                    )
-                    if folders:
-                        message += (
-                            f"\n\nLeftovers removed: {folders} folder(s), "
-                            f"{files} file(s), {size} bytes"
-                        )
-                        for note in notes:
-                            message += f"\n  {note}"
-                        self.show_result(success, message)
+            # Auto-clean leftovers after a successful removal (Settings
+            # toggle): policy in app_leftovers.auto_clean_after, the
+            # result dialog only formats the outcome.
+            cleaned = app_leftovers.auto_clean_after(
+                getattr(self.app, "manager", ""),
+                getattr(self.app, "package_id", ""),
+            )
+            if cleaned is not None:
+                folders, files, size, notes = cleaned
+                message += (
+                    f"\n\nLeftovers removed: {folders} folder(s), "
+                    f"{files} file(s), {size} bytes"
+                )
+                for note in notes:
+                    message += f"\n  {note}"
+                self.show_result(success, message)
 
             parent = self._parent_window
             if parent and hasattr(parent, "reload"):

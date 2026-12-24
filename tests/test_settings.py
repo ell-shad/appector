@@ -487,6 +487,23 @@ class SettingsDialogTests(unittest.TestCase):
         self.assertEqual(settings.current()["cleanup_keep_paths"], [])
         self.on_change.assert_called_once()
 
+    def test_the_auto_clean_leftovers_toggle_persists(self):
+        dialog = self._dialog()
+
+        # Roadmap §13.6: the toggle deletes files behind an uninstall,
+        # so it starts off, and a fresh dialog reflects the stored choice.
+        self.assertFalse(dialog.auto_clean_leftovers_row.get_active())
+        self.on_change.assert_not_called()
+
+        dialog.auto_clean_leftovers_row.set_active(True)
+
+        self.assertTrue(settings.current()["auto_clean_leftovers"])
+        self.assertTrue(self._on_disk()["auto_clean_leftovers"])
+        self.on_change.assert_called_once()
+
+        reopened = self._dialog()
+        self.assertTrue(reopened.auto_clean_leftovers_row.get_active())
+
 
 @unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
 class SettingsWiringTests(unittest.TestCase):

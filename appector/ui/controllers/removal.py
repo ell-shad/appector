@@ -27,7 +27,7 @@ from ...actions import (
     get_removal_size_estimate,
     prepare_apt_batch_preview,
 )
-from ... import settings
+from ... import app_leftovers
 from ...policy import can_remove, removal_risk_rows
 from ..confirm_dialog import ConfirmPlanDialog
 from ..dialogs import confirm_flow
@@ -40,6 +40,9 @@ class RemovalController:
 
     def __init__(self, window):
         self.window = window
+        # Rebound by start_batch_removal, but defined from construction
+        # so a completion handler can always read ``cancelled``.
+        self._batch_cancel = CancelToken()
 
     # ------------------------------------------------------------
     # APT batch preview
@@ -368,31 +371,27 @@ class RemovalController:
             dialog.append_output("")
             dialog.append_output(detailed)
 
-        # Auto-clean leftovers after successful removals (Settings toggle).
-        auto_clean = settings.current().get("auto_clean_leftovers", False)
-        if auto_clean and success_count > 0:
-            from ... import app_leftovers as _al
-            keep = tuple(settings.current()["cleanup_keep_paths"])
-            min_age = settings.current()["cleanup_min_age_hours"]
+        # Auto-clean leftovers after successful removals (Settings toggle):
+        # the policy lives in app_leftovers.auto_clean_after, this loop
+        # only reports the outcome into the open result dialog.
+        if success_count > 0:
             for app, success, _msg in results:
                 if not success:
                     continue
-                manager = str(getattr(app, "manager", ""))
-                pkg = str(getattr(app, "package_id", ""))
-                if not pkg or manager not in {"APT", "Flatpak", "Snap"}:
-                    continue
-                folders, files, size, notes = _al.clean_after_removal(
-                    manager, pkg, keep=keep, min_age_hours=min_age
+                cleaned = app_leftovers.auto_clean_after(
+                    getattr(app, "manager", ""),
+                    getattr(app, "package_id", ""),
                 )
-                if folders:
-                    if dialog is not None:
-                        dialog.append_output(
-                            f"Leftovers removed: {folders} folder(s), "
-                            f"{files} file(s), {size} bytes"
-                        )
+                if cleaned is None:
+                    continue
+                folders, files, size, notes = cleaned
+                if dialog is not None:
+                    dialog.append_output(
+                        f"Leftovers removed: {folders} folder(s), "
+                        f"{files} file(s), {size} bytes"
+                    )
                     for note in notes:
-                        if dialog is not None:
-                            dialog.append_output(f"  {note}")
+                        dialog.append_output(f"  {note}")
 
         stopped = self._batch_cancel.cancelled and any(
             (message or "").startswith((CANCELLED_MESSAGE, NOT_STARTED_MESSAGE))
