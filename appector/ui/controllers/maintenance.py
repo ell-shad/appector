@@ -796,13 +796,20 @@ class MaintenanceController:
                     f"{rule.title} — {rule.summary}" for rule in system_rules
                 )
             )
+        sections.append(
+            "Other\n"
+            "App leftovers — folders left by uninstalled apps\n"
+            "Residual configurations — APT leftover config files"
+        )
         alert = Adw.AlertDialog.new(
-            "Clean up files",
+            "Clean up",
             "Each option shows what it would remove before anything is "
             "deleted.\n\n" + "\n\n".join(sections),
         )
         for rule in rules:
             alert.add_response(rule.rule_id, rule.title)
+        alert.add_response("app-leftovers", "App leftovers…")
+        alert.add_response("cleanup-residuals", "Residual configurations…")
         alert.add_response("cancel", "Cancel")
         # The safe answer owns the keyboard default: a reflexive Enter
         # must not start a cleaner.
@@ -812,6 +819,12 @@ class MaintenanceController:
         alert.present(self.window)
 
     def _on_package_cleanup_chosen(self, _alert, response):
+        if response == "app-leftovers":
+            self.on_app_leftovers_clicked()
+            return
+        if response == "cleanup-residuals":
+            self.on_cleanup_residuals_clicked()
+            return
         rule = cleanup_rules.get_rule(response)
         if rule is None:
             return  # "cancel" — or anything that is not a catalogue rule

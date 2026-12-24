@@ -239,7 +239,6 @@ class MainWindow(Adw.ApplicationWindow):
         direct_section = Gio.Menu()
         direct_section.append("Install apps…", "win.install")
         direct_section.append("Installed app updates…", "win.check-updates")
-        direct_section.append("Cleanup & residuals…", "win.cleanup-residuals")
         primary_menu_model.append_section(None, direct_section)
 
         # Grouped secondary actions. Three small submenus replace the old
@@ -255,8 +254,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         tools_menu = Gio.Menu()
         tools_menu.append("Refresh package sources…", "win.refresh-apt-lists")
-        tools_menu.append("Clean up files…", "win.clean-package-cache")
-        tools_menu.append("Clean up app leftovers…", "win.clean-app-leftovers")
+        tools_menu.append("Clean up…", "win.clean-package-cache")
         tools_menu.append("Enable APT repository…", "win.enable-apt-repo")
         tools_menu.append("Activity Log", "win.show-log")
         tools_menu.append("Keyboard Shortcuts", "win.shortcuts")

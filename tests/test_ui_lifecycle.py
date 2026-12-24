@@ -2641,7 +2641,6 @@ class AboutDialogAndMenuTests(_MainWindowHarness, unittest.TestCase):
             {
                 "Install apps…",
                 "Installed app updates…",
-                "Cleanup & residuals…",
                 "Settings…",
                 "About Appector",
                 "Quit",
@@ -2651,14 +2650,12 @@ class AboutDialogAndMenuTests(_MainWindowHarness, unittest.TestCase):
         for expected in (
             "Install apps…",
             "Installed app updates…",
-            "Cleanup & residuals…",
             "Export as CSV…",
             "Export as JSON…",
             "Create backup…",
             "Restore from backup…",
             "Refresh package sources…",
-            "Clean up files…",
-            "Clean up app leftovers…",
+            "Clean up…",
             "Enable APT repository…",
             "Activity Log",
             "Keyboard Shortcuts",
