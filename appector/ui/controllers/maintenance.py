@@ -781,44 +781,123 @@ class MaintenanceController:
             )
             return
 
-        sections = []
-        if user_rules:
-            sections.append(
-                "Your files\n"
-                + "\n\n".join(
-                    f"{rule.title} — {rule.summary}" for rule in user_rules
+        # A real dialog, not an alert: stacked as alert responses the
+        # chooser rendered 300x710 — a narrow tower of buttons with no
+        # close control, only Cancel. Adw.Dialog pins a readable width
+        # and the header bar supplies libadwaita's own close button
+        # (the same chrome contract as SettingsDialog).
+        dialog = Adw.Dialog()
+        dialog.set_title("Clean up")
+        dialog.set_content_width(560)
+
+        toolbar = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        header.set_show_back_button(False)
+        toolbar.add_top_bar(header)
+
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        content.set_margin_top(12)
+        content.set_margin_bottom(12)
+        content.set_margin_start(18)
+        content.set_margin_end(18)
+
+        intro = Gtk.Label(
+            label="Each option shows what it would remove before "
+            "anything is deleted."
+        )
+        intro.set_wrap(True)
+        intro.set_xalign(0.0)
+        content.append(intro)
+
+        def add_section(title, rows):
+            heading = Gtk.Label(label=title)
+            heading.add_css_class("heading")
+            heading.set_xalign(0.0)
+            heading.set_margin_top(14)
+            content.append(heading)
+            # An ActionRow is a ListBoxRow: only a Gtk.ListBox may hold
+            # it (libadwaita warns loudly about any other parent).
+            box = Gtk.ListBox()
+            box.add_css_class("boxed-list")
+            for response_id, row_title, subtitle in rows:
+                box.append(
+                    self._cleanup_choice_row(
+                        dialog, response_id, row_title, subtitle
+                    )
                 )
+            content.append(box)
+
+        if user_rules:
+            add_section(
+                "Your files",
+                [
+                    (rule.rule_id, rule.title, rule.summary)
+                    for rule in user_rules
+                ],
             )
         if system_rules:
-            sections.append(
-                "System (administrator)\n"
-                + "\n\n".join(
-                    f"{rule.title} — {rule.summary}" for rule in system_rules
-                )
+            add_section(
+                "System (administrator)",
+                [
+                    (rule.rule_id, rule.title, rule.summary)
+                    for rule in system_rules
+                ],
             )
-        sections.append(
-            "Other\n"
-            "App leftovers — folders left by uninstalled apps\n"
-            "Residual configurations — APT leftover config files"
+        add_section(
+            "Other",
+            [
+                (
+                    "app-leftovers",
+                    "App leftovers",
+                    "Folders left by uninstalled apps",
+                ),
+                (
+                    "cleanup-residuals",
+                    "Residual configurations",
+                    "APT leftover config files",
+                ),
+            ],
         )
-        alert = Adw.AlertDialog.new(
-            "Clean up",
-            "Each option shows what it would remove before anything is "
-            "deleted.\n\n" + "\n\n".join(sections),
-        )
-        for rule in rules:
-            alert.add_response(rule.rule_id, rule.title)
-        alert.add_response("app-leftovers", "App leftovers…")
-        alert.add_response("cleanup-residuals", "Residual configurations…")
-        alert.add_response("cancel", "Cancel")
-        # The safe answer owns the keyboard default: a reflexive Enter
-        # must not start a cleaner.
-        alert.set_default_response("cancel")
-        alert.set_close_response("cancel")
-        alert.connect("response", self._on_package_cleanup_chosen)
-        alert.present(self.window)
 
-    def _on_package_cleanup_chosen(self, _alert, response):
+        cancel = Gtk.Button(label="Cancel")
+        cancel.set_halign(Gtk.Align.END)
+        cancel.set_margin_top(16)
+        cancel.connect("clicked", lambda *_args: dialog.close())
+        content.append(cancel)
+
+        toolbar.set_content(content)
+        dialog.set_child(toolbar)
+        # The safe answer owns the initial focus: a reflexive Enter must
+        # not start a cleaner. ``map`` runs after libadwaita's own
+        # initial-focus pass, so the Cancel button wins.
+        dialog.connect("map", lambda *_args: cancel.grab_focus())
+        dialog.present(self.window)
+
+    def _cleanup_choice_row(self, dialog, response_id, title, subtitle):
+        """One choice in the Clean up chooser: an activatable row.
+
+        The catalogue id rides on the widget name so the dispatch and
+        the tests point at the same identifier the rules are keyed by.
+        Closing the dialog any other way (Cancel, Escape, the header
+        bar's close button) dispatches nothing — that is the cancel
+        answer.
+        """
+        row = Adw.ActionRow()
+        row.set_title(title)
+        if subtitle:
+            row.set_subtitle(subtitle)
+        row.set_name(response_id)
+        row.set_activatable(True)
+        row.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
+
+        def on_activated(*_args):
+            dialog.close()
+            self._on_package_cleanup_chosen(response_id)
+
+        row.connect("activated", on_activated)
+        return row
+
+    def _on_package_cleanup_chosen(self, response):
         if response == "app-leftovers":
             self.on_app_leftovers_clicked()
             return
@@ -1579,7 +1658,9 @@ class MaintenanceController:
         dialog = Gtk.Dialog(
             transient_for=self.window,
             modal=True,
-            title="Cleanup & residuals",
+            # Same name the chooser row and the docs use (§13.11): one
+            # vocabulary from shortcut to dialog.
+            title="Residual configurations",
             default_width=600,
         )
         dialog.set_resizable(True)

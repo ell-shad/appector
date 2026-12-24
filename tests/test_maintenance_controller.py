@@ -51,6 +51,15 @@ def _wait_until(predicate, timeout=3.0):
     return predicate()
 
 
+def _walk(widget):
+    """Depth-first yield of every descendant widget (tests assert on trees)."""
+    child = widget.get_first_child()
+    while child is not None:
+        yield child
+        yield from _walk(child)
+        child = child.get_next_sibling()
+
+
 def _application():
     """An unregistered Adw.Application: enough to parent a real window."""
     return Adw.Application(
@@ -167,7 +176,7 @@ class MaintenanceControllerTests(MainWindowHarness):
             window
             for window in Gtk.Window.list_toplevels()
             if isinstance(window, Gtk.Dialog)
-            and window.get_title() == "Cleanup & residuals"
+            and window.get_title() == "Residual configurations"
         ]
         self.assertEqual(len(dialogs), 1, "cleanup dialog was not shown")
         dialog = dialogs[0]
@@ -748,41 +757,119 @@ class UserCleanupFlowTests(MainWindowHarness):
         )
         return path
 
+    def _open_chooser(self, apt_path):
+        """Build the chooser for real, present it, and hand it back.
+
+        ``Adw.Dialog`` only materializes its widget tree on present, so
+        the test presents unparented — the same tree the user sees,
+        without depending on the harness window being mapped.
+        """
+        presented = []
+        real_present = maintenance.Adw.Dialog.present
+
+        def record(dialog, *_args, **_kwargs):
+            presented.append(dialog)
+            real_present(dialog)
+
+        with patch.object(
+            maintenance.Adw.Dialog, "present", record
+        ), patch.object(maintenance.shutil, "which", return_value=apt_path):
+            self.controller.on_package_cleanup_clicked()
+
+        self.assertTrue(presented, "the chooser was never presented")
+        dialog = presented[0]
+        self.addCleanup(self._close_quietly, dialog)
+        return dialog
+
     @staticmethod
-    def _chooser_ids():
-        """Patch the alert so the chooser's responses can be inspected."""
-        return patch.object(maintenance, "Adw")
+    def _close_quietly(dialog):
+        try:
+            if dialog.get_mapped() or dialog.get_root() is not None:
+                dialog.close()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _chooser_rows(dialog):
+        """Every choice row, keyed by the catalogue id on its name."""
+        return {
+            widget.get_name(): widget
+            for widget in _walk(dialog)
+            if isinstance(widget, Adw.ActionRow)
+        }
 
     def test_the_chooser_offers_user_rules_even_without_apt(self):
-        with self._chooser_ids() as adw, patch.object(
-            maintenance.shutil, "which", return_value=None
-        ):
-            alert = adw.AlertDialog.new.return_value
-            self.controller.on_package_cleanup_clicked()
+        dialog = self._open_chooser(None)
+        rows = self._chooser_rows(dialog)
 
-        ids = [call.args[0] for call in alert.add_response.call_args_list]
-        self.assertIn("user-trash", ids)
-        self.assertIn("thumbnails", ids)
-        self.assertNotIn("apt-cache", ids, "no APT rules without apt-get")
-        # The safe answer still owns the keyboard default.
-        alert.set_default_response.assert_called_once_with("cancel")
+        self.assertIn("user-trash", rows)
+        self.assertIn("thumbnails", rows)
+        self.assertNotIn("apt-cache", rows, "no APT rules without apt-get")
+        # The two extra flows always ride along.
+        self.assertIn("app-leftovers", rows)
+        self.assertIn("cleanup-residuals", rows)
+        # The safe answer stays a real, reachable button.
+        button_labels = [
+            child.get_label()
+            for widget in _walk(dialog)
+            if isinstance(widget, Gtk.Button)
+            for child in [widget.get_first_child()]
+            if isinstance(child, Gtk.Label)
+        ]
+        self.assertIn("Cancel", button_labels)
+
+    def test_the_chooser_is_a_closable_readable_dialog(self):
+        dialog = self._open_chooser(None)
+
+        # The reported bug: as an alert the chooser rendered 300 px wide
+        # with no close control. The dialog pins a readable width and
+        # libadwaita supplies exactly one framework close button.
+        self.assertGreaterEqual(dialog.get_content_width(), 480)
+        close_controls = [
+            widget
+            for widget in _walk(dialog)
+            if isinstance(widget, Gtk.Button)
+            and widget.get_action_name() in ("window.close", "sheet.close")
+        ]
+        self.assertEqual(
+            len(close_controls), 1, "expected one framework close control"
+        )
+        # The keyboard default: a reflexive Enter presses Cancel, not
+        # the first cleaner in the list.
+        focus = dialog.get_focus()
+        self.assertIsInstance(focus, Gtk.Button)
+        self.assertEqual(focus.get_label(), "Cancel")
 
     def test_the_chooser_offers_system_rules_when_apt_exists(self):
-        with self._chooser_ids() as adw, patch.object(
-            maintenance.shutil, "which", return_value="/usr/bin/apt-get"
-        ):
-            alert = adw.AlertDialog.new.return_value
-            self.controller.on_package_cleanup_clicked()
+        rows = self._chooser_rows(self._open_chooser("/usr/bin/apt-get"))
 
-        ids = [call.args[0] for call in alert.add_response.call_args_list]
-        self.assertIn("apt-cache", ids)
-        self.assertIn("user-trash", ids)
+        self.assertIn("apt-cache", rows)
+        self.assertIn("user-trash", rows)
+
+    def test_activating_a_choice_closes_then_dispatches(self):
+        dialog = self._open_chooser(None)
+        rows = self._chooser_rows(dialog)
+
+        with patch.object(
+            self.controller, "on_app_leftovers_clicked"
+        ) as leftovers, patch.object(dialog, "close") as close:
+            rows["app-leftovers"].emit("activated")
+
+        close.assert_called_once()
+        leftovers.assert_called_once()
+
+    def test_dismissing_the_chooser_dispatches_nothing(self):
+        flow_patcher = patch.object(self.window, "begin_flow")
+        with flow_patcher as begin:
+            dialog = self._open_chooser(None)
+            dialog.close()  # Cancel / Escape / the header close button
+        begin.assert_not_called()
 
     def test_an_unknown_response_never_starts_a_cleaner(self):
         flow_patcher = patch.object(self.window, "begin_flow")
         with flow_patcher as begin:
-            self.controller._on_package_cleanup_chosen(None, "cancel")
-            self.controller._on_package_cleanup_chosen(None, "../../etc")
+            self.controller._on_package_cleanup_chosen("cancel")
+            self.controller._on_package_cleanup_chosen("../../etc")
         begin.assert_not_called()
 
     def test_user_cleanup_previews_confirms_and_deletes(self):
@@ -791,7 +878,7 @@ class UserCleanupFlowTests(MainWindowHarness):
         with patch.object(
             self.window, "_show_confirm_dialog"
         ) as confirm, patch.object(self.window, "show_message") as message:
-            self.controller._on_package_cleanup_chosen(None, "user-trash")
+            self.controller._on_package_cleanup_chosen("user-trash")
             self.assertTrue(
                 _wait_until(lambda: confirm.called), "no consent dialog"
             )
@@ -818,7 +905,7 @@ class UserCleanupFlowTests(MainWindowHarness):
         with patch.object(
             self.window, "_show_confirm_dialog"
         ) as confirm:
-            self.controller._on_package_cleanup_chosen(None, "user-trash")
+            self.controller._on_package_cleanup_chosen("user-trash")
             self.assertTrue(
                 _wait_until(lambda: confirm.called), "no consent dialog"
             )
@@ -835,7 +922,7 @@ class UserCleanupFlowTests(MainWindowHarness):
         with patch.object(
             self.window, "_show_confirm_dialog"
         ) as confirm, patch.object(self.window, "show_message") as message:
-            self.controller._on_package_cleanup_chosen(None, "user-trash")
+            self.controller._on_package_cleanup_chosen("user-trash")
             self.assertTrue(
                 _wait_until(lambda: confirm.called), "no consent dialog"
             )
@@ -874,7 +961,7 @@ class UserCleanupFlowTests(MainWindowHarness):
 
     def test_an_empty_trash_reports_nothing_to_do(self):
         with patch.object(self.window, "show_message") as message:
-            self.controller._on_package_cleanup_chosen(None, "user-trash")
+            self.controller._on_package_cleanup_chosen("user-trash")
 
             self.assertTrue(
                 _wait_until(lambda: message.called), "no result shown"
