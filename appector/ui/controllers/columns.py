@@ -86,6 +86,81 @@ class ColumnsController:
         if 0 <= width < MIN_COLUMN_WIDTH:
             column.set_fixed_width(MIN_COLUMN_WIDTH)
 
+    def create_updates_column(self):
+        """The "Updates" column: shows "Update available" or a dash.
+
+        The row's ``has_update`` property drives the text; the cell
+        follows the GObject property so a background check updates the
+        column in place without a rebuild.
+        """
+        factory = Gtk.SignalListItemFactory()
+        factory.connect("setup", self.on_setup_updates_cell)
+        factory.connect("bind", self.on_bind_updates_cell)
+        factory.connect("unbind", self.on_unbind_updates_cell)
+
+        column = Gtk.ColumnViewColumn.new("Updates", factory)
+        expression = Gtk.PropertyExpression.new(AppItem, None, "has_update")
+        sorter = Gtk.CustomSorter.new(
+            lambda a, b, _ud=None: (bool(b.has_update) - bool(a.has_update))
+        )
+        column.set_sorter(sorter)
+        column.set_resizable(True)
+        column.set_expand(False)
+        column.connect(
+            "notify::fixed-width", self._keep_column_above_minimum
+        )
+        return column
+
+    def on_setup_updates_cell(self, factory, list_item):
+        label = Gtk.Label()
+        label.set_xalign(0.0)
+        label.set_halign(Gtk.Align.START)
+        label.add_css_class("caption")
+        list_item.set_child(label)
+        list_item._updates_label = label
+
+    def on_bind_updates_cell(self, factory, list_item):
+        item = list_item.get_item()
+        label = getattr(list_item, "_updates_label", None)
+        if item is None or label is None:
+            return
+
+        def sync(*_args):
+            has = bool(getattr(item, "has_update", False))
+            label.set_label("Update available" if has else "—")
+            if has:
+                label.add_css_class("success")
+            else:
+                label.remove_css_class("success")
+
+        # Follow the GObject property so a background check updates the
+        # cell in place without rebinding the row. The detail must be the
+        # canonical dash form: notify::has_update matches nothing.
+        watch = getattr(label, "_updates_watch", None)
+        if watch is not None:
+            watched, handler = watch
+            try:
+                watched.disconnect(handler)
+            except (TypeError, RuntimeError):
+                pass
+        handler = item.connect("notify::has-update", sync)
+        label._updates_watch = (item, handler)
+        sync()
+
+    def on_unbind_updates_cell(self, factory, list_item):
+        label = getattr(list_item, "_updates_label", None)
+        if label is None:
+            return
+        watch = getattr(label, "_updates_watch", None)
+        if watch is None:
+            return
+        watched, handler = watch
+        label._updates_watch = None
+        try:
+            watched.disconnect(handler)
+        except (TypeError, RuntimeError):
+            pass
+
     def sync_last_column_expand(self):
         """Give the spare width to the last visible column.
 
@@ -415,14 +490,6 @@ class ColumnsController:
         duplicate_label.add_css_class("caption")
         duplicate_label.add_css_class("dim-label")
         box.append(duplicate_label)
-        # Phase 2 (R2 step 5): shown while this row's (manager, package)
-        # is in the last check's id set; the bind below watches the
-        # AppItem property so a new check updates the badge in place.
-        update_badge = Gtk.Label(label="Update available")
-        update_badge.add_css_class("update-badge")
-        update_badge.set_visible(False)
-        box.append(update_badge)
-        list_item._update_badge = update_badge
 
         list_item.set_child(box)
 
@@ -459,51 +526,10 @@ class ColumnsController:
         if duplicate_label:
             duplicate_label.set_visible(bool(getattr(item, "is_duplicate", False)))
 
-        self._watch_update_badge(list_item, item)
-
         self.set_image_from_icon(image, getattr(item, "icon", ""))
 
     def on_unbind_name_cell(self, factory, list_item):
-        """Drop the ``has_update`` watch so a recycled row holds no item."""
-        badge = getattr(list_item, "_update_badge", None)
-        if badge is None:
-            return
-        watch = getattr(badge, "_update_watch", None)
-        if watch is None:
-            return
-        watched_item, handler_id = watch
-        badge._update_watch = None
-        try:
-            watched_item.disconnect(handler_id)
-        except (TypeError, RuntimeError):
-            pass
-
-    @staticmethod
-    def _watch_update_badge(list_item, item):
-        """Keep the badge in step with ``item.has_update`` live.
-
-        The id set changes after a check without the row being rebound,
-        so the badge follows the GObject property instead of being read
-        once at bind time.
-        """
-        badge = getattr(list_item, "_update_badge", None)
-        if badge is None:
-            return
-        watch = getattr(badge, "_update_watch", None)
-        if watch is not None:
-            watched_item, handler_id = watch
-            try:
-                watched_item.disconnect(handler_id)
-            except (TypeError, RuntimeError):
-                pass
-            badge._update_watch = None
-
-        def sync(*_args):
-            badge.set_visible(bool(item.has_update))
-
-        handler_id = item.connect("notify::has_update", sync)
-        badge._update_watch = (item, handler_id)
-        sync()
+        pass  # no per-row watches to drop
 
     def _icon_pixbuf_cache(self):
         """Decoded file icons, kept across list rebuilds (G-06)."""

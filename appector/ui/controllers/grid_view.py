@@ -160,7 +160,8 @@ class GridViewController:
                 card._update_watch = None
             card._update_watch = (
                 item,
-                item.connect("notify::has_update", sync_extra),
+                # Canonical dash form: notify::has_update matches nothing.
+                item.connect("notify::has-update", sync_extra),
             )
             sync_extra()
         # G-02: the grid card asks for 40 px; the shared helper must not

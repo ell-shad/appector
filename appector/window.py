@@ -315,6 +315,7 @@ class MainWindow(Adw.ApplicationWindow):
         version_column = self.columns.create_column(
             "Version", "version", expand=False
         )
+        updates_column = self.columns.create_updates_column()
 
         self.installed_column = self.columns.create_column(
             "Installed",
@@ -328,6 +329,7 @@ class MainWindow(Adw.ApplicationWindow):
             source_column,
             manager_column,
             version_column,
+            updates_column,
             self.installed_column,
         ]:
             self.column_view.append_column(column)
@@ -335,6 +337,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.column_widgets = {
             "marked": marked_column, "name": name_column, "source": source_column,
             "manager": manager_column, "version": version_column,
+            "updates": updates_column,
             "installed": self.installed_column,
         }
 

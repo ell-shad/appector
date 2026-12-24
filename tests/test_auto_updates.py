@@ -1675,6 +1675,53 @@ class UpdateBadgeTests(unittest.TestCase):
 
         self.assertTrue(self.window.filtering.filter_func(self.appimage))
 
+    def test_the_updates_column_exists_after_version(self):
+        titles = [column.get_title() for column
+                  in self.window.column_view.get_columns()]
+        self.assertIn("Updates", titles)
+        self.assertLess(
+            titles.index("Updates"), titles.index("Installed"),
+            "Updates sits between Version and Installed",
+        )
+
+    def test_the_updates_cell_follows_the_flag_live(self):
+        column = self.window.column_widgets["updates"]
+        factory = column.get_factory()
+
+        class _Row:
+            def __init__(self):
+                self.child = None
+                self.item = None
+
+            def set_child(self, child):
+                self.child = child
+
+            def get_child(self):
+                return self.child
+
+            def set_item(self, item):
+                self.item = item
+
+            def get_item(self):
+                return self.item
+
+        row = _Row()
+        columns = self.window.columns
+        columns.on_setup_updates_cell(factory, row)
+        row.set_item(self.firefox)
+        columns.on_bind_updates_cell(factory, row)
+
+        label = row.get_child()
+        self.assertEqual(label.get_label(), "—")
+
+        self._apply(["APT:firefox"])
+        self.assertEqual(label.get_label(), "Update available")
+
+        self._apply([])
+        self.assertEqual(label.get_label(), "—")
+
+        columns.on_unbind_updates_cell(factory, row)
+
     def test_clear_filters_resets_the_chip(self):
         self._apply(["APT:firefox"])
         self.window.updates_only_toggle.set_active(True)

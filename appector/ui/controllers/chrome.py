@@ -53,13 +53,6 @@ class ChromeController:
         .manager-appimage { background-color: rgba(38, 162, 105, 0.15); }
         .manager-manual { background-color: rgba(145, 65, 172, 0.15); }
         .manager-leftover { background-color: rgba(119, 118, 123, 0.15); }
-        .update-badge {
-            font-size: 0.8em;
-            font-weight: bold;
-            border-radius: 6px;
-            padding: 1px 6px;
-            background-color: rgba(52, 120, 246, 0.18);
-        }
         .app-grid-card {
             border-radius: 12px;
             padding: 2px;
