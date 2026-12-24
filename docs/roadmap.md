@@ -817,7 +817,7 @@ copied from GPL BleachBit.
 
 ### 13.11 Follow-up batch — bug screenshots and UI polish
 
-**Status: implemented and tested** (December 2026), five independent
+**Status: implemented and tested** (December 2026), independent
 commits, each with its tests:
 
 1. **Failure-message curation** (bug screenshots): a helper reply of
@@ -841,16 +841,36 @@ commits, each with its tests:
    leftovers…" in Tools) collapse into a single **Tools → Clean up…**
    item whose chooser also offers **App leftovers…** and **Residual
    configurations…**; both flows are unchanged behind their new entry
-   point (`win.cleanup-residuals` stays as a keyboard shortcut/action).
+   point (`win.cleanup-residuals` stays as a keyboard shortcut/action,
+   relabelled "Residual configurations"). The chooser itself is an
+   `Adw.Dialog` — 560 px content width, a header bar carrying
+   libadwaita's close control, Cancel owning the initial focus so a
+   reflexive Enter never starts a cleaner. Stacked as
+   `Adw.AlertDialog` responses it rendered 300×710: a narrow tower of
+   nine buttons with no close button at all.
 5. **Updates column**: a dedicated **Updates** column between Version
    and Installed shows "Update available"/"—" and sorts by the flag;
    the Name-column badge is gone (grid badge kept). While wiring the
    cell: the GObject notify detail must be the canonical dash form
    (`notify::has-update`) — `notify::has_update` matches nothing, which
    is why the old badge and the grid card badge never updated live.
+6. **Review follow-ups**: cleanup preferences (`cleanup_min_age_hours`,
+   `cleanup_keep_paths`, `auto_clean_leftovers`) join `RESTOREABLE` —
+   a backup/restore no longer silently reverts them — and a restore
+   now filters through `settings.valid_restore()` (known keys, values
+   that pass their validator: a backup is untrusted input, while
+   `settings.update()` trusts its caller); the auto-clean policy
+   deduplicates into `app_leftovers.auto_clean_after()`, shared by the
+   batch and details completion paths, each of which only formats the
+   outcome; `RemovalController` defines `_batch_cancel` from
+   construction so a completion handler can always read it; ruff runs
+   clean again (an unused sorter expression in the Updates column).
 
-**Tests:** new cases in `tests/test_maintenance_controller.py`,
-`tests/test_regressions.py`, `tests/test_app_leftovers.py`
-(`CleanAfterRemovalTests`), `tests/test_auto_updates.py`
-(`UpdateBadgeTests`) and menu-label expectations in
-`tests/test_ui_lifecycle.py`.
+**Tests:** new cases in `tests/test_maintenance_controller.py` (the
+chooser's dialog shape: width, one close control, initial focus,
+dispatch), `tests/test_regressions.py`, `tests/test_app_leftovers.py`
+(`CleanAfterRemovalTests`, `AutoCleanAfterTests`),
+`tests/test_auto_updates.py` (`UpdateBadgeTests`), menu-label
+expectations and the batch auto-clean wiring in
+`tests/test_ui_lifecycle.py`, the Settings switch in
+`tests/test_settings.py` and restore filtering in `tests/test_backup.py`.
