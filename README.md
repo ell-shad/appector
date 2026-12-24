@@ -28,6 +28,10 @@ Flatpak, AppImage, and detected manual installs; install local `.deb`,
 - Uninstall existing apps installed from different sources: manually, APT, snap, AppImage, Flatpak. Batch uninstall is also supported.
 - Install applications from .deb, .AppImage, .flatpakref files or directly from FlatHub URL/ID. Batch install is also supported, as well as drag & drop.
 - Find duplicate application in the system.
+- Every launcher of a multi-app package gets its own row (SoftMaker
+  FreeOffice shows PlanMaker, TextMaker and Presentations separately);
+  marking any of its rows marks the package once, and removal uninstalls
+  it once.
 - Check for application updates in one place. (APT, Snap and Flatpak
   installed apps; manually installed apps and AppImages are not checked)- Export existing app list as CSV or JSON.
 - Create a portable backup (app inventory, settings, staged marks, and
@@ -35,15 +39,20 @@ Flatpak, AppImage, and detected manual installs; install local `.deb`,
 - (EXPERIMENTAL)Remove APT, Flatpak residuals.
 - Clean your Trash, your stale `/tmp`/`/var/tmp` files and the thumbnail
   cache, plus the APT package cache, obsolete cached package versions and
-  the cached package lists (**Tools → Clean up files…**): each option is
+  the cached package lists (**Tools → Clean up…**): each option is
   measured first, confirmed, and — for the system rules — executed
   through the privileged helper against a built-in rule, with no custom
   paths or scripts. Age threshold and keep list live in **Settings… →
-  Cleanup**.
+  Cleanup**. The three cleanup entries are one chooser — **Tools → Clean
+  up…** lists your files, the system rules, **App leftovers…** and
+  **Residual configurations…** in one dialog.
 - Remove folders left behind by applications you uninstalled
-  (**Tools → Clean up app leftovers…**): offered only when the system's
+  (**Tools → Clean up… → App leftovers…**): offered only when the system's
   own records prove the app is gone, with exact paths and sizes, your
   keep list and age threshold, and a re-check right before deletion.
+  **Settings… → Cleanup → Auto-remove leftovers on uninstall** cleans
+  them right after a successful removal instead of waiting for you to
+  ask.
 - Filter the app list by scope: all items, applications only, or system items only.
 
 ## Architecture
@@ -273,7 +282,8 @@ conffiles under:
 The backup is written by the privileged helper and includes a `manifest.json`
 and copies under `files/`. Appector keeps only the newest 10 complete purge
 backups and prunes older ones (incomplete backups are deleted first), with a
-500 MiB total-size cap. Use **Cleanup & residuals… → Browse…** to inspect the
+500 MiB total-size cap. Use **Clean up… → Residual configurations… →
+Browse…** to inspect the
 saved manifests and file records. Every complete backup offers **Restore
 conffiles…**, and the cleanup dialog offers **Undo last purge…** for the
 newest purge. Both preview the exact packages and paths, require confirmation
@@ -293,7 +303,10 @@ additional files, which is why the simulation is the authoritative preview.
 
 ### Cleaning files, caches and app leftovers
 
-**Tools → Clean up files…** offers built-in cleaners in two groups.
+**Tools → Clean up…** opens one chooser listing every cleaner — your
+files, the system rules, **App leftovers…** and **Residual
+configurations…** — and each option opens its existing preview. The
+built-in cleaners come in two groups.
 
 **Your files** (no administrator rights needed): your **Trash**, your own
 stale files in `/tmp` and `/var/tmp` (six hours old or more, never
@@ -318,7 +331,7 @@ package lists are updated again (**Tools → Refresh package sources…**).
 Packages themselves are never removed by these cleaners — use autoremove
 for orphaned dependencies.
 
-**Your uninstalled apps' leftovers** (**Tools → Clean up app leftovers…**)
+**Your uninstalled apps' leftovers** (**Tools → Clean up… → App leftovers…**)
 are found in-process, without administrator rights: this touches only your
 own folders. A folder is offered only when the system's own records prove
 its application is gone, matched by **exact name** — a Debian package
@@ -462,7 +475,8 @@ at any time:
     another operation is running;
   - the banner offers **Review**, which re-runs the interactive check so
     the report you act on is always fresh, and rows found to have an
-    update are badged with **Update available** — the **Has updates**
+    update are flagged in the **Updates** column (**Update available**,
+    otherwise a dash) — the **Has updates**
     filter chip narrows the list to them;
   - if one package source fails, the remaining results are still shown
     and marked partial with the time of the last successful check;
