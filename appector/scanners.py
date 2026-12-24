@@ -626,7 +626,11 @@ def get_apt_source_map(package_names: list[str]) -> dict[str, str]:
         import apt_pkg
 
         apt_pkg.init()
-        cache = apt_pkg.Cache()
+        # None = no OpProgress: the default reports cache-building
+        # progress as text on stdout, which would corrupt
+        # `appector list --json` (and litter the GUI's terminal).
+        # python-apt documents Cache(None) as silent.
+        cache = apt_pkg.Cache(None)
     except (ImportError, OSError, SystemError) as error:
         logger.warning(
             "python-apt is unavailable; APT install sources will be incomplete: %s",
