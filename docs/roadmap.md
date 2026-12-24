@@ -874,3 +874,109 @@ dispatch), `tests/test_regressions.py`, `tests/test_app_leftovers.py`
 expectations and the batch auto-clean wiring in
 `tests/test_ui_lifecycle.py`, the Settings switch in
 `tests/test_settings.py` and restore filtering in `tests/test_backup.py`.
+
+---
+
+## 14. Next backlog — post-§13.11, recommended implementation order
+
+**Status: planned** (December 2026). Twelve candidates from the
+post-§13.11 brainstorm, sequenced by effort/impact. Every item keeps
+the Phase 0 safety model (root helper, per-action polkit, plan binding,
+no root GUI; user-scope work in-process) and learns from BleachBit
+without copying GPL code. Waves 1–4 are the recommended head of the
+queue (`N-1 → N-5 → N-6 → N-7`); N-2…N-4 are day-sized polish that can
+be picked off between waves; N-8…N-12 wait for a concrete need.
+
+### Wave 1 — N-1 Persist the column layout (days)
+
+The window remembers its size, view mode and search… but not the table
+the user actually arranged. `ui.json` gains two keys and the header
+gains a column chooser.
+
+* **Widths:** `Gtk.ColumnViewColumn.get_fixed_width()` returns `-1`
+  until something sets it — a user drag is exactly the moment the value
+  becomes real. Save `columns: {key: {"width": int}}` only for widths
+  `>= 0`; `-1` columns keep content sizing on restore (the reason the
+  old `ui_state.py` gave up on widths: `get_width()` does not exist in
+  GTK 4, and blanket-restoring `set_fixed_width` froze content-sized
+  columns — neither problem applies to the `-1` sentinel). The
+  existing `notify::fixed-width` → `MIN_COLUMN_WIDTH` guard keeps
+  honoured on restore.
+* **Visibility:** a **Columns** popover next to the table/grid toggle
+  (`Gtk.MenuButton`, `view-column-symbolic`) listing every entry of
+  `window.column_widgets` as a check button with its column title
+  ("Marked", "Name", "Origin", "Type", "Version", "Updates",
+  "Installed"). Saved as `columns: {key: {"visible": bool}}`; the last
+  visible column can never be unchecked. Every toggle runs
+  `columns.sync_last_column_expand()` and `window.save_ui_state()`
+  immediately (the view-mode button precedent).
+* **Sort:** read back through `Gtk.ColumnViewSorter`
+  (`get_primary_sort_column()` / `get_primary_sort_order()`), saved as
+  `sort: {column: key|None, "order": "ascending"|"descending"}`,
+  restored with `column_view.sort_by_column(...)`. Restore runs *after*
+  the default "Name ascending" is applied so a saved sort wins; an
+  unknown key or an unreadable shape is dropped, never fatal.
+* **Tests:** a second window over the same `XDG_STATE_HOME` must come
+  back with the arranged table (width, hidden column, sort column and
+  direction round trip); the chooser refuses to hide the last visible
+  column; unknown saved keys are ignored; the popover lists exactly
+  the built columns.
+
+### Wave 2 — N-5 CLI / headless mode (weeks)
+
+`appector --list --json`, `--updates`, `--remove <id>… --yes` for
+scripting, reusing the existing stack — the controllers stay thin, so
+the CLI talks to `scanners`/`actions`/`plans` directly and must not
+import `appector.ui`. Ship read-only verbs first (list, updates,
+leftovers), then removal behind the same preview → plan → helper chain
+(pkexec works headless). Exit codes and stable JSON are the contract;
+tests drive the parser without GTK.
+
+### Wave 3 — N-6 "Storage health" dashboard (weeks)
+
+One surface that synthesises scanners that already exist: biggest apps
+by size, leftover folders, Flatpak unused runtimes, Snap disabled
+revisions, duplicate groups (§F-06), APT autoremove candidates — each
+row entering the *existing* flows (no new removal paths). Read-only
+aggregation first; presentation as a Tools page or a dialog off
+`Tools → Clean up…`, whichever fits the layout better.
+
+### Wave 4 — N-7 Install by double-click / drag-drop (weeks)
+
+Drop a `.deb` / `.flatpak` / AppImage on the window (or a desktop
+MIME association / `appector install <path>` CLI verb from N-5) → the
+existing review flow: parse → plan-bound preview → consent → helper.
+Appector becomes something a file manager can hand packages to; the
+`.deb` path already has staging + hash + plan binding in `helper.py`.
+
+### Between waves — day-sized polish
+
+* **N-2 Chooser type-ahead:** a `Gtk.SearchEntry` atop the §13.11
+  chooser filtering its rows by title/summary; Escape clears first,
+  closes second.
+* **N-3 Update-all + off-thread auto-clean:** an "Update all" button
+  in the existing update results dialog; `auto_clean_after` moves off
+  the main loop through `run_async` with the report marshalled back
+  via `GLib.idle_add` (a huge leftover tree currently pauses the UI).
+* **N-4 Shortcuts-label test:** one table-driven test asserting the
+  `SHORTCUT_GROUPS` labels still match the menu vocabulary, so labels
+  can never drift again (the "Cleanup and residuals" case).
+
+### Later — bigger bets (need-driven)
+
+* **N-8 Post-removal report:** after a batch, a saved report (state
+  dir, `0600`) listing removed packages, paths the keep list
+  *protected*, and residual configs intentionally left, each with a
+  "clean now" link into the existing flows.
+* **N-9 Phase 4 system-scope leftovers** (§13.7 deferral): new helper
+  action re-measuring root-side, plan-bound, per-action polkit — the
+  last piece of the cleanup story.
+* **N-10 Snap disabled revisions:** detect `snap list --all` disabled
+  revisions, offer cleanup via supported snapd commands (roadmap §8
+  deferral; low urgency on modern snapd).
+* **N-11 Disk-usage visualization:** size bars/treemap per app using
+  an offscreen GSK render (the §13.11 screenshot probe proved the
+  technique); memorable answer to "what eats my 40 GB".
+* **N-12 Changelog pane per update:** `apt changelog` / Flatpak commit
+  messages behind the "Update available" flag, turning it into a
+  decision.
