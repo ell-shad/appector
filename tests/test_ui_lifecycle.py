@@ -253,6 +253,156 @@ class MainWindowLifecycleTests(unittest.TestCase):
         self.assertIsNotNone(state)
         self.assertEqual(state["view_mode"], "grid")
 
+    # -- column layout persistence (§14 N-1) -------------------------
+
+    @staticmethod
+    def _destroy_widget(widget):
+        try:
+            widget.destroy()
+        except Exception:
+            pass
+
+    def _second_window(self):
+        """A fresh window over the same state dir — a restart."""
+        window = MainWindow(self.app)
+        self.addCleanup(self._destroy_widget, window)
+        # Same as setUp: the mocked startup scan never finishes itself.
+        window.populate_apps([], [], flow=window.coordinator.flow)
+        return window
+
+    def _chooser_checks(self):
+        """The header Columns popover's check buttons, keyed by label."""
+        checks = {}
+
+        def walk(widget):
+            child = widget.get_first_child()
+            while child is not None:
+                if isinstance(child, Gtk.CheckButton):
+                    checks[child.get_label()] = child
+                walk(child)
+                child = child.get_next_sibling()
+
+        walk(self.window.columns_button.get_popover())
+        return checks
+
+    def test_the_arranged_table_survives_a_restart(self):
+        columns = self.window.column_widgets
+        columns["source"].set_visible(False)
+        columns["version"].set_fixed_width(177)
+        self.window.column_view.sort_by_column(
+            columns["installed"], Gtk.SortType.DESCENDING
+        )
+
+        self.window.save_ui_state()
+
+        window = self._second_window()
+        again = window.column_widgets
+
+        self.assertFalse(again["source"].get_visible(), "hidden column returned")
+        self.assertEqual(again["version"].get_fixed_width(), 177)
+        sorter = window.column_view.get_sorter()
+        self.assertIs(sorter.get_primary_sort_column(), again["installed"])
+        self.assertEqual(
+            sorter.get_primary_sort_order(), Gtk.SortType.DESCENDING
+        )
+
+    def test_an_unsorted_table_stays_unsorted_after_a_restart(self):
+        # column=None is GTK's unsorted state; it must survive as such
+        # instead of falling back to the Name default.
+        self.window.column_view.sort_by_column(None, Gtk.SortType.ASCENDING)
+        self.window.save_ui_state()
+
+        window = self._second_window()
+
+        sorter = window.column_view.get_sorter()
+        self.assertIsNone(sorter.get_primary_sort_column())
+
+    def test_a_save_does_not_freeze_content_sized_columns(self):
+        # The -1 sentinel: GTK writes fixed-width only when the user
+        # drags a divider. Show the window real frames and confirm an
+        # untouched column never gains a width, so a restore keeps it
+        # sizing to its content.
+        self.window.present()
+        self.assertTrue(_wait_until(lambda: self.window.get_mapped()))
+        _wait_until(lambda: False, timeout=0.2)  # pump real frames
+
+        self.assertEqual(
+            self.window.column_widgets["name"].get_fixed_width(), -1
+        )
+        self.window.save_ui_state()
+        self.assertNotIn("width", self._ui_state()["columns"]["name"])
+
+    def test_the_column_chooser_lists_every_column_and_persists_visibility(self):
+        checks = self._chooser_checks()
+        titles = {
+            column.get_title()
+            for column in self.window.column_widgets.values()
+        }
+        self.assertEqual(set(checks), titles)
+
+        checks["Origin"].set_active(False)
+
+        self.assertFalse(self.window.column_widgets["source"].get_visible())
+        # The choice is on disk the moment it is made … (column keys
+        # are the property names: Origin is "source")
+        self.assertFalse(self._ui_state()["columns"]["source"]["visible"])
+        # … and a restart comes back the same way.
+        self.assertFalse(
+            self._second_window().column_widgets["source"].get_visible()
+        )
+
+    def test_the_chooser_never_hides_the_last_visible_column(self):
+        checks = self._chooser_checks()
+        for label, check in checks.items():
+            if label == "Name":
+                continue
+            check.set_active(False)
+
+        name_column = self.window.column_widgets["name"]
+        self.assertTrue(name_column.get_visible())
+
+        checks["Name"].set_active(False)
+
+        self.assertTrue(checks["Name"].get_active(), "the refusal must show")
+        self.assertTrue(name_column.get_visible())
+
+    def test_unknown_saved_layout_keys_are_ignored(self):
+        # A ui.json from another build, or a hand-edited one: nothing
+        # in it may crash the window or reshape the table.
+        path = Path(self.state_home) / "appector" / "ui.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "columns": {
+                        "gone": {"visible": False, "width": 120},
+                        "name": {"width": "wide", "visible": True},
+                        "source": {"width": -50, "visible": True},
+                        "version": "tall",
+                    },
+                    "sort": {"column": "gone", "order": "sideways"},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        window = self._second_window()
+
+        self.assertTrue(
+            all(
+                column.get_visible()
+                for column in window.column_widgets.values()
+            ),
+            "no saved entry may hide or drop a column",
+        )
+        sorter = window.column_view.get_sorter()
+        self.assertIs(
+            sorter.get_primary_sort_column(), window.column_widgets["name"]
+        )
+        self.assertEqual(
+            sorter.get_primary_sort_order(), Gtk.SortType.ASCENDING
+        )
+
 
 class _MainWindowHarness:
     """A real MainWindow with scanning and on-disk state isolated per test."""

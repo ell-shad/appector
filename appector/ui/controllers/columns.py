@@ -44,6 +44,75 @@ class ColumnsController:
 
     def __init__(self, window):
         self.window = window
+        self._chooser_box = None
+
+    # ------------------------------------------------------------
+    # Columns chooser (§14 N-1): which columns are visible
+    # ------------------------------------------------------------
+
+    def build_column_chooser(self):
+        """The popover shell for the header's Columns button.
+
+        The header is built before the columns exist, so this only
+        makes the container; ``populate_chooser`` fills it once the
+        saved layout has been restored.
+        """
+        popover = Gtk.Popover()
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.set_margin_top(12)
+        box.set_margin_bottom(12)
+        box.set_margin_start(12)
+        box.set_margin_end(12)
+
+        heading = Gtk.Label(label="Columns")
+        heading.add_css_class("heading")
+        heading.set_xalign(0.0)
+        box.append(heading)
+
+        self._chooser_box = box
+        popover.set_child(box)
+        return popover
+
+    def populate_chooser(self):
+        """One check button per built column, starting from its state."""
+        if self._chooser_box is None or getattr(
+            self, "_chooser_populated", False
+        ):
+            return
+        self._chooser_populated = True
+
+        for key, column in self.window.column_widgets.items():
+            title = column.get_title() or key
+            check = Gtk.CheckButton(label=title)
+            check.set_active(bool(column.get_visible()))
+            check.connect("toggled", self._on_column_toggled, key, column)
+            self._chooser_box.append(check)
+
+    def _on_column_toggled(self, check, key, column):
+        """Apply a chooser toggle; the last visible column stays put.
+
+        The immediate save follows the view-mode precedent: the choice
+        is on disk before the popover closes, so a crash cannot lose it.
+        """
+        visible = bool(check.get_active())
+
+        if not visible:
+            others = [
+                other
+                for other_key, other in self.window.column_widgets.items()
+                if other_key != key and other.get_visible()
+            ]
+            if not others:
+                # Refuse the click: flipping the switch back re-enters
+                # this handler once with active=True and changes
+                # nothing on screen.
+                check.set_active(True)
+                return
+
+        column.set_visible(visible)
+        self.sync_last_column_expand()
+        self.window.save_ui_state()
 
     def create_column(
         self,

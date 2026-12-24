@@ -1,13 +1,26 @@
 """Persisted UI state (A-01 extraction).
 
 Owns the window's ``ui.json``: the path, the tolerant load, the save
-(audit line instead of a traceback on failure) and the restore
-(window size, installed-column visibility).
+(readable audit line instead of a traceback on failure) and the restore
+(window size, table layout, view mode).
 
-Column widths are not stored. The save read `GtkColumnViewColumn.get_width()`,
-which does not exist in GTK 4, so no width was ever saved; applying one at
-startup can only use `set_fixed_width()`, which overrides the width the
-content asks for. The columns size to their content instead.
+The table layout is three things:
+
+* **widths** — ``Gtk.ColumnViewColumn.get_fixed_width()`` returns ``-1``
+  until something sets it, and a user drag is exactly that moment. Only
+  widths ``>= 0`` are saved, so columns the user never touched keep
+  sizing to their content on restore (the old attempt stored
+  ``get_width()``, which does not exist in GTK 4, and blanket-reading
+  ``fixed_width`` would have frozen every content-sized column);
+* **visibility** — written by the header's Columns chooser and
+  re-applied here, with ``sync_last_column_expand`` so the last visible
+  column takes the spare width again;
+* **sort** — read back through ``Gtk.ColumnViewSorter`` (primary column
+  + order) and restored with ``sort_by_column``, *after* the window has
+  applied its default "Name ascending", so a saved sort wins.
+
+Everything is shape-checked: a missing or corrupt key is dropped, and
+a column this build does not know is ignored, never fatal.
 
 The window keeps one delegate — ``save_ui_state`` — because the grid
 controller persists its view state through it; its own init, map and
@@ -16,10 +29,19 @@ restore call sites reroute here directly.
 
 import json
 
-from gi.repository import GLib
+import gi
+
+gi.require_version("Gtk", "4.0")
+
+from gi.repository import GLib, Gtk
 
 from .._proc import _log_action
 from ..paths import write_private_json
+
+# A saved width at or below 0 is not a width (0 is nonsense, -1 is
+# GTK's "never sized" sentinel); the columns controller's own
+# MIN_COLUMN_WIDTH guard raises anything too small on application.
+MIN_RESTORED_WIDTH = 1
 
 
 class UiState:
@@ -56,11 +78,147 @@ class UiState:
                 pass
             state["view_mode"] = self.window.view_mode
 
+            # The table layout travels too; both pieces are read from
+            # the live widgets, so a stub window without them saves the
+            # previous state instead of inventing one.
+            columns = self._column_state()
+            if columns:
+                state["columns"] = columns
+            else:
+                state.pop("columns", None)
+
+            sort = self._sort_state()
+            if sort is not None:
+                state["sort"] = sort
+            else:
+                state.pop("sort", None)
+
             write_private_json(self._ui_state_path(), state)
         except Exception as error:
             # Saving view state is a convenience, but a failure should not
             # vanish silently: leave an audit line instead of a traceback.
             _log_action(f"UI_STATE_SAVE_FAILED error={error}")
+
+    def _column_state(self):
+        """``{key: {"visible": bool, "width": int?}}`` for every column.
+
+        Widths below 0 are GTK's "never sized" sentinel and are left
+        out, so those columns keep sizing to their content on restore.
+        """
+        columns = getattr(self.window, "column_widgets", None)
+        if not isinstance(columns, dict) or not columns:
+            return {}
+
+        state = {}
+        for key, column in columns.items():
+            try:
+                entry = {"visible": bool(column.get_visible())}
+                width = column.get_fixed_width()
+            except Exception:
+                continue
+            if isinstance(width, int) and width >= 0:
+                entry["width"] = int(width)
+            state[str(key)] = entry
+        return state
+
+    def _sort_state(self):
+        """``{"column": key|None, "order": "ascending"/"descending"}``.
+
+        The view's ``Gtk.ColumnViewSorter`` is the only place GTK keeps
+        both halves; a column outside ``column_widgets`` means the state
+        does not describe this window, and the caller drops it.
+        """
+        view = getattr(self.window, "column_view", None)
+        columns = getattr(self.window, "column_widgets", None)
+        if view is None or not isinstance(columns, dict) or not columns:
+            return None
+
+        try:
+            sorter = view.get_sorter()
+            if sorter is None:
+                return None
+            primary = sorter.get_primary_sort_column()
+            order = sorter.get_primary_sort_order()
+        except Exception:
+            return None
+
+        keys = {column: key for key, column in columns.items()}
+        if primary is not None and primary not in keys:
+            return None
+
+        descending = str(getattr(order, "value_nick", "")) == "descending"
+        return {
+            "column": keys.get(primary),
+            "order": "descending" if descending else "ascending",
+        }
+
+    def _restore_columns(self, state):
+        """Apply saved visibility/widths; shape problems are dropped."""
+        saved = state.get("columns")
+        columns = getattr(self.window, "column_widgets", None)
+        if not isinstance(saved, dict) or not isinstance(columns, dict):
+            return
+
+        changed = False
+        for key, entry in saved.items():
+            column = columns.get(key)
+            if column is None or not isinstance(entry, dict):
+                continue  # a column this build does not know
+
+            if isinstance(entry.get("visible"), bool):
+                try:
+                    column.set_visible(entry["visible"])
+                    changed = True
+                except Exception:
+                    pass
+
+            width = entry.get("width")
+            # bool is an int subclass: ``true`` must not become a width.
+            if isinstance(width, int) and not isinstance(width, bool):
+                if width >= MIN_RESTORED_WIDTH:
+                    try:
+                        column.set_fixed_width(width)
+                        changed = True
+                    except Exception:
+                        pass
+
+        if changed:
+            try:
+                self.window.columns.sync_last_column_expand()
+            except Exception:
+                pass
+
+    def _restore_sort(self, state):
+        """Re-apply the saved sort; runs after the window's default."""
+        saved = state.get("sort")
+        columns = getattr(self.window, "column_widgets", None)
+        view = getattr(self.window, "column_view", None)
+        if not isinstance(saved, dict) or not isinstance(columns, dict):
+            return
+        if view is None:
+            return
+
+        order = saved.get("order")
+        direction = (
+            Gtk.SortType.DESCENDING
+            if order == "descending"
+            else Gtk.SortType.ASCENDING
+        )
+
+        key = saved.get("column")
+        if key is None:
+            column = None  # sorted by nothing: clear the default
+        else:
+            column = columns.get(key) if isinstance(key, str) else None
+            if column is None:
+                return  # unknown column: keep the window's default
+
+        try:
+            view.sort_by_column(column, direction)
+        except (AttributeError, TypeError):
+            # Older GTK without sort_by_column, or a build that refuses
+            # an unsorted request: the default stays.
+            pass
 
     def restore_ui_state(self):
         state = self.load_ui_state()
@@ -79,6 +237,8 @@ class UiState:
             state.pop("show_installed_column")
             write_private_json(self._ui_state_path(), state)
 
+        self._restore_columns(state)
+        self._restore_sort(state)
 
     def on_map_once(self, *_args):
         """Re-assert the saved window size the first time the window is shown.

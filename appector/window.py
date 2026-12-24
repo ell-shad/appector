@@ -206,6 +206,18 @@ class MainWindow(Adw.ApplicationWindow):
         view_controls.append(self.grid_view_button)
         header.pack_start(view_controls)
 
+        # Column chooser beside the view toggles: which columns you see
+        # is display mode, like table/grid (§14 N-1). The popover shell
+        # exists now; its check buttons are filled by
+        # ``columns.populate_chooser`` once the saved layout is applied.
+        self.columns_button = Gtk.MenuButton(
+            icon_name="view-column-symbolic",
+            tooltip_text="Columns",
+        )
+        _set_accessible_label(self.columns_button, "Columns")
+        self.columns_button.set_popover(self.columns.build_column_chooser())
+        header.pack_start(self.columns_button)
+
         # Header count label: shows what is actually on screen, so the
         # subtitle is never stale after filtering.
         self.count_label = Gtk.Label(label="")
@@ -344,7 +356,6 @@ class MainWindow(Adw.ApplicationWindow):
         # The last visible column fills the rest of the window.
         self.columns.sync_last_column_expand()
 
-        self.ui_state.restore_ui_state()
         self.connect("close-request", self.on_close_request)
         # A window of the right size should open at that size, not just hint it.
         self.connect("map", self._on_map_once)
@@ -357,6 +368,14 @@ class MainWindow(Adw.ApplicationWindow):
         sorter = self.column_view.get_sorter()
         if sorter:
             self.sort_model.set_sorter(sorter)
+
+        # The default ordering is in place first, then the saved layout
+        # (§14 N-1): a saved sort beats the default, and hidden/narrow
+        # columns come back exactly as the user arranged them.
+        self.ui_state.restore_ui_state()
+
+        # The chooser starts from the restored state, not from defaults.
+        self.columns.populate_chooser()
 
         scrolled = Gtk.ScrolledWindow()
         scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
