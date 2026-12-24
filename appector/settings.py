@@ -89,6 +89,7 @@ DEFAULTS = {
     # because the root helper accepts a rule id and no path.
     "cleanup_keep_paths": [],  # absolute paths user rules must preserve
     "cleanup_min_age_hours": 0,  # 0 = each rule's own age cutoff
+    "auto_clean_leftovers": False,  # auto-remove app leftovers after uninstall
 }
 
 # The subset a backup may carry and a restore may write back (roadmap
@@ -209,9 +210,11 @@ _VALIDATORS = {
     "auto_backup_dir": _is_optional_text,
     "last_auto_backup": _is_timestamp,
     # Cleanup preferences: a keep list of absolute paths (it only ever
-    # narrows a rule) and an age threshold in whole hours.
+    # narrows a rule), an age threshold in whole hours, and the auto-clean
+    # toggle for leftovers after uninstall.
     "cleanup_keep_paths": _is_keep_paths,
     "cleanup_min_age_hours": _is_age_hours,
+    "auto_clean_leftovers": _is_bool,
 }
 
 

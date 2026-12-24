@@ -400,5 +400,114 @@ class ReverifyTests(unittest.TestCase):
         self.assertIn("could not be verified", warnings[0])
 
 
+class CleanAfterRemovalTests(unittest.TestCase):
+    """Auto-clean after uninstall: targeted, keep-aware, fail-closed."""
+
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.home = Path(home.name)
+        home_patcher = patch.dict(os.environ, {"HOME": home.name})
+        home_patcher.start()
+        self.addCleanup(home_patcher.stop)
+
+    @staticmethod
+    def _stub_dpkg(installed=(), removed=()):
+        return patch.object(
+            app_leftovers,
+            "_dpkg_package_states",
+            return_value=(set(installed), set(removed)),
+        )
+
+    def _folder(self, relative, file_bytes=4):
+        path = self.home / relative
+        path.mkdir(parents=True, exist_ok=True)
+        if file_bytes:
+            (path / "data.bin").write_bytes(b"x" * file_bytes)
+        return path
+
+    def test_flatpak_leftover_is_cleaned_after_removal(self):
+        target = self._folder(".var/app/org.example.Gone")
+        with patch.object(
+            app_leftovers, "_flatpak_installed_ids", return_value=set()
+        ):
+            folders, files, size, notes = app_leftovers.clean_after_removal(
+                "Flatpak", "org.example.Gone"
+            )
+        self.assertEqual(folders, 1)
+        self.assertEqual(files, 1)
+        self.assertEqual(size, 4)
+        self.assertEqual(notes, [])
+        self.assertFalse(target.exists())
+
+    def test_flatpak_leftover_is_kept_when_app_is_still_installed(self):
+        target = self._folder(".var/app/org.example.Live")
+        with patch.object(
+            app_leftovers,
+            "_flatpak_installed_ids",
+            return_value={"org.example.Live"},
+        ):
+            folders, _files, _size, notes = app_leftovers.clean_after_removal(
+                "Flatpak", "org.example.Live"
+            )
+        self.assertEqual(folders, 0)
+        self.assertTrue(any("still installed" in n for n in notes))
+        self.assertTrue(target.exists())
+
+    def test_apt_leftover_is_cleaned_after_removal(self):
+        target = self._folder(".config/oldapp")
+        with self._stub_dpkg(removed={"oldapp"}):
+            folders, files, size, notes = app_leftovers.clean_after_removal(
+                "APT", "oldapp"
+            )
+        self.assertEqual(folders, 1)
+        self.assertEqual(files, 1)
+        self.assertFalse(target.exists())
+
+    def test_apt_leftover_is_kept_when_package_is_still_installed(self):
+        target = self._folder(".config/liveapp")
+        with self._stub_dpkg(installed={"liveapp"}):
+            folders, _files, _size, notes = app_leftovers.clean_after_removal(
+                "APT", "liveapp"
+            )
+        self.assertEqual(folders, 0)
+        self.assertTrue(any("still installed" in n for n in notes))
+        self.assertTrue(target.exists())
+
+    def test_kept_path_is_respected_in_auto_clean(self):
+        target = self._folder(".config/keptapp")
+        with self._stub_dpkg(removed={"keptapp"}):
+            folders, _files, _size, _notes = app_leftovers.clean_after_removal(
+                "APT", "keptapp", keep=(str(target),)
+            )
+        self.assertEqual(folders, 0)
+        self.assertTrue(target.exists())
+
+    def test_no_leftover_returns_zero(self):
+        with self._stub_dpkg(removed={"nowhere"}):
+            folders, files, size, notes = app_leftovers.clean_after_removal(
+                "APT", "nowhere"
+            )
+        self.assertEqual((folders, files, size), (0, 0, 0))
+        self.assertEqual(notes, [])
+
+    def test_unknown_manager_is_reported(self):
+        folders, _files, _size, notes = app_leftovers.clean_after_removal(
+            "Unknown", "pkg"
+        )
+        self.assertEqual(folders, 0)
+        self.assertTrue(any("Unsupported manager" in n for n in notes))
+
+    def test_unreadable_flatpak_registry_fails_closed(self):
+        with patch.object(
+            app_leftovers, "_flatpak_installed_ids", return_value=None
+        ):
+            folders, _files, _size, notes = app_leftovers.clean_after_removal(
+                "Flatpak", "org.example.App"
+            )
+        self.assertEqual(folders, 0)
+        self.assertTrue(any("could not be read" in n for n in notes))
+
+
 if __name__ == "__main__":
     unittest.main()

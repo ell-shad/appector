@@ -27,6 +27,7 @@ from ...actions import (
     get_removal_size_estimate,
     prepare_apt_batch_preview,
 )
+from ... import settings
 from ...policy import can_remove, removal_risk_rows
 from ..confirm_dialog import ConfirmPlanDialog
 from ..dialogs import confirm_flow
@@ -366,6 +367,32 @@ class RemovalController:
         if dialog is not None and detailed:
             dialog.append_output("")
             dialog.append_output(detailed)
+
+        # Auto-clean leftovers after successful removals (Settings toggle).
+        auto_clean = settings.current().get("auto_clean_leftovers", False)
+        if auto_clean and success_count > 0:
+            from ... import app_leftovers as _al
+            keep = tuple(settings.current()["cleanup_keep_paths"])
+            min_age = settings.current()["cleanup_min_age_hours"]
+            for app, success, _msg in results:
+                if not success:
+                    continue
+                manager = str(getattr(app, "manager", ""))
+                pkg = str(getattr(app, "package_id", ""))
+                if not pkg or manager not in {"APT", "Flatpak", "Snap"}:
+                    continue
+                folders, files, size, notes = _al.clean_after_removal(
+                    manager, pkg, keep=keep, min_age_hours=min_age
+                )
+                if folders:
+                    if dialog is not None:
+                        dialog.append_output(
+                            f"Leftovers removed: {folders} folder(s), "
+                            f"{files} file(s), {size} bytes"
+                        )
+                    for note in notes:
+                        if dialog is not None:
+                            dialog.append_output(f"  {note}")
 
         stopped = self._batch_cancel.cancelled and any(
             (message or "").startswith((CANCELLED_MESSAGE, NOT_STARTED_MESSAGE))

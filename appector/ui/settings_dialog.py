@@ -169,8 +169,22 @@ class SettingsDialog(Adw.Dialog):
         )
         self.cleanup_keep_row.connect("apply", self._on_cleanup_keep_applied)
 
+        self.auto_clean_leftovers_row = Adw.SwitchRow()
+        self.auto_clean_leftovers_row.set_title("Auto-remove leftovers on uninstall")
+        self.auto_clean_leftovers_row.set_subtitle(
+            "After a successful removal, offer to delete the app's "
+            "leftover folders (Flatpak data, Snap data, APT config)."
+        )
+        self.auto_clean_leftovers_row.set_active(
+            values["auto_clean_leftovers"]
+        )
+        self.auto_clean_leftovers_row.connect(
+            "notify::active", self._on_auto_clean_leftovers_changed
+        )
+
         cleanup.add(self.cleanup_age_row)
         cleanup.add(self.cleanup_keep_row)
+        cleanup.add(self.auto_clean_leftovers_row)
         page.add(cleanup)
 
         # Adw.Dialog ships no chrome of its own: without a header bar the
@@ -221,6 +235,10 @@ class SettingsDialog(Adw.Dialog):
                 cleanup_min_age_hours=CLEANUP_AGE_CHOICES[index][1]
             )
             self._on_change()
+
+    def _on_auto_clean_leftovers_changed(self, row, *_args):
+        settings_store.update(auto_clean_leftovers=row.get_active())
+        self._on_change()
 
     def _on_cleanup_keep_applied(self, row, *_args):
         """Store the keep list when the user presses Enter/Apply.

@@ -577,3 +577,98 @@ def clean(leftover, *, keep=(), min_age_hours=0, now=None):
     # removes a directory root, because this application is gone.
     _prune_root(leftover.path, _keep_rels(keep, roots))
     return True, deleted.files, deleted.bytes, "; ".join(caveats)
+
+
+def clean_after_removal(
+    manager: str,
+    package_id: str,
+    *,
+    keep: tuple[str, ...] = (),
+    min_age_hours: int = 0,
+    now=None,
+) -> tuple[int, int, int, list[str]]:
+    """Offer to clean one app's leftover folders right after uninstall.
+
+    Called from the removal flow when the Settings toggle is enabled.
+    Only the invoking user's own folders are touched; no helper, no
+    polkit. Returns ``(folders_removed, files, bytes, notes)``.
+
+    The candidate set is computed from the identity that was just
+    removed: Flatpak ``~/.var/app/<id>``, Snap ``~/snap/<name>``, and
+    APT config/cache/share directories whose exact name equals the
+    package. Each candidate is filtered by the keep list and the
+    minimum age, then re-verified against the registry (the app must
+    not have come back) before ``clean()`` runs.
+    """
+    warnings: list[str] = []
+    candidates: list[tuple[str, str, str]] = []  # (path, kind, name)
+
+    home = Path.home()
+
+    if manager == "Flatpak":
+        kind = KIND_FLATPAK
+        ids = _flatpak_installed_ids()
+        if ids is None:
+            return 0, 0, 0, ["Flatpak registry could not be read."]
+        if package_id in ids:
+            return 0, 0, 0, [f"{package_id} is still installed."]
+        candidate = home / ".var" / "app" / package_id
+        if candidate.is_dir() and not candidate.is_symlink():
+            candidates.append((str(candidate), kind, package_id))
+    elif manager == "Snap":
+        kind = KIND_SNAP
+        names = _snap_installed_names()
+        if names is None:
+            return 0, 0, 0, ["Snap registry could not be read."]
+        if package_id in names:
+            return 0, 0, 0, [f"{package_id} is still installed."]
+        candidate = home / "snap" / package_id
+        if candidate.is_dir() and not candidate.is_symlink():
+            candidates.append((str(candidate), kind, package_id))
+    elif manager == "APT":
+        kind = KIND_PACKAGE
+        try:
+            installed, _removed = _dpkg_package_states()
+        except OSError as error:
+            return 0, 0, 0, [f"Package state could not be read: {error}"]
+        if package_id in installed or _owned_by_installed(package_id, installed):
+            return 0, 0, 0, [f"{package_id} is still installed."]
+        for base in (home / ".config", home / ".cache", home / ".local" / "share"):
+            for entry in _existing_dirs(base):
+                if entry.name == package_id:
+                    candidates.append((str(entry), kind, package_id))
+                    break  # one match per base is enough
+    else:
+        return 0, 0, 0, [f"Unsupported manager: {manager}"]
+
+    if not candidates:
+        return 0, 0, 0, []
+
+    # Apply keep list and age; re-verify each candidate before cleaning.
+    still_left, verify_warnings = reverify(
+        [
+            Leftover(path=path, kind=kind, name=name)
+            for path, kind, name in candidates
+        ]
+    )
+    warnings.extend(verify_warnings)
+
+    total_folders = 0
+    total_files = 0
+    total_bytes = 0
+    for leftover in still_left:
+        if _is_kept(leftover.path, keep):
+            continue
+        ok, files, size, message = clean(
+            leftover, keep=keep, min_age_hours=min_age_hours, now=now
+        )
+        if ok:
+            total_folders += 1
+            total_files += files
+            total_bytes += size
+            if message:
+                warnings.append(f"{leftover.path}: {message}")
+        else:
+            warnings.append(f"{leftover.path}: {message}")
+
+    return total_folders, total_files, total_bytes, warnings
