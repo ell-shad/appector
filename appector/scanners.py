@@ -885,13 +885,6 @@ def scan_apt() -> list[AppEntry]:
         for package_id, names in by_package.items():
             if package_id in seen_packages:
                 continue
-
-            # A package may own several launchers, and some of them can be
-            # malformed (missing the [Desktop Entry] header, for example).
-            # Try every candidate rather than parsing only names[0]: one
-            # broken file must not hide the whole package — SoftMaker
-            # FreeOffice owns six desktop files, three valid and three
-            # header-less, and the old first-only choice dropped it.
             base_name = _base_package_name(package_id).lower()
             candidates = sorted(
                 names,
@@ -901,14 +894,25 @@ def scan_apt() -> list[AppEntry]:
                 ),
             )
 
-            chosen = None
-            parsed = None
-            saw_hidden = False
+            # A package may own several launchers, and each of them is a
+            # separate app row: one-package-per-row hid TextMaker and
+            # Presentations behind PlanMaker, because only the single
+            # "best" desktop file was kept (F-2 picked one file so a
+            # malformed first choice could not hide the package; the loop
+            # below now tries every candidate instead of stopping at the
+            # first usable one). Files can also be malformed (missing the
+            # [Desktop Entry] header — FreeOffice ships three of those),
+            # hidden on purpose (NoDisplay helpers: normal, not a
+            # failure), or duplicates of an entry already emitted (a user
+            # override of the same launcher), so each candidate is
+            # filtered before it earns a row.
+            emitted: set[tuple[str, str]] = set()
             malformed = False
+            saw_hidden = False
             for candidate in candidates:
                 path = directory / candidate
                 parsed = parse_desktop_file(str(path))
-                name, _categories, no_display, hidden, _icon, exec_line = parsed
+                name, categories, no_display, hidden, icon, exec_line = parsed
                 if no_display or hidden:
                     # Intentionally hidden launchers are normal, not a
                     # discovery failure (NoDisplay helper entries, for
@@ -918,13 +922,33 @@ def scan_apt() -> list[AppEntry]:
                 if not name:
                     malformed = True
                     continue
-                # Prefer an entry that can actually launch, but accept a
-                # named entry without Exec to match the historical fallback
-                # to the package id in exec_name.
-                chosen = path
-                if exec_line:
-                    break
-            if chosen is None or parsed is None:
+                # Prefer entries that can actually launch, but accept a
+                # named entry without Exec to match the historical
+                # fallback to the package id in exec_name.
+                exec_name = normalize_exec(exec_line) or package_id.lower()
+                identity = (name, exec_name)
+                if identity in emitted:
+                    continue
+                emitted.add(identity)
+                apps.append(
+                    AppEntry(
+                        name=name,
+                        manager="APT",
+                        source="APT / Debian",
+                        package_id=package_id,
+                        version=versions.get(package_id, ""),
+                        installed_at=None,
+                        category=map_categories(categories),
+                        is_gui_app=True,
+                        details=str(path),
+                        icon=icon,
+                        exec_name=exec_name,
+                    )
+                )
+
+            if not emitted:
+                # The package is only marked seen when it really produced
+                # a row: a later directory may still hold a usable file.
                 if malformed or not saw_hidden:
                     logger.warning(
                         "APT package %s owns desktop files but none is a "
@@ -933,28 +957,7 @@ def scan_apt() -> list[AppEntry]:
                         ", ".join(candidates),
                     )
                 continue
-
-            path = chosen
-            name, categories, _no_display, _hidden, icon, exec_line = parsed
             seen_packages.add(package_id)
-
-            exec_name = normalize_exec(exec_line) or package_id.lower()
-
-            apps.append(
-                AppEntry(
-                    name=name,
-                    manager="APT",
-                    source="APT / Debian",
-                    package_id=package_id,
-                    version=versions.get(package_id, ""),
-                    installed_at=None,
-                    category=map_categories(categories),
-                    is_gui_app=True,
-                    details=str(path),
-                    icon=icon,
-                    exec_name=exec_name,
-                )
-            )
 
     if apps:
         package_ids = [app.package_id for app in apps]

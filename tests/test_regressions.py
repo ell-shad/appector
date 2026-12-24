@@ -473,7 +473,7 @@ class F2DebDiscoveryTests(unittest.TestCase):
     """F-2: a package's broken first desktop file hid the whole .deb app."""
 
     def test_scan_apt_falls_back_to_a_valid_owned_desktop_file(self):
-        """SoftMaker FreeOffice: one package, six files, three valid."""
+        """SoftMaker FreeOffice: one package, six files, three valid launchers."""
         import tempfile
 
         package_id = "softmaker-freeoffice-2024"
@@ -536,13 +536,16 @@ class F2DebDiscoveryTests(unittest.TestCase):
                 apps = scanners.scan_apt()
 
         matching = [app for app in apps if app.package_id == package_id]
-        self.assertEqual(len(matching), 1)
-        app = matching[0]
-        self.assertEqual(app.name, "FreeOffice 2024 Planmaker")
-        self.assertEqual(app.manager, "APT")
-        self.assertTrue(app.is_gui_app)
-        self.assertIn("planmaker-free24.desktop", app.details)
-        self.assertEqual(app.exec_name, "planmaker24free")
+        self.assertEqual(len(matching), 3, "three launchers per package")
+        names = {app.name for app in matching}
+        self.assertEqual(names, {"FreeOffice 2024 Planmaker",
+                                   "FreeOffice 2024 Textmaker",
+                                   "FreeOffice 2024 Presentations"})
+        for app in matching:
+            self.assertEqual(app.manager, "APT")
+            self.assertTrue(app.is_gui_app)
+            self.assertIn(".desktop", app.details)
+            self.assertIn("24free", app.exec_name)
 
     def test_scan_apt_does_not_mark_a_package_seen_for_an_invalid_entry(self):
         """If the only owned file is unusable, the package is not listed."""

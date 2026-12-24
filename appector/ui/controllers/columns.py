@@ -318,7 +318,7 @@ class ColumnsController:
             self.window.marked_keys.discard(key)
 
         self.window.save_marked_keys()
-        self._apply_mark_state([item])
+        self._apply_mark_state()  # apply to all rows sharing the same key
 
     def _apply_mark_state(self, items=None):
         """Apply the mark set to the live rows (G-06: incremental).

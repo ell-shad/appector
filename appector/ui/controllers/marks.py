@@ -84,11 +84,31 @@ class MarksController:
     # ------------------------------------------------------------
 
     def get_marked_entries(self):
-        return [
+        """Marked apps, one row per removal unit.
+
+        APT/Flatpak/Snap rows share a key by design when one package
+        carries several launchers (FreeOffice): marking any of them
+        marks the package, so the batch must plan and run the removal
+        once instead of three times.
+        """
+        entries = [
             app
             for app in self.window.current_apps
             if app_key(app) in self.window.marked_keys
         ]
+        # Dedup by key for managers where a single package can have
+        # several launchers. Manual/AppImage rows are kept distinct.
+        seen = set()
+        unique = []
+        for app in entries:
+            manager = str(getattr(app, "manager", ""))
+            if manager in {"APT", "Flatpak", "Snap"}:
+                key = app_key(app)
+                if key in seen:
+                    continue
+                seen.add(key)
+            unique.append(app)
+        return unique
 
     def update_marked_ui(self):
         marked_entries = self.get_marked_entries()

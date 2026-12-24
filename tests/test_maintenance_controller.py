@@ -1009,6 +1009,122 @@ class AppLeftoverFlowTests(MainWindowHarness):
         clean.assert_not_called()
         self.assertTrue(self.root.exists(), "declining deletes nothing")
 
+    def test_incremental_merge_keeps_same_key_rows_with_different_details(self):
+        from appector.models import AppEntry
+        first = AppEntry(
+            name="PlanMaker 2024",
+            manager="APT",
+            source="APT / Debian",
+            package_id="softmaker-freeoffice-2024",
+            details="/usr/share/applications/planmaker-2024.desktop",
+            exec_name="planmaker24free",
+        )
+        second = AppEntry(
+            name="TextMaker 2024",
+            manager="APT",
+            source="APT / Debian",
+            package_id="softmaker-freeoffice-2024",
+            details="/usr/share/applications/textmaker-2024.desktop",
+            exec_name="textmaker24free",
+        )
+        with patch.object(self.window, "show_message"):
+            self.window.populate_apps([first, second])
+            self.assertTrue(
+                _wait_until(
+                    lambda: self.window.selection.get_n_items() == 2
+                ),
+                "both rows must be present after populate",
+            )
+            # Second scan with the same rows: both must survive the merge.
+            self.window.scanning.populate_apps(
+                [first, second],
+                source_status=("APT", "ok", ""),
+                incremental=True,
+            )
+            self.assertTrue(
+                _wait_until(
+                    lambda: self.window.selection.get_n_items() == 2
+                ),
+                "incremental merge must not drop the second row",
+            )
+
+    def test_get_marked_entries_dedups_by_key_for_multi_launcher_packages(self):
+        from appector.models import AppEntry
+        first = AppEntry(
+            name="PlanMaker 2024",
+            manager="APT",
+            source="APT / Debian",
+            package_id="softmaker-freeoffice-2024",
+            details="/usr/share/applications/planmaker-2024.desktop",
+            exec_name="planmaker24free",
+        )
+        second = AppEntry(
+            name="TextMaker 2024",
+            manager="APT",
+            source="APT / Debian",
+            package_id="softmaker-freeoffice-2024",
+            details="/usr/share/applications/textmaker-2024.desktop",
+            exec_name="textmaker24free",
+        )
+        with patch.object(self.window, "show_message"):
+            self.window.populate_apps([first, second])
+            self.assertTrue(
+                _wait_until(
+                    lambda: self.window.selection.get_n_items() == 2
+                ),
+                "both rows must be present",
+            )
+            self.window.marked_keys.add("APT::softmaker-freeoffice-2024")
+            marked = self.window.marks.get_marked_entries()
+            self.assertEqual(
+                len(marked), 1, "dedup by key for multi-launcher packages"
+            )
+
+    def test_toggling_one_row_marks_the_shared_key(self):
+        from appector.models import AppEntry
+        first = AppEntry(
+            name="PlanMaker 2024",
+            manager="APT",
+            source="APT / Debian",
+            package_id="softmaker-freeoffice-2024",
+            details="/usr/share/applications/planmaker-2024.desktop",
+            exec_name="planmaker24free",
+        )
+        second = AppEntry(
+            name="TextMaker 2024",
+            manager="APT",
+            source="APT / Debian",
+            package_id="softmaker-freeoffice-2024",
+            details="/usr/share/applications/textmaker-2024.desktop",
+            exec_name="textmaker24free",
+        )
+        with patch.object(self.window, "show_message"):
+            self.window.populate_apps([first, second])
+            self.assertTrue(
+                _wait_until(
+                    lambda: self.window.selection.get_n_items() == 2
+                ),
+                "both rows must be present",
+            )
+            # Simulate toggling the checkbox on the first row.
+            self.window.columns.on_check_toggled(
+                Mock(get_active=lambda: True), first
+            )
+            self.assertIn(
+                "APT::softmaker-freeoffice-2024", self.window.marked_keys
+            )
+            # Both rows show as marked (same key).
+            for pos in range(self.window.list_store.get_n_items()):
+                item = self.window.list_store.get_item(pos)
+                self.assertTrue(item.marked, "both rows share the key")
+            # Untoggle one row: key removed.
+            self.window.columns.on_check_toggled(
+                Mock(get_active=lambda: False), second
+            )
+            self.assertNotIn(
+                "APT::softmaker-freeoffice-2024", self.window.marked_keys
+            )
+
     def test_a_failed_folder_ends_the_flow_failed_for_review(self):
         leftover = self._leftover(self.root)
         with self._scan_finds([leftover]), self._plan_dialog() as plan_cls, \
