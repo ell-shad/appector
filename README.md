@@ -413,6 +413,26 @@ Staged removal marks are a to-do list, not a scheduled operation: they are
 restored between sessions so an unfinished selection survives a restart, but
 removal never happens without a fresh preview and confirmation.
 
+### Headless commands
+
+Three read-only commands run without the GUI — and without libadwaita,
+so they also work over SSH:
+
+```bash
+appector list --json      # every installed app as typed JSON rows
+appector updates          # APT/Flatpak/Snap updates; exit 100 = updates exist
+appector leftovers --json # folders removed applications left behind
+```
+
+JSON goes to stdout and warnings/notes to stderr, so
+`appector list --json | jq` is never polluted. Exit codes: `0` success,
+`1` failure or an incomplete answer, `2` usage error, and `100` for
+`updates` when updates are available (the dnf convention). None of the
+commands ever asks for administrator authorization: like the GUI they
+run as your user, and privileged work stays behind the polkit helper.
+`leftovers` only detects — cleaning stays in **Tools → Clean up…**.
+`appector <command> --help` documents each verb.
+
 ## Appector updates and network use
 
 **Check for Appector updates…** is a manual action in the About dialog

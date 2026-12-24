@@ -879,8 +879,10 @@ expectations and the batch auto-clean wiring in
 
 ## 14. Next backlog — post-§13.11, recommended implementation order
 
-**Status: planned** (December 2026). Twelve candidates from the
-post-§13.11 brainstorm, sequenced by effort/impact. Every item keeps
+**Status: in progress** (December 2026). Twelve candidates from the
+post-§13.11 brainstorm, sequenced by effort/impact. N-1 (persisted
+column layout) and N-5's read-only verbs have shipped; the rest is
+planned. Every item keeps
 the Phase 0 safety model (root helper, per-action polkit, plan binding,
 no root GUI; user-scope work in-process) and learns from BleachBit
 without copying GPL code. Waves 1–4 are the recommended head of the
@@ -924,13 +926,23 @@ gains a column chooser.
 
 ### Wave 2 — N-5 CLI / headless mode (weeks)
 
-`appector --list --json`, `--updates`, `--remove <id>… --yes` for
-scripting, reusing the existing stack — the controllers stay thin, so
-the CLI talks to `scanners`/`actions`/`plans` directly and must not
-import `appector.ui`. Ship read-only verbs first (list, updates,
-leftovers), then removal behind the same preview → plan → helper chain
-(pkexec works headless). Exit codes and stable JSON are the contract;
-tests drive the parser without GTK.
+**Read-only verbs shipped** — `appector list | updates | leftovers`,
+each with `--json`. Subcommands rather than the flags sketched here:
+each verb owns its options (`--keep`, `--min-age-hours`) and its own
+`--help`, and a leading verb dispatches in `main.py` before the GUI
+parser sees it, so `appector file.deb` is untouched. The CLI talks to
+`scanners`/`actions`/`app_leftovers` directly and must not import
+`appector.ui` (a subprocess test pins the whole chain free of `gi`).
+Exit codes are the contract: `0` success, `1` failure or an incomplete
+answer, `2` usage error, `100` = updates available (dnf convention);
+JSON on stdout, diagnostics on stderr. One source bug surfaced while
+building it: python-apt's `Cache()` prints apt progress on stdout at C
+level — `Cache(None)` silences it, which also stops the noise in the
+GUI's terminal.
+
+Still to come: removal verbs behind the same preview → plan → helper
+chain (pkexec works headless) — never a `--force` bypass of the plan
+binding.
 
 ### Wave 3 — N-6 "Storage health" dashboard (weeks)
 
