@@ -19,7 +19,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import Adw, GLib, Gtk
+from gi.repository import Adw, Gdk, GLib, Gtk
 
 from ..._proc import _log_action
 from ... import app_leftovers, cleanup, cleanup_rules, settings
@@ -809,6 +809,58 @@ class MaintenanceController:
         intro.set_xalign(0.0)
         content.append(intro)
 
+        # N-2: type-ahead over the rows below. Sections are collected
+        # so the filter can empty them wholesale — a heading over an
+        # invisible list would just be noise.
+        search = Gtk.SearchEntry()
+        search.set_placeholder_text("Filter options…")
+        search.set_hexpand(True)
+        content.append(search)
+
+        sections = []  # (heading, list box, [(row, title, subtitle)])
+
+        def apply_filter(entry):
+            # "changed" rather than SearchEntry's own "search-changed":
+            # that one waits out a delay, which would make the filter
+            # (and the tests) lag a keystroke for no benefit at this
+            # row count.
+            query = entry.get_text().strip().casefold()
+            visible_total = 0
+            for heading, box, section_rows in sections:
+                visible = 0
+                for row, row_title, subtitle in section_rows:
+                    match = (
+                        not query
+                        or query in row_title.casefold()
+                        or query in subtitle.casefold()
+                    )
+                    row.set_visible(match)
+                    visible += match
+                heading.set_visible(visible > 0)
+                box.set_visible(visible > 0)
+                visible_total += visible
+            no_match.set_visible(bool(query) and visible_total == 0)
+
+        search.connect("changed", apply_filter)
+
+        # Escape clears a typed filter first; only an empty filter
+        # lets the key through to the dialog, which then closes.
+        escape_keys = Gtk.EventControllerKey()
+
+        def on_escape(_controller, keyval, _keycode, _state):
+            if keyval != Gdk.KEY_Escape:
+                return False
+            if search.get_text():
+                search.set_text("")
+                return True
+            return False
+
+        escape_keys.connect("key-pressed", on_escape)
+        search.add_controller(escape_keys)
+        # Reachable for tests: this PyGObject exposes no
+        # widget.get_controllers() getter.
+        search.escape_controller = escape_keys
+
         def add_section(title, rows):
             heading = Gtk.Label(label=title)
             heading.add_css_class("heading")
@@ -819,13 +871,15 @@ class MaintenanceController:
             # it (libadwaita warns loudly about any other parent).
             box = Gtk.ListBox()
             box.add_css_class("boxed-list")
+            section_rows = []
             for response_id, row_title, subtitle in rows:
-                box.append(
-                    self._cleanup_choice_row(
-                        dialog, response_id, row_title, subtitle
-                    )
+                row = self._cleanup_choice_row(
+                    dialog, response_id, row_title, subtitle
                 )
+                box.append(row)
+                section_rows.append((row, row_title, subtitle or ""))
             content.append(box)
+            sections.append((heading, box, section_rows))
 
         if user_rules:
             add_section(
@@ -858,6 +912,13 @@ class MaintenanceController:
                 ),
             ],
         )
+
+        no_match = Gtk.Label(label="No options match your filter.")
+        no_match.add_css_class("dim-label")
+        no_match.set_xalign(0.0)
+        no_match.set_margin_top(14)
+        no_match.set_visible(False)
+        content.append(no_match)
 
         cancel = Gtk.Button(label="Cancel")
         cancel.set_halign(Gtk.Align.END)

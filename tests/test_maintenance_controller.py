@@ -32,7 +32,7 @@ try:
     gi.require_version("Gtk", "4.0")
     gi.require_version("Adw", "1")
 
-    from gi.repository import Adw, GLib, Gtk
+    from gi.repository import Adw, Gdk, GLib, Gtk
 
     from appector.ui.controllers import maintenance
     from appector.window import MainWindow
@@ -845,6 +845,92 @@ class UserCleanupFlowTests(MainWindowHarness):
 
         self.assertIn("apt-cache", rows)
         self.assertIn("user-trash", rows)
+
+    @staticmethod
+    def _chooser_search(dialog):
+        """The type-ahead entry atop the chooser, if it has one."""
+        for widget in _walk(dialog):
+            if isinstance(widget, Gtk.SearchEntry):
+                return widget
+        return None
+
+    @staticmethod
+    def _visible_rows(dialog):
+        return {
+            name
+            for name, row in UserCleanupFlowTests._chooser_rows(dialog).items()
+            if row.get_visible()
+        }
+
+    @staticmethod
+    def _heading_visible(dialog, title):
+        for widget in _walk(dialog):
+            if (
+                isinstance(widget, Gtk.Label)
+                and widget.get_label() == title
+            ):
+                return widget.get_visible()
+        return None
+
+    def test_the_chooser_filters_its_rows_as_you_type(self):
+        # N-2: type-ahead over title and summary; an emptied section
+        # (heading included) disappears with it.
+        dialog = self._open_chooser(None)
+        search = self._chooser_search(dialog)
+        self.assertIsNotNone(search, "no filter entry atop the chooser")
+
+        search.set_text("residual")
+        visible = self._visible_rows(dialog)
+        self.assertEqual(visible, {"cleanup-residuals"})
+        self.assertFalse(
+            self._heading_visible(dialog, "Your files"),
+            "a section with no matches kept its heading",
+        )
+        self.assertTrue(self._heading_visible(dialog, "Other"))
+
+        # The summary half of the contract: matching works there too.
+        search.set_text("config files")
+        self.assertEqual(self._visible_rows(dialog), {"cleanup-residuals"})
+
+        search.set_text("zzz-no-such-option")
+        self.assertEqual(self._visible_rows(dialog), set())
+        no_match = [
+            widget
+            for widget in _walk(dialog)
+            if isinstance(widget, Gtk.Label)
+            and widget.get_label() == "No options match your filter."
+        ]
+        self.assertTrue(no_match and no_match[0].get_visible())
+
+        search.set_text("")
+        self.assertIn("thumbnails", self._visible_rows(dialog))
+        self.assertIn("app-leftovers", self._visible_rows(dialog))
+        self.assertTrue(self._heading_visible(dialog, "Your files"))
+        self.assertFalse(no_match[0].get_visible())
+
+    def test_escape_clears_the_filter_before_it_closes_the_dialog(self):
+        dialog = self._open_chooser(None)
+        search = self._chooser_search(dialog)
+        escape = search.escape_controller
+        search.set_text("residual")
+
+        with patch.object(dialog, "close") as close:
+            handled = escape.emit("key-pressed", Gdk.KEY_Escape, 0, 0)
+
+        # First Escape: consumed by the entry, filter cleared, dialog
+        # still open — only the next one reaches the dialog.
+        self.assertTrue(handled)
+        self.assertEqual(search.get_text(), "")
+        close.assert_not_called()
+        self.assertIn("thumbnails", self._visible_rows(dialog))
+
+        with patch.object(dialog, "close") as close:
+            handled = escape.emit("key-pressed", Gdk.KEY_Escape, 0, 0)
+
+        # Second Escape: nothing left to clear, so it falls through to
+        # the dialog's own Escape handling and closes it.
+        self.assertFalse(handled)
+        close.assert_not_called()
 
     def test_activating_a_choice_closes_then_dispatches(self):
         dialog = self._open_chooser(None)
