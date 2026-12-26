@@ -414,7 +414,7 @@ class UpdatesController:
             self._on_self_update_install_finished
         )
         started = install_files.start_deb_install_review(
-            [str(download["deb"])], [], [], False, False
+            [str(download["deb"])], [], [], [], False, False
         )
         if started is None:
             # The gate was busy: no install began, so no completion is

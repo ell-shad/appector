@@ -58,7 +58,7 @@ def build_install_dialog(
     # Mode selection
     dialog.mode_id_button = Gtk.CheckButton(label="Flathub app ID or URL")
     dialog.mode_ref_button = Gtk.CheckButton(
-        label="Install files (.deb / .flatpakref / .AppImage)"
+        label="Install files (.deb / .flatpakref / .flatpak / .AppImage)"
     )
 
     dialog.mode_ref_button.set_group(dialog.mode_id_button)
@@ -74,7 +74,7 @@ def build_install_dialog(
     # Flatpakref entry + browse
     dialog.file_entry = Gtk.Entry()
     dialog.file_entry.set_placeholder_text(
-        "/path/to/package.deb, .flatpakref, or .AppImage"
+        "/path/to/package.deb, .flatpakref, .flatpak, or .AppImage"
     )
     dialog.file_entry.set_hexpand(True)
 
@@ -160,8 +160,8 @@ def build_install_dialog(
     dialog.ref_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
     file_hint = Gtk.Label(
         label=(
-            "Select or drop .deb, .flatpakref, and/or .AppImage files. "
-            "AppImages are copied into your user applications folder."
+            "Select or drop .deb, .flatpakref, .flatpak, and/or .AppImage "
+            "files. AppImages are copied into your user applications folder."
         )
     )
     file_hint.set_xalign(0.0)

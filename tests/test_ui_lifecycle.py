@@ -1511,7 +1511,7 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             return_value="/usr/bin/apt-get",
         ):
             self.window.install_files.start_deb_install_review(
-                ["/tmp/hero.deb"], [], [], True, False
+                ["/tmp/hero.deb"], [], [], [], True, False
             )
 
             self.assertTrue(
@@ -1566,7 +1566,7 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             "appector.ui.controllers.install_files.install_deb_batch"
         ) as install:
             self.window.install_files.start_deb_install_review(
-                ["/tmp/hero.deb"], [], [], True, False
+                ["/tmp/hero.deb"], [], [], [], True, False
             )
             self.assertTrue(_wait_until(lambda: "review_dialog" in captured))
 
@@ -1627,7 +1627,7 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             return_value="/usr/bin/apt-get",
         ):
             self.window.install_files.start_deb_install_review(
-                ["/tmp/hero.deb"], [], [], True, False
+                ["/tmp/hero.deb"], [], [], [], True, False
             )
             self.assertTrue(_wait_until(lambda: "review_dialog" in captured))
             captured["review_dialog"]._on_install_clicked(None)
@@ -1675,7 +1675,7 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             "appector.ui.controllers.install_files.install_deb_batch"
         ) as install:
             self.window.install_files.start_deb_install_review(
-                ["/tmp/hero.deb"], [], [], True, False
+                ["/tmp/hero.deb"], [], [], [], True, False
             )
             self.assertTrue(_wait_until(lambda: "review_dialog" in captured))
 
@@ -1735,7 +1735,7 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             return_value="/usr/bin/flatpak",
         ):
             self.window.install_files._confirm_appimage_install(
-                [], ["/tmp/hero.flatpakref"], [], True, False
+                [], ["/tmp/hero.flatpakref"], [], [], True, False
             )
 
             self.assertTrue(
@@ -1828,9 +1828,111 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             )
 
         confirm.assert_called_once_with(
-            [], ["/tmp/hero.flatpakref"], [], True, True
+            [], ["/tmp/hero.flatpakref"], [], [], True, True
         )
         dialog.destroy.assert_called_once_with()
+
+    def test_a_dropped_bundle_opens_the_install_dialog(self):
+        # N-7: a .flatpak dropped on the window is a first-class install
+        # file — it joins the same dialog flow as .deb/.flatpakref.
+        with (
+            patch.object(
+                self.window.install_dialog,
+                "_paths_from_file_list",
+                return_value=["/tmp/hero.flatpak"],
+            ),
+            patch.object(self.window, "on_install_clicked") as clicked,
+            patch.object(self.window, "show_message") as message,
+        ):
+            handled = self.window.install_dialog.on_main_files_dropped(
+                None, None, 0, 0
+            )
+
+        self.assertTrue(handled)
+        clicked.assert_called_once_with(initial_paths=["/tmp/hero.flatpak"])
+        message.assert_not_called()
+
+    def test_a_dropped_unsupported_file_warns_and_installs_nothing(self):
+        with (
+            patch.object(
+                self.window.install_dialog,
+                "_paths_from_file_list",
+                return_value=["/tmp/notes.txt"],
+            ),
+            patch.object(self.window, "on_install_clicked") as clicked,
+            patch.object(self.window, "show_message") as message,
+        ):
+            handled = self.window.install_dialog.on_main_files_dropped(
+                None, None, 0, 0
+            )
+
+        self.assertFalse(handled)
+        clicked.assert_not_called()
+        message.assert_called_once()
+        self.assertEqual(message.call_args.args[2], Gtk.MessageType.WARNING)
+
+    def test_the_bundle_consent_routes_into_the_batch(self):
+        # The bundle warning is the consent step; the batch only starts
+        # when the user presses Continue, with every bucket preserved.
+        captured = {}
+
+        def _capture(title, text, _label, on_confirm):
+            captured["title"] = title
+            captured["text"] = text
+            captured["confirm"] = on_confirm
+
+        with (
+            patch.object(
+                self.window, "_show_confirm_dialog", side_effect=_capture
+            ),
+            patch.object(
+                self.window.install_files, "start_install_files_batch"
+            ) as batch,
+        ):
+            self.window.install_files._confirm_appimage_install(
+                [], [], [], ["/tmp/hero.flatpak"], True, False
+            )
+
+            self.assertIn("Flatpak bundle", captured["title"])
+            self.assertIn("hero.flatpak", captured["text"])
+            self.assertIn("trust", captured["text"])
+            batch.assert_not_called()  # consent precedes any install
+
+            captured["confirm"]()
+            batch.assert_called_once_with(
+                [], [], [], ["/tmp/hero.flatpak"], True, False
+            )
+
+    def test_the_bundle_bucket_runs_inside_the_batch(self):
+        calls = {}
+
+        def _bundle(paths, user_install=True, output_callback=None,
+                    delete_source=False):
+            calls["bundle"] = (list(paths), user_install, delete_source)
+            if output_callback is not None:
+                output_callback("Installing hero.flatpak…")
+            return True, "hero.flatpak installed.", 1
+
+        with self._install_workflow(Mock()) as flow, patch(
+            "appector.ui.controllers.install_files.install_flatpak_bundle_batch",
+            side_effect=_bundle,
+        ), patch(
+            "appector.ui.controllers.install_files.shutil.which",
+            side_effect=lambda name: f"/usr/bin/{name}",
+        ):
+            self.window.start_install_files_batch(
+                [], [], [], ["/tmp/hero.flatpak"], user_install=False
+            )
+
+            self.assertTrue(_wait_until(lambda: "bundle" in calls))
+            self.assertEqual(
+                calls["bundle"], (["/tmp/hero.flatpak"], False, False)
+            )
+            self.assertTrue(_wait_until(lambda: flow.message.called))
+            summary = flow.message.call_args.args[1]
+            self.assertIn("Flatpak bundles:", summary)
+            self.assertIn("hero.flatpak installed.", summary)
+            self.assertEqual(flow.requests[-1], "scan")
 
     def test_flatpakref_app_id_batch_runs_in_the_install_controller(self):
         # A-01 seam 6: the flatpakref browsing + app-id batch flow is
