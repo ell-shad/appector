@@ -881,8 +881,8 @@ expectations and the batch auto-clean wiring in
 
 **Status: in progress** (December 2026). Twelve candidates from the
 post-§13.11 brainstorm, sequenced by effort/impact. N-1 (persisted
-column layout) and N-5's read-only verbs have shipped; the rest is
-planned. Every item keeps
+column layout), N-5's read-only verbs and N-6 (storage-health Tools
+page) have shipped; the rest is planned. Every item keeps
 the Phase 0 safety model (root helper, per-action polkit, plan binding,
 no root GUI; user-scope work in-process) and learns from BleachBit
 without copying GPL code. Waves 1–4 are the recommended head of the
@@ -946,12 +946,50 @@ binding.
 
 ### Wave 3 — N-6 "Storage health" dashboard (weeks)
 
-One surface that synthesises scanners that already exist: biggest apps
-by size, leftover folders, Flatpak unused runtimes, Snap disabled
-revisions, duplicate groups (§F-06), APT autoremove candidates — each
-row entering the *existing* flows (no new removal paths). Read-only
-aggregation first; presentation as a Tools page or a dialog off
-`Tools → Clean up…`, whichever fits the layout better.
+**Shipped as a Tools page** — `Tools → Storage health…` opens a third
+`main_stack` page (chosen over a dialog off `Clean up…`): one pass of
+read-only aggregation over sources the project already owns, each row
+entering the *existing* flows, no new removal paths.
+
+* **Policy layer** (`storage_health.collect()`, pure data): biggest
+  apps by size — one `dpkg-query` batch for APT (`Installed-Size`),
+  `flatpak info --show-size` per install, Snap's `.snap` payload
+  files stat'ed directly (no snapd round-trip; the file size is what
+  a removal would reclaim), recorded paths for AppImage/Manual;
+  leftover folders through `find_leftovers()` with the live keep list
+  and minimum age; unused Flatpak runtimes from the declined
+  `uninstall --unused` preview, refs parsed by the shared
+  `find_unused_refs()`; disabled Snap revisions from `snap list
+  --all`, one row per snap; duplicate groups merged across both sides
+  of each collision; the simulated `apt autoremove` set with its
+  freed-space figure. Rows are capped per section (`limit`) while
+  summaries count the full set. Every section fails independently — a
+  missing tool or failed command becomes its own `unavailable`/
+  `error` block, and `collect()` catches anything unexpected, so one
+  broken source never blanks the page.
+* **Page** (`StorageHealthPageController`): back / title / re-check
+  top bar over the sections; measurement runs off-thread through
+  `run_async` and every open re-collects — a dashboard, not a cache.
+  Rows route only into flows that exist: the details window in place;
+  leftovers, Flatpak cleanup and autoremove close the page first and
+  open their dialogs over the list they came from; duplicates flips
+  the sidebar filter; Snap revisions are informational (no chevron).
+  The empty-state update stands down while the page owns the stack
+  and corrects the list the moment it closes.
+* **CSS find:** GTK4's built-in Adwaita defines no `.error` rule, so
+  the class already applied by the update and maintenance error
+  labels was a silent no-op rendering white — now defined once
+  application-wide (`#e01b24`), all three surfaces read as failures.
+* **Tests:** 22 pure aggregation tests (each source stubbed, the
+  ranking/parse/grouping logic run for real, plus the `collect`
+  contract: page order, a broken source yields an error section not a
+  missing one, settings defaults) and 10 GUI tests through the real
+  window (menu action opens and re-collects, loading precedes the
+  render, every state renders as designed, every row lands in its
+  flow, the guard pins stay-while-open/correct-on-leave). Verified
+  live against a full scan (4.9 GB ranked across 68 apps; every other
+  section correctly empty on a clean machine) and by offscreen GSK
+  snapshots of all six section states.
 
 ### Wave 4 — N-7 Install by double-click / drag-drop (weeks)
 
@@ -983,8 +1021,8 @@ Appector becomes something a file manager can hand packages to; the
 * **N-9 Phase 4 system-scope leftovers** (§13.7 deferral): new helper
   action re-measuring root-side, plan-bound, per-action polkit — the
   last piece of the cleanup story.
-* **N-10 Snap disabled revisions:** detect `snap list --all` disabled
-  revisions, offer cleanup via supported snapd commands (roadmap §8
+* **N-10 Snap disabled revisions:** cleanup for what N-6 now lists
+  read-only — offer removal via supported snapd commands (roadmap §8
   deferral; low urgency on modern snapd).
 * **N-11 Disk-usage visualization:** size bars/treemap per app using
   an offscreen GSK render (the §13.11 screenshot probe proved the
