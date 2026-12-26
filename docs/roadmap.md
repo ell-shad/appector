@@ -881,13 +881,14 @@ expectations and the batch auto-clean wiring in
 
 **Status: in progress** (December 2026). Twelve candidates from the
 post-§13.11 brainstorm, sequenced by effort/impact. N-1 (persisted
-column layout), N-5's read-only verbs and N-6 (storage-health Tools
-page) have shipped; the rest is planned. Every item keeps
+column layout), N-5's read-only verbs, N-6 (storage-health Tools page)
+and N-7 (install by drop, MIME and CLI) have shipped; the rest is
+planned. Every item keeps
 the Phase 0 safety model (root helper, per-action polkit, plan binding,
 no root GUI; user-scope work in-process) and learns from BleachBit
-without copying GPL code. Waves 1–4 are the recommended head of the
-queue (`N-1 → N-5 → N-6 → N-7`); N-2…N-4 are day-sized polish that can
-be picked off between waves; N-8…N-12 wait for a concrete need.
+without copying GPL code. Waves 1–4 (`N-1 → N-5 → N-6 → N-7`) are
+shipped; what remains of the recommended head is the day-sized polish
+N-2…N-4, and N-8…N-12 wait for a concrete need.
 
 ### Wave 1 — N-1 Persist the column layout (days)
 
@@ -993,11 +994,41 @@ entering the *existing* flows, no new removal paths.
 
 ### Wave 4 — N-7 Install by double-click / drag-drop (weeks)
 
-Drop a `.deb` / `.flatpak` / AppImage on the window (or a desktop
-MIME association / `appector install <path>` CLI verb from N-5) → the
-existing review flow: parse → plan-bound preview → consent → helper.
-Appector becomes something a file manager can hand packages to; the
-`.deb` path already has staging + hash + plan binding in `helper.py`.
+**Shipped** — Appector is something a file manager can hand packages
+to, on every entry point: drop on the window, the installer dialog, a
+desktop MIME association / double-click (`HANDLES_OPEN` → `do_open` →
+the install dialog), and a headless `appector install <path>` verb.
+The `.deb` path keeps its staging + hash + plan binding in `helper.py`
+throughout; no new install path bypasses review.
+
+* **`.flatpak` bundles** (the roadmap's format gap): the classifier
+  only knew `.flatpakref`, so an offline bundle was "unsupported".
+  New `install_flatpak_bundle(_batch)` runs `flatpak install -y --
+  <abs path>` through the shared gated builder — the `--` terminator,
+  the pkexec system-scope wrap and the S3 plain-HTTP refusal come
+  along for free — with exit code as verdict (F-08: an already
+  installed bundle is "Nothing to do", a success) and the source
+  trashed only after success. Classification moved to a gi-free
+  `install_paths.py` shared by the dialog controller and the CLI.
+  Bundles carry their own consent dialog (offline installer; trust
+  your publisher), then ride the existing batch — including through
+  the deb-review continuation.
+* **`appector install FILE…`** (the N-5 remainder): without `--yes`
+  it is a pure preview — every file listed with its size, the `.deb`
+  path run through the real staged review + APT simulation, staging
+  swept away — exiting `100`, the dnf convention now shared with
+  `updates`. With `--yes` the flag *is* the consent: each bucket
+  installs through its batch manager, one failure fails the command
+  without dropping the rest. Exit `2` gained "unsupported file type"
+  alongside argparse usage errors; the no-root invariant and
+  per-bucket JSON output hold.
+* **Packaging**: the desktop file's `MimeType` gains
+  `application/vnd.flatpak`; chooser filters, dialog labels, README
+  and the man page's new COMMANDS section say `.flatpak`.
+* **Tests:** 7 manager + 5 GUI + 7 CLI tests (preview mutates
+  nothing, consent precedes the batch, every bucket reaches its
+  manager with the right scope, a failure doesn't stop the rest, the
+  no-gi import proof covers the new modules); 1236 total green.
 
 ### Between waves — day-sized polish
 
