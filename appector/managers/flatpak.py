@@ -36,6 +36,18 @@ FLATPAK_PROMPT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# An ``uninstall --unused`` preview lists what it would remove as ref
+# strings (app/runtime/branch). Shared by the preview itself and the
+# storage-health page (§14 N-6) so the two can never drift apart.
+UNUSED_REF_RE = re.compile(
+    r"\b((?:[A-Za-z0-9_-]+\.)+[A-Za-z0-9_-]+/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+)\b"
+)
+
+
+def find_unused_refs(text):
+    """The ref strings an unused-runtime preview mentions, in order."""
+    return list(dict.fromkeys(UNUSED_REF_RE.findall(text or "")))
+
 FLATHUB_REMOTE_NAME = "flathub"
 FLATHUB_REMOTE_URL = "https://dl.flathub.org/repo/"
 
@@ -955,10 +967,7 @@ def get_flatpak_unused_preview():
             return False, "", f"{scope}: {error}"
 
         if output:
-            refs = list(dict.fromkeys(re.findall(
-                r"\b((?:[A-Za-z0-9_-]+\.)+[A-Za-z0-9_-]+/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+)\b",
-                output,
-            )))
+            refs = find_unused_refs(output)
             if refs:
                 refs_by_scope[scope] = refs
             preview = "\n".join(
