@@ -1,11 +1,11 @@
 """Background update checks for installed apps (roadmap phase 2).
 
 Covers the roadmap's phase-2 test list in one place: the gate-busy skip,
-the timer re-arm, the first-run default (off), a settings change taking
-effect, the offline state, one-manager failure (partial results), the
-never-polkit guarantee, and the banner count from a faked report — plus
-the cost controls (global budget, no ``needrestart``) and the R2 step-5
-row badge / "Has updates" chip.
+the timer re-arm, the default-on startup check (roadmap 13.8), a settings
+change taking effect, the offline state, one-manager failure (partial
+results), the never-polkit guarantee, and the banner count from a faked
+report — plus the cost controls (global budget, no ``needrestart``) and the
+R2 step-5 row badge / "Has updates" chip.
 
 The store and cost-control tests need no display. The controller tests
 build a real ``MainWindow``, so they need GTK 4 *and* a display and skip
@@ -41,9 +41,9 @@ try:
     from appector.app_item import AppItem
     from appector.models import AppEntry
     from appector.ui.controllers.auto_updates import (
-        JITTER_SECONDS,
+        FIRST_CHECK_DELAY_SECONDS,
+        FIRST_CHECK_JITTER_SECONDS,
         RETRY_SECONDS,
-        SETTLE_SECONDS,
         AutoUpdateController,
     )
     from appector.window import MainWindow
@@ -184,6 +184,12 @@ class AutoUpdateControllerTests(unittest.TestCase):
 
         settings.reset()
         self.addCleanup(settings.reset)
+        # Isolate each test: the production default is now on, but these
+        # tests opt in explicitly so a single timer is armed at a time.
+        settings.update(
+            auto_check_app_updates=False,
+            auto_check_self_updates=False,
+        )
 
         self.app = Adw.Application(
             application_id=f"com.appector.appector.test.auto{uuid.uuid4().hex}"
@@ -244,27 +250,30 @@ class AutoUpdateControllerTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         return started
 
-    # -- first-run default + arming --------------------------------------
+    # -- default-on startup + arming --------------------------------------
 
-    def test_first_run_never_arms_a_timer(self):
-        """§9.1: the opt-in default is off, so nothing is scheduled."""
-        self.assertFalse(settings.current()["auto_check_app_updates"])
+    def test_the_default_is_on_but_a_disabled_check_never_arms(self):
+        """Roadmap 13.8: default on; an explicit opt-out still wins."""
+        self.assertTrue(settings.DEFAULTS["auto_check_app_updates"])
 
+        settings.update(auto_check_app_updates=False)
         self.controller.on_scan_complete()
         self.controller.schedule()
 
         self.assertIsNone(self.controller._source_id)
 
-    def test_enabling_the_check_arms_a_timer_after_the_first_scan(self):
+    def test_a_first_ever_check_is_armed_shortly_after_the_scan(self):
         settings.update(auto_check_app_updates=True)
 
         with _fake_timers() as delays:
             self.controller.on_scan_complete()
 
         self.assertEqual(len(delays), 1)
-        # First run has no backlog: settle time + randomized jitter only.
-        self.assertGreaterEqual(delays[0], SETTLE_SECONDS)
-        self.assertLessEqual(delays[0], SETTLE_SECONDS + JITTER_SECONDS)
+        # Never checked: a short startup delay, not settle+jitter.
+        self.assertGreaterEqual(delays[0], FIRST_CHECK_DELAY_SECONDS)
+        self.assertLessEqual(
+            delays[0], FIRST_CHECK_DELAY_SECONDS + FIRST_CHECK_JITTER_SECONDS
+        )
         self.assertIsNotNone(self.controller._source_id)
 
     def test_a_second_scan_does_not_postpone_an_armed_check(self):
@@ -676,7 +685,7 @@ class AutoUpdateControllerTests(unittest.TestCase):
 
 @unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
 class SelfUpdateSchedulerTests(unittest.TestCase):
-    """The 5.2 timer: local-only, opt-in, and quiet on failure."""
+    """The 5.2 timer: local-only, default-on, and quiet on failure."""
 
     FOUND: typing.ClassVar = {
         "available": True, "installed": "0.4.2", "candidate": "0.5.0",
@@ -695,6 +704,12 @@ class SelfUpdateSchedulerTests(unittest.TestCase):
 
         settings.reset()
         self.addCleanup(settings.reset)
+        # Isolate the self timer: production defaults are on, but these
+        # tests arm one check at a time.
+        settings.update(
+            auto_check_app_updates=False,
+            auto_check_self_updates=False,
+        )
 
         self.app = Adw.Application(
             application_id=f"com.appector.appector.test.self{uuid.uuid4().hex}"
@@ -1659,6 +1674,53 @@ class UpdateBadgeTests(unittest.TestCase):
         toggle.set_active(False)
 
         self.assertTrue(self.window.filtering.filter_func(self.appimage))
+
+    def test_the_updates_column_exists_after_version(self):
+        titles = [column.get_title() for column
+                  in self.window.column_view.get_columns()]
+        self.assertIn("Updates", titles)
+        self.assertLess(
+            titles.index("Updates"), titles.index("Installed"),
+            "Updates sits between Version and Installed",
+        )
+
+    def test_the_updates_cell_follows_the_flag_live(self):
+        column = self.window.column_widgets["updates"]
+        factory = column.get_factory()
+
+        class _Row:
+            def __init__(self):
+                self.child = None
+                self.item = None
+
+            def set_child(self, child):
+                self.child = child
+
+            def get_child(self):
+                return self.child
+
+            def set_item(self, item):
+                self.item = item
+
+            def get_item(self):
+                return self.item
+
+        row = _Row()
+        columns = self.window.columns
+        columns.on_setup_updates_cell(factory, row)
+        row.set_item(self.firefox)
+        columns.on_bind_updates_cell(factory, row)
+
+        label = row.get_child()
+        self.assertEqual(label.get_label(), "—")
+
+        self._apply(["APT:firefox"])
+        self.assertEqual(label.get_label(), "Update available")
+
+        self._apply([])
+        self.assertEqual(label.get_label(), "—")
+
+        columns.on_unbind_updates_cell(factory, row)
 
     def test_clear_filters_resets_the_chip(self):
         self._apply(["APT:firefox"])

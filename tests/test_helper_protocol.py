@@ -76,6 +76,41 @@ class FakeHelperProtocolTests(unittest.TestCase):
             self.run_mode("silent")
         self.assertIn("did not return a result", str(caught.exception))
 
+    def test_an_old_helper_unknown_action_becomes_upgrade_advice(self):
+        # Screenshot regression: the helper ran (its policy authorizes
+        # the generic run) but its action table predates 'clean-apt'.
+        # The raw rejection is a package/version mismatch — a retry
+        # cannot fix it, so the client must say what to do instead.
+        with (
+            patch.dict(os.environ, {
+                "APECTOR_HELPER": str(FAKE_HELPER),
+                "FAKE_HELPER_MODE": "old-action",
+            }),
+            patch.object(helper_client.os, "geteuid", return_value=0),
+        ):
+            result = helper_client.run_helper("clean-apt")
+        self.assertFalse(result.ok)
+        self.assertIn("does not know the 'clean-apt' action", result.message)
+        self.assertIn("older than this version of the app", result.message)
+        self.assertIn("upgrade the Appector package", result.message)
+        self.assertNotIn("Rejected", result.message)
+
+    def test_other_rejections_pass_through_untouched(self):
+        # Only the unknown-action signature is rewritten; a refused plan
+        # or a policy complaint must keep the helper's own wording.
+        for message in (
+            "Rejected: the plan does not match the request.",
+            "Rejected: Unknown action: 'x'; extra text",
+            "pkexec refused to run the helper.",
+        ):
+            self.assertEqual(helper_client._curate_rejection(message), message)
+
+        curated = helper_client._curate_rejection(
+            "Rejected: Unknown action: 'apt-install'."
+        )
+        self.assertIn("'apt-install'", curated)
+        self.assertNotIn("Rejected", curated)
+
 
 if __name__ == "__main__":
     unittest.main()

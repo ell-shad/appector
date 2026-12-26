@@ -53,19 +53,19 @@ class ChromeController:
         .manager-appimage { background-color: rgba(38, 162, 105, 0.15); }
         .manager-manual { background-color: rgba(145, 65, 172, 0.15); }
         .manager-leftover { background-color: rgba(119, 118, 123, 0.15); }
-        .update-badge {
-            font-size: 0.8em;
-            font-weight: bold;
-            border-radius: 6px;
-            padding: 1px 6px;
-            background-color: rgba(52, 120, 246, 0.18);
-        }
         .app-grid-card {
             border-radius: 12px;
             padding: 2px;
         }
         .app-grid-card:hover {
             background-color: alpha(currentColor, 0.04);
+        }
+        /* Labels flagging a failed check (storage health, update and
+           maintenance errors). GTK4's built-in Adwaita defines no
+           .error rule, so without this the class is a silent no-op
+           and failures render as ordinary white text. */
+        .error {
+            color: #e01b24;
         }
         """
         provider = Gtk.CssProvider()
@@ -150,6 +150,8 @@ class ChromeController:
         add_window_action("install", "on_install_clicked")
 
         add_window_action("cleanup-residuals", "on_cleanup_residuals_clicked")
+        add_window_action("clean-package-cache", "on_package_cleanup_clicked")
+        add_window_action("clean-app-leftovers", "on_app_leftovers_clicked")
         add_window_action("check-updates", "on_check_updates_clicked")
         add_window_action("check-appector-updates", "on_check_appector_updates")
         add_window_action("export-app-list", "on_export_app_list_clicked")
@@ -161,6 +163,7 @@ class ChromeController:
         add_window_action("refresh", "on_reload_clicked")
         add_window_action("refresh-apt-lists", "on_refresh_package_sources")
         add_window_action("enable-apt-repo", "on_enable_apt_repo_clicked")
+        add_window_action("storage-health", "on_storage_health_clicked")
 
         add_window_action("mark-all", "mark_all_visible")
         add_window_action("clear-marks", "clear_all_marks")

@@ -52,6 +52,75 @@ class Plan:
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def plan_stats(plan: Plan | None) -> tuple[int, int]:
+    """The ``(files, bytes)`` a cleanup plan previewed.
+
+    Cleanup plans carry their measurements in ``removed_preview`` as
+    ``files:N`` / ``bytes:M`` tokens — the same list every other plan
+    uses to describe what disappears, so no new plan field (and no new
+    hash input) is needed.
+    """
+    if plan is None:
+        return 0, 0
+    files = size = 0
+    for token in plan.removed_preview:
+        if not isinstance(token, str):
+            continue
+        field_name, _, value = token.partition(":")
+        try:
+            amount = int(value)
+        except ValueError:
+            continue
+        if amount < 0:
+            continue
+        if field_name == "files":
+            files = amount
+        elif field_name == "bytes":
+            size = amount
+    return files, size
+
+
+def check_cleanup_plan(
+    plan: Plan | None,
+    rule_id: str,
+    actual_files: int,
+    actual_bytes: int,
+) -> tuple[bool, str]:
+    """Plan gate for a cleanup execution (S4, roadmap §13.3 item 6).
+
+    The rule's own parameters are compile-time constants the helper
+    shares, so what has to be bound is the rule's identity and the
+    amounts the user previewed. The root side re-measures and refuses
+    when the target grew in either dimension: something changed after
+    the confirm, and the user must see the new numbers first.
+    """
+    if plan is None:
+        return False, (
+            "A cleanup plan from a preview is required. Preview the "
+            "cleanup again and confirm the plan before executing it."
+        )
+    if plan.action != "cleanup":
+        return False, (
+            f"Plan action {plan.action!r} does not match a cleanup."
+        )
+    identities = [item for item in plan.package_ids if item == rule_id]
+    if len(identities) != 1 or len(plan.package_ids) != 1:
+        return False, (
+            "The confirmed plan is for a different cleaner; preview the "
+            "cleanup again."
+        )
+
+    planned_files, planned_bytes = plan_stats(plan)
+    if actual_files > planned_files or actual_bytes > planned_bytes:
+        return False, (
+            "The previewed data changed while you were confirming it — "
+            f"it now holds {actual_files} file(s) and {actual_bytes} bytes "
+            f"instead of {planned_files} file(s) and {planned_bytes} bytes. "
+            "Nothing was removed; preview the cleanup again."
+        )
+    return True, ""
+
+
 def removal_grew(planned: Iterable[str], actual: Iterable[str]) -> list[str]:
     """Packages in the re-simulation that the confirmed plan did not contain."""
     planned_set = set(planned or [])

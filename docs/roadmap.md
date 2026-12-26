@@ -91,7 +91,7 @@ These come from R4's roadmap Phase 0 and gate Phases 1–4 (R4 §1: "close the h
 - **New module:** `appector/settings.py` (~60 lines) — R1 §7.1 gives the reference implementation: `DEFAULTS` dict (schema, `auto_check_app_updates`, `auto_check_self_updates`, `auto_check_interval_hours`, `last_app_update_check`, `last_self_update_check`, `available_self_update`, `pending_app_updates`), `load()` with `O_NOFOLLOW` regular-file read + unknown-key filtering, `save()` via `paths.write_private_json`.
 - **File:** `~/.local/state/appector/settings.json` (state dir, not `ui.json` — avoids mixing preferences with transient UI state; R4 §5.1 explicitly warns against extending `ui.json`).
 - **UI:** "Settings…" section in the primary menu → `Adw.SwitchRow`s for the two auto-check toggles + interval combo (Daily / Weekly). No GSettings (consistent with file-based state; keeps settings backup-able).
-- **Opt-in default (resolved conflict — see §9.1):** both auto-check toggles default **off**, with a one-time `Adw.AlertDialog` opt-in on first run; update README/privacy text (R2 §4.2, R3 §6.3).
+- **Opt-in default (resolved conflict — see §9.1; superseded by §13.8):** both auto-check toggles originally defaulted **off**, with a one-time `Adw.AlertDialog` opt-in on first run; they are now **on** by default with a one-time informational notice (R2 §4.2, R3 §6.3).
 - **Tests:** round-trip, unknown-key filtering, schema defaulting, corrupt-file recovery.
 - **Effort:** ~1 day incl. tests. **Sources:** R1 §7.1; R2 §4.2 step 1; R3 §6.3 table; R4 Phase 1 step 1.
 
@@ -106,7 +106,7 @@ The engine exists (`check_available_updates(interactive=False)` — never prompt
 3. **Silent worker:** `run_async(lambda: check_available_updates(interactive=False))`. Background checks **never** run `apt-get update` / polkit (R4 §4.3). Offer "Refresh package sources" as a separate, explicit, privileged action (R4 §5.1 step 7).
 4. **Cost controls (merged perf work):** drop `needrestart -b` from the background path (R2 Gap 3) or run it only when the APT upgrade set is non-empty (R1 PERF-1); give the background check a global time budget in addition to per-command timeouts, showing partial results + last-checked timestamp on expiry (R4 §4.3).
 5. **Persistence:** write results to `settings.json` fields (`last_app_update_check`, `pending_app_updates`) plus a status model `not_checked | checking | up_to_date | updates_available | partial | failed` with `last_checked_at` and per-source results (R4 §5.1 step 4). Preserve partial results when one manager fails; on offline failure show last successful check time, not a repeated error dialog.
-6. **Presentation:** `Adw.Banner` "N updates available (APT, Flatpak) — Review…" opening the **existing** results dialog (re-run interactive check on click for freshness — R1 §7.3 step 3); optional subtitle/count badge; per-row "Update available" badge joined on `(manager, id)` and a "Has updates" filter chip (R2 §4.2 step 5); **toast/system notification only when the set of update IDs changes**, aggregated, never per-package (R2 step 5, R3 §7.1). Optionally persist `Gio.Notification` when unfocused.
+6. **Presentation:** `Adw.Banner` "N updates available (APT, Flatpak) — Review…" opening the **existing** results dialog (re-run interactive check on click for freshness — R1 §7.3 step 3); optional subtitle/count badge; the per-row "Update available" flag joined on `(manager, id)` now ships as an **Updates** column in the list view (§13.11; the grid keeps its badge) plus the "Has updates" filter chip (R2 §4.2 step 5); **toast/system notification only when the set of update IDs changes**, aggregated, never per-package (R2 step 5, R3 §7.1). Optionally persist `Gio.Notification` when unfocused.
 7. **Honesty:** label AppImage/manual apps as not covered by update discovery (R4 §5.1 step 8); keep `pending_app_updates` badge surviving restarts.
 8. **Explicitly not built:** auto-*install* of anything (all four drafts agree; banner + one-click review keeps consent plan-bound).
 
@@ -261,7 +261,7 @@ Not done (larger scope): none — all Phase 5 items are complete.
 | 6.4 | Auto-scheduled backups | ✅ | `appector/ui/controllers/auto_backup.py` — GLib timer fires at the configured interval, builds a versioned inventory manifest via `build_backup`, writes it atomically to the chosen directory, applies retention (keep N most recent). Opt-in via `auto_backup` setting, defaults off. Scheduled backups use their own `appector-auto-backup-<timestamp>.json` name family so retention actually matches what is written and two backups on the same day do not overwrite each other (the first cut reused the manual backup's dated name, so retention never matched and same-day runs clobbered each other). Inventory only — app-data archiving is not part of the scheduled job. |
 | 6.4a | AppImage update metadata | ✅ | `scanners.py:_upd_info_from_elf()` reads the `.upd_info` ELF section from AppImage files and returns the update descriptor URL — bounded: it seeks to the ELF header, section header table, section-name string table and the `.upd_info` payload instead of reading the whole file (AppImages are hundreds of MB to GB, and this runs on every background check), with size caps on each piece. `scan_appimage()` reads `.upd_info` for both integrated and standalone AppImages and stores it in `AppEntry.update_info`. This is inventory metadata only: Appector has no AppImage updater, so `actions.py:check_available_updates()` does **not** report AppImages as selectable updates (the update result dialog states AppImage and manually installed apps are not covered), and stale AppImage entries persisted by older builds are dropped on restore. `appector/backup.py` preserves `update_info` in backups via `APP_FIELDS`. |
 | 6.4b | Backup Layer 2 - app data archive/restore | ✅ | `scanners.py:collect_app_data()` inventories the data directories of installed Flatpak (`~/.var/app/<id>`) and Snap (`~/snap/<name>/common`) rows that actually exist, with cache-excluding sizes. `backup.py:archive_app_data()` tars each directory (caches excluded) into a `<backup>.data` sidecar with per-archive/total size caps, `backup.py:extract_app_data()` unpacks one archive with a hardened `data` filter plus a fail-closed member scan, and `validate_backup()` validates the `app_data` section (scope-optional Snap records, safe archive names, duplicate detection). `ui/controllers/backup.py:_create_worker` archives at backup time; `_restore_worker` unpacks archives into the *recorded* paths — a non-empty destination is never overwritten. `restore.py:plan_restore(app_data=…, backup_path=…)` plans the AppData group last. The user-data scanners are no longer scan sources (they collided with real app rows). Still deferred: UI picker, secret warnings, conflict choices (skip/replace/elsewhere), encryption. |
-| 6.4e | Snapshot-before-destructive + root-owned backups | ✅ | `residual.py:backup_root_dir()` returns `/var/backups/appector/<uid>/` (root-owned, S-2). `_backup_residual_conffiles()` writes to root-owned dir with `prune_old_purge_backups()` + `_prune_backups_by_total_size()` retention. `_is_allowlisted_system_path()` enforces the destination allowlist. `helper.py:handle_restore_conffiles()` restores conffiles from a named or latest backup (plan-bound, `auth_admin`, manifest-size cap, traversal-safe backup paths via `_safe_backup_file`/`_resolve_purge_backup`). `helper_client.py:restore_conffiles()` wrapper. GUI: every complete backup in the purge-backup browser ("Cleanup & residuals…" → Browse…) carries a **Restore conffiles…** button that previews the recorded packages/paths, confirms behind the flow gate, and runs the helper off the main loop. |
+| 6.4e | Snapshot-before-destructive + root-owned backups | ✅ | `residual.py:backup_root_dir()` returns `/var/backups/appector/<uid>/` (root-owned, S-2). `_backup_residual_conffiles()` writes to root-owned dir with `prune_old_purge_backups()` + `_prune_backups_by_total_size()` retention. `_is_allowlisted_system_path()` enforces the destination allowlist. `helper.py:handle_restore_conffiles()` restores conffiles from a named or latest backup (plan-bound, `auth_admin`, manifest-size cap, traversal-safe backup paths via `_safe_backup_file`/`_resolve_purge_backup`). `helper_client.py:restore_conffiles()` wrapper. GUI: every complete backup in the purge-backup browser ("Clean up… → Residual configurations…" → Browse…) carries a **Restore conffiles…** button that previews the recorded packages/paths, confirms behind the flow gate, and runs the helper off the main loop. |
 | 6.4g | Undo last operation | ✅ | `helper.py:handle_undo_last_operation()` restores the conffiles of the requested packages from the newest pre-purge backup that contains them, resolved root-side from `residual.backup_root_dir()` (no user-writable setting decides where root reads; the old `undo_backup_dir`/`undo_last_operation` settings were removed as dead). Plan-bound (`auth_admin`), sharing `_restore_conffiles_from_backup` with 6.4e. `helper_client.py:undo_last_operation()` wrapper. polkit: undo-last-operation action entry. GUI: an **Undo last purge…** button in the maintenance dialog's backup row previews the newest backup's packages and runs the undo behind the flow gate. Full dpkg rollback semantics remain deferred. |
 | 6.4f | Enable APT repository | ✅ | `helper.py:handle_enable_apt_repo()` writes one `sources.list.d` entry (with `signed-by=` when a keyring is reviewed) and its signing key — HTTPS-only URLs re-validated root-side, newline/injection refused, keyring downloaded before anything is written, both files written atomically. Plan-bound: the plan's package set must be exactly the reviewed URL. `helper_client.py:enable_apt_repo()` wrapper builds that plan. polkit: enable-apt-repo action entry. GUI: **Enable APT repository…** (Tools submenu of the main menu) collects the URLs, validates them client-side against the shared `policy.APT_SOURCE_URL_RE`, previews the exact source line, then runs the helper behind the flow gate. An ADR is still owed before this ships as a supported feature. |
 | 6.4h | Provenance attestation in GUI | ✅ | `updater.py:verify_checksum_signature()` verifies `SHA256SUMS.asc` against archive keyring. `SECURITY.md` documents the trust chain. GUI badge shows verified status in update download dialog. |
@@ -279,10 +279,18 @@ Tests: `tests/test_appdata.py` (34) — inventory (only existing dirs, cache-exc
 
 ## 9. Resolved conflicts between drafts
 
-### 9.1 Auto-check default: **opt-in (off by default)**
+### 9.1 Auto-check default: **on by default (updated, roadmap 13.8)**
 
-- R1 (`DEFAULTS` `True`) and R4 (§5.1 "recommend enabled but quiet") vs. R2 (README promises "no background update check" → must be opt-in) and R3 (privacy rationale, default off).
-- **Resolution:** default **off** + one-time `Adw.AlertDialog` opt-in on first run + README/privacy update. This honors the published README promise and all four agree auto-*install* stays off regardless. *(Product decision — flip the `DEFAULTS` values in `settings.py` if the maintainer prefers quiet-on; everything else is unaffected.)*
+- Original consensus (R1/R4 vs. R2/R3) was opt-in/off by default, but the
+  reported product defect is that a normal start shows no update check until
+  the menu is used.
+- **Current resolution:** both installed-app and self-update background
+  checks default **on**, run shortly after the first scan when due, and keep
+  the interval/metered/no-auth guards. A one-time informational notice
+  replaces the old opt-in prompt; Settings… remains the opt-out. The
+  `*_set` settings keys record an explicit choice so legacy opt-in-default
+  files migrate once without overriding a deliberate opt-out. Auto-*install*
+  remains off regardless.
 
 ### 9.2 Backup format: **single versioned JSON (R1 §9.2)**
 
@@ -359,3 +367,706 @@ All four drafts, after reconciliation, agree on this order: **safety fixes → s
 | 4 inventory backup/restore | R1 §8–9, R2 §5.3–5.4, R3 §8.1, R4 Phase 3 |
 | 5 perf/hygiene batch | R1 §4.1/EH/PERF, R2 §3/Gaps, R4 §4.2, R3 §3.2/§4 |
 | 6 deferred backlog | R2 Phase 2–3/Options, R3 Options 2–3, R4 Phases 4–5 |
+
+---
+
+## 13. New roadmap — cleanup features, startup update check, and discovery fixes
+
+Status: **in progress** (December 2026). This section adds the disk/app-cleanup
+work derived from a review of BleachBit, plus two reported defects. It does
+not replace the phases above; it extends the existing architecture.
+Fixes F-1 (§13.8) and F-2 (§13.9) are **implemented and tested**; phase 0
+(§13.3), the APT half of phase 1 (§13.4), phase 2 (§13.5) and phase 3
+(§13.6) are **implemented and tested**; the follow-up batch (§13.11) —
+failure-message curation, multi-launcher rows, auto-clean after
+uninstall, the single **Clean up…** chooser and the **Updates** column —
+is **implemented and tested**; Snap disabled revisions have no
+supported snap command and phase 4 stays deliberately deferred until a
+concrete need appears (§13.7), in the order given in §13.10.
+
+### 13.1 Scope and sources
+
+Reviewed upstream behaviour, not code: BleachBit's Linux cleaners
+(`cleaners/apt.xml`, `cleaners/snap.xml`, `cleaners/journald.xml`,
+`cleaners/thumbnails.xml`, `cleaners/deepscan.xml`), its system cleaner and
+whitelist logic (`bleachbit/Cleaner.py`), Unix trash/log helpers
+(`bleachbit/Unix.py`), and deletion primitives (`bleachbit/FileUtilities.py`,
+`bleachbit/DeepScan.py`). BleachBit is GPL-3.0-or-later; Appector must
+reimplement equivalent behaviour independently and never copy its code.
+
+Security advisories reviewed and applied as design constraints:
+
+- [GHSA-hgg9-gwwr-5q28](https://github.com/bleachbit/bleachbit/security/advisories/GHSA-hgg9-gwwr-5q28)
+  — symlink race lets root delete outside selected directories; fixed in
+  BleachBit 6.0.7.
+- [GHSA-q5ww-c3j6-8j23](https://github.com/bleachbit/bleachbit/security/advisories/GHSA-q5ww-c3j6-8j23)
+  — user-writable cleaner definitions can execute commands; never load
+  cleaner rules or scripts from user-controlled paths.
+- [GHSA-vcjw-px28-5w94](https://github.com/bleachbit/bleachbit/security/advisories/GHSA-vcjw-px28-5w94)
+  (CVE-2026-55567) and
+  [GHSA-xmf4-gr6g-h3w5](https://github.com/bleachbit/bleachbit/security/advisories/GHSA-xmf4-gr6g-h3w5)
+  — privileged deletion TOCTOU/junction races; reinforce root-side identity
+  revalidation and descriptor-anchored operations.
+
+Functional lessons from upstream issues:
+
+- Delete directory *contents*, never directory roots: [#2123](https://github.com/bleachbit/bleachbit/issues/2123).
+- Fresh IPC/nonce files must not be deleted: [#2226](https://github.com/bleachbit/bleachbit/issues/2226),
+  age-filter requests [#1956](https://github.com/bleachbit/bleachbit/issues/1956),
+  [#1957](https://github.com/bleachbit/bleachbit/issues/1957),
+  [#1958](https://github.com/bleachbit/bleachbit/issues/1958).
+- Overlapping cleaners must not double-target data:
+  [#1798](https://github.com/bleachbit/bleachbit/issues/1798).
+- Keep-lists must prune traversal, not only hide results:
+  [#2610](https://github.com/bleachbit/bleachbit/issues/2610).
+- Broad development-pattern cleaning destroys working environments:
+  [#2321](https://github.com/bleachbit/bleachbit/issues/2321).
+- Browser-profile rules are brittle:
+  [#2261](https://github.com/bleachbit/bleachbit/issues/2261),
+  [#2628](https://github.com/bleachbit/bleachbit/issues/2628).
+- App-data cleanup after uninstall is a real gap:
+  [#1972](https://github.com/bleachbit/bleachbit/issues/1972);
+  Snap disabled revisions [#1052](https://github.com/bleachbit/bleachbit/issues/1052);
+  Flatpak unused runtimes [#1416](https://github.com/bleachbit/bleachbit/issues/1416)/
+  [#1055](https://github.com/bleachbit/bleachbit/issues/1055).
+
+### 13.2 Current coverage vs. missing features
+
+| Capability | BleachBit reference | Appector today | Target |
+|---|---|---|---|
+| APT autoremove | `cleaners/apt.xml` | **Covered** — preview, simulation, plan binding, helper | Keep |
+| APT `clean` / `autoclean` / list cleanup | `cleaners/apt.xml` | **Covered** — preview, simulation, plan binding, helper | Keep |
+| APT residual configurations | package cruft issues [#1130](https://github.com/bleachbit/bleachbit/issues/1130) | **Covered** — stronger than upstream: backup/restore/undo | Keep |
+| Flatpak unused runtimes | [#1416](https://github.com/bleachbit/bleachbit/issues/1416) | **Covered** | Keep |
+| Snap disabled revisions | `cleaners/snap.xml`, [#1052](https://github.com/bleachbit/bleachbit/issues/1052) | **Missing** — no supported snap command | Deferred |
+| General trash cleanup | `bleachbit/Cleaner.py`, `Unix.py` | **Covered** — in-process, age threshold and keep list | Keep |
+| `/tmp` and `/var/tmp` | System cleaner | **Covered** — the invoking user's own stale files only | Keep |
+| Thumbnails / XDG caches | `cleaners/thumbnails.xml` | **Covered** | Keep |
+| Recent documents / broken `.desktop` | System cleaner | **Missing** — optional low-risk items | Deferred |
+| Journald / rotated logs | `cleaners/journald.xml`, `Unix.py` | **Missing** | Phase 4 (later) |
+| App data after uninstall | [#1972](https://github.com/bleachbit/bleachbit/issues/1972) | **Covered** — user scope, exact-identity evidence, re-verify before delete; opt-in auto-clean right after uninstall | Keep; system scope → Phase 4 |
+| Localizations | `cleaners/localizations.xml` | **Missing** | Deferred |
+| Deep-scan patterns / custom folders | `cleaners/deepscan.xml` | **Missing** | **Avoid** — too risky |
+| Free-space wipe / memory / clipboard | System options | **Missing** | **Out of scope** |
+
+### 13.3 Phase 0 — shared safe-cleanup foundation (hard prerequisite)
+
+**Status: implemented** (December 2026), as `appector/cleanup_rules.py`
+(the static catalogue, with a `validate_catalogue()` structural check) and
+`appector/cleanup.py` (`resolve_roots`, `preview_walk`, `delete_walk`,
+the keep list, `apply_overrides`, `build_plan`/`verify_plan`). The walk
+opens the root once with `O_DIRECTORY|O_NOFOLLOW`, pins its device/inode,
+re-opens every child and compares identities before descending, refuses
+another device, ignores symlinks, unlinks only relative to a verified
+parent descriptor, keeps the roots themselves, and stops at the rule's
+file/byte caps — a capped preview never reaches the destructive pass.
+Plan binding lives in `plans.check_cleanup_plan`: the root side
+re-measures and refuses any growth. The keep list applies to
+**user-scoped** rules only, because system rules reach the helper and the
+helper accepts a rule id, never a path. Tests: `tests/test_cleanup.py`.
+
+No user-facing cleaner ships before this phase.
+
+1. **Built-in, read-only cleaner catalogue.** Each rule declares scope
+   (user/system), allowed roots, file types, recursion depth, age cutoff,
+   exclusions, and size/count caps. No user-supplied rule files, no custom
+   commands, no CleanerML-like loading (GHSA-q5ww lesson).
+2. **Separate user and system scopes.**
+   - User-scoped cleanup runs directly as the invoking user, without pkexec.
+   - Only operations that genuinely need root become helper actions. Those
+     actions accept a rule ID and validated parameters, never arbitrary
+     paths from the GUI.
+3. **One descriptor-anchored deletion module.** Pin each starting directory,
+   verify device/inode identity, walk with `openat`/`O_NOFOLLOW`, refuse
+   mount crossing, and unlink relative to the verified parent. Open-file
+   detection is best-effort, not a security boundary.
+4. **Safety defaults:** preserve root directories, skip recent files, skip
+   open files where detectable, skip unexpected file types, abort on identity
+   change, and enforce file-count/byte caps.
+5. **Persistent keep list** with clear precedence, evaluated *before*
+   traversal so ignored trees are never walked.
+6. **Plan binding.** Preview counts/bytes, then execute the same rule ID,
+   roots, age cutoffs and exclusions the user reviewed. Helper actions
+   recompute candidates root-side.
+7. **Deduplicate targets** so thumbnails, caches or app directories cannot
+   be deleted twice by overlapping rules.
+
+Integration points: new `appector/cleanup_rules.py` (static catalogue) and
+`appector/cleanup.py` (preview/plan/execution primitives); extend
+`appector/plans.py` with a cleanup plan type or a rule-bound plan payload;
+extend `appector/settings.py` for keep-list and age-threshold settings;
+add `appector/ui/controllers/cleanup.py` for the workflow.
+
+### 13.4 Phase 1 — package-manager cleanup
+
+**Status: APT implemented** (December 2026); **Snap disabled revisions
+still open**. Shipped as the `clean-apt` helper action plus its polkit
+action, `helper_client.clean_apt()`, and **Tools → Clean package cache…**
+in the main menu (chooser → measured preview → confirm → progress →
+result). The three APT rules are catalogue entries (`apt-cache`,
+`apt-autoclean`, `apt-lists`): the first two run their fixed argv through
+the helper, the lists rule walks `/var/lib/apt/lists` with the phase-0
+walker while holding APT's locks and refusing when a transaction is
+running. Autoclean's preview parses `apt-cache policy` and counts only
+cached versions no source offers, falling back to the full cache size
+when apt cannot answer. Tests: `tests/test_cleanup.py` (validation,
+handler, measurement) plus the packaging parity tests.
+
+Snap disabled revisions are **deferred**: `snap` exposes no supported
+command for deleting a disabled revision, and removing `.snap` files plus
+snapd's state by hand is exactly the kind of unvalidated root deletion
+this roadmap refuses to build. Revisit only if upstream ships a supported
+command.
+
+Implement through package-manager commands and the existing helper, not
+filesystem walks.
+
+- **APT cache cleanup:** `apt-get clean` and `apt-get autoclean`, with
+  preview and disk-space reporting.
+- **APT list cleanup:** optional, separately confirmed action for root-owned
+  files under `/var/lib/apt/lists`, preserving `lock` and `partial`; warn
+  that `apt update` is required afterwards and refuse while APT is locked.
+- **Snap disabled revisions:** remove old disabled revisions using Snap
+  commands, showing revision IDs first.
+- **Keep existing Flatpak unused-runtime and APT autoremove flows unchanged.**
+- Refuse concurrent package cleanup while another APT/dpkg transaction is
+  active; verify command exit status and report partial failure accurately.
+
+Do **not** automatically remove heuristic “unavailable/orphaned” packages;
+report them only.
+
+### 13.5 Phase 2 — user-scoped trash, temp, and caches
+
+**Status: implemented** (December 2026), as user-scoped catalogue rules
+(`user-trash`, `user-tmp`, `thumbnails`) run in-process from the
+**Tools → Clean up…** chooser (the user-cleanup rules) — no helper and
+no polkit, because the walk only ever
+touches the invoking user's files. Settings… → Cleanup adds
+`cleanup_min_age_hours` (an age threshold that can only tighten a rule's
+own cutoff) and `cleanup_keep_paths` (absolute paths the user rules must
+preserve; system rules never see it). The confirm dialog repeats the keep
+list, a capped preview refuses instead of half-deleting, and deletion
+goes through the phase-0 walker (owner/age/kind filters, identity
+re-check, roots preserved). Tests: `tests/test_maintenance_controller.py`
+(`UserCleanupFlowTests`) and `tests/test_settings.py`. Not shipped from
+the original list below: targeted `~/.cache` sub-cleans and the optional
+broken-`.desktop`/recent-document items — no concrete need appeared, so
+they stay deferred rather than half-built.
+
+- **Trash cleaner:** home trash first; per-mount and Snap trash only with
+  explicit ownership and same-device checks. Support an age threshold and
+  delete only trash contents.
+- **`/tmp` and `/var/tmp`:** fixed roots only; delete only files owned by
+  the invoking user, on the same device, older than a minimum age, and not
+  open. Never delete directories, sockets, or root-owned files; preserve
+  `/tmp/.X11-unix` and similar IPC areas.
+- **Thumbnails:** separate rule for `$XDG_CACHE_HOME/thumbnails` and legacy
+  locations so it is not silently included in another cache rule.
+- **Targeted caches:** start with known-safe regenerable caches rather than
+  deleting all of `~/.cache`.
+- **Optional low-risk items:** broken user `.desktop` files and
+  recent-document entries; parse defensively and never touch a dangling
+  symlink's target.
+
+### 13.6 Phase 3 — application remnants after uninstall
+
+**Status: implemented** (December 2026), user scope only: everything runs
+in-process against the invoking user's own folders — no helper, no polkit,
+no root. Shipped from the **Tools → Clean up… → App leftovers…**
+chooser entry (`win.clean-app-leftovers`, action handler
+`on_app_leftovers_clicked`,
+core in `appector/app_leftovers.py`, picker in
+`appector/ui/leftover_selection.py`). Tests: `tests/test_app_leftovers.py`
+(evidence rules, measurement, capped/kept folders, re-verify, prune) and
+`AppLeftoverFlowTests` in `tests/test_maintenance_controller.py`.
+
+**Auto-clean after uninstall (opt-in):** `Settings… → Cleanup →
+Auto-remove leftovers on uninstall` (`auto_clean_leftovers`, default
+off) runs `app_leftovers.clean_after_removal(manager, package_id, …)`
+right after a successful APT/Flatpak/Snap removal — same evidence rules
+(keep list and minimum age first, registry re-check before deleting,
+user scope only), results appended to the removal dialog. Hooked in
+`removal.on_batch_finished` (batch) and `details_window.on_removal_finished`
+(single). Tests: `CleanAfterRemovalTests` in
+`tests/test_app_leftovers.py`.
+
+Addresses [#1972](https://github.com/bleachbit/bleachbit/issues/1972) without
+becoming a heuristic file shredder.
+
+- Candidates derive from **exact application identity**, never from names a
+  repository merely knows:
+  - Debian/Ubuntu: the folder's exact name equals a package that dpkg's
+    *status* database records as **removed** (`rc`/`rn` — never `un`, which
+    is the never-installed state), and no installed package owns the name
+    in either `-` direction (a `libreoffice` folder next to an installed
+    `libreoffice-core` is refused). Multiarch collapses to one base name.
+  - Flatpak: `~/.var/app/<app-id>` with no registration in
+    `flatpak list --app` (no `flatpak` binary ⇒ every folder, since flatpak
+    alone creates that tree).
+  - Snap: `~/snap/<name>` with no registration in `snap list`.
+  - **Evidence rejected on purpose:** APT-repository-known package names
+    (that rule offered the *live* data of a running `zeitgeist` daemon and
+    of a three-days-old `libreoffice` folder on the development machine)
+    and dpkg's `available` database (`un` entries).
+- Offered only **after confirmation**, never automatically. The Settings
+  keep list and minimum age apply *before* anything is offered; a folder
+  over the safety cap (50 000 files) is refused with a warning instead of
+  being half-promised; a scan lists at most 100 folders and says how many
+  were left out.
+- The dialog shows each folder's kind, exact path, file count and measured
+  size, with a live "space to be freed" row; nothing can be confirmed with
+  an empty selection.
+- Re-verified **right before deletion** (the confirm dialog can sit open
+  while the system changes): an app that came back, a registry that can no
+  longer be read, or a folder swapped for a symlink ⇒ skipped with a
+  warning — failing closed is the only safe direction.
+- Deletion uses the phase-0 walker (mount-safe, never follows links, keep
+  list honoured), then removes the **emptied folder root** itself, including
+  links and empty folders inside it. That is the documented deviation from
+  "roots are never removed": a leftover's root belongs to an application
+  that is gone (BleachBit #2123's concern does not apply to it).
+
+Documented gaps (accepted for v1, recorded here so they are not rediscovered):
+
+- **Purge history is not parsed:** whether dpkg keeps an entry after
+  `apt purge` is unresolved, and `/var/log/apt/history.log` is not read, so
+  a fully purged package can be a false negative (its folder simply is not
+  offered).
+- **System scope deferred:** `/var/lib/flatpak/app`, `/var/snap` and other
+  users' folders would need a root helper action — see §13.7.
+- **AppImage and manual installs have no registry**, so nothing can be
+  proven about their folders; deliberately not offered.
+- A still-running process of a removed package is not detected; on Linux
+  the deletion would only unlink its open files.
+- The confirm dialog does not yet hand off to the existing backup/archive
+  path for Flatpak/Snap app data (follow-up, not blocking).
+- Browser-profile and developer-directory cleaners stay deferred, and no
+  generic patterns (`venv`, `node_modules`, `__pycache__`, `*.bak`) become
+  default cleaners.
+
+### 13.7 Phase 4 — optional / deliberately excluded
+
+- **Later, system-scope only:** leftovers of uninstalled apps outside the
+  invoking user's home (`/var/lib/flatpak/app`, `/var/snap`, other users)
+  as narrow root-helper actions; journald vacuuming and rotated-log
+  cleanup as
+  narrow helper actions with configurable retention, open-log checks, and
+  descriptor-anchored deletion of only conservatively recognised rotated
+  files.
+- **Low priority:** localization cleanup.
+- **Do not build:** free-space overwriting, clipboard/memory wiping,
+  arbitrary custom-folder deletion, deep-scan pattern cleaners,
+  browser-profile-specific cleaners, or executable cleaner rules.
+
+### 13.8 Fix F-1 — automatic update check at startup
+
+**Status: implemented** (December 2026). Shipped as: `DEFAULTS` now carries
+`auto_check_app_updates`/`auto_check_self_updates` = **True** with
+`*_set` companion keys recording an explicit user choice (a legacy
+opt-in-default file migrates to on once, a recorded opt-out survives);
+`schedule()` and the self-update arm use `FIRST_CHECK_DELAY_SECONDS` +
+`FIRST_CHECK_JITTER_SECONDS` (10–15 s) when a check has never run, and keep
+settle+jitter afterwards; `MainWindow.show_update_notice()` replaces the old
+opt-in prompt with an informational `OK` dialog that changes no setting; the
+README section and §9.1 above were rewritten to match. Tests:
+`tests/test_settings.py` (defaults, migration, explicit opt-out, notice),
+`tests/test_auto_updates.py` (first-ever delay, explicit opt-out, isolation).
+
+**Reported behaviour:** Appector does not check for updates when it starts;
+the user must open the menu and run a check before updates appear.
+
+**Current cause (verified in code):**
+
+- `appector/settings.py` defaults `auto_check_app_updates` and
+  `auto_check_self_updates` to **False**.
+- `appector/ui/controllers/auto_updates.py::schedule()` returns immediately
+  when the toggle is off, so no timer is ever armed.
+- `appector/window.py::check_update_opt_in()` shows a one-time prompt whose
+  default response is “Not now”; declining leaves both toggles off.
+- Even when enabled, `schedule()` adds `SETTLE_SECONDS + JITTER_SECONDS`
+  (up to ~5.5 minutes) after the first scan, so the first check is not
+  immediate.
+
+**Required behaviour:**
+
+1. Installed-app background checks become **on by default** for new and
+   existing installs; self-update checks follow the same policy (both remain
+   read-only checks — nothing is downloaded or installed without
+   confirmation).
+2. After the first successful scan, if a check is due (never checked, or the
+   interval has elapsed), run it shortly after startup instead of waiting
+   out the full jitter. Keep the interval, metered-link, budget, and
+   in-flight guards.
+3. Replace the opt-in prompt with a one-time informational notice explaining
+   that Appector checks for updates in the background and that Settings…
+   can disable it. Existing installs migrate to the new default unless an
+   explicit opt-out is recorded; if preserving a prior “Not now” matters,
+   add an explicit opt-out key before shipping.
+4. Update README §“Background update checks (opt-in)” and roadmap §9.1 to
+   reflect default-on; auto-*install* stays off.
+5. Manual menu checks continue to work and remain the way to force an
+   immediate fresh check.
+
+**Acceptance tests:**
+
+- Fresh settings → first scan completes → update check runs without opening
+  the menu; banner/toast appears if updates exist.
+- Existing settings migration enables checks unless an explicit opt-out is
+  present.
+- Check runs at most once per interval; a second launch inside the interval
+  does not duplicate work.
+- Metered link, busy flow gate, offline, and partial-source failures behave
+  as today (no auth prompt, no silent install).
+- Self-update and app-update timers do not block each other; destroying the
+  window cancels pending timers.
+
+### 13.9 Fix F-2 — .deb-installed apps missing from the list (SoftMaker FreeOffice)
+
+**Status: implemented** (December 2026). `scan_apt()` now sorts every owned
+desktop file (package-stem match first, then alphabetical), parses them in
+order, and accepts the first visible entry with a non-empty name —
+continuing to a named entry without `Exec` only when no candidate launched.
+A package is marked seen only once an entry is accepted; when every owned
+file is unusable a warning lists the candidates (hidden-only packages stay
+quiet, since `NoDisplay` helpers are normal). Regression tests:
+`tests/test_regressions.py::F2DebDiscoveryTests` (six-file FreeOffice
+fixture, plus an only-broken-files case). Live check on a machine with
+SoftMaker installed first listed `FreeOffice 2024 PlanMaker`; the
+follow-up batch (§13.11) then widened this to **one row per usable
+launcher** — `FreeOffice 2024 Planmaker`, `FreeOffice 2024 Textmaker`
+and `FreeOffice 2024 Presentations` from the same package — with
+same-key mark sync and `get_marked_entries` dedup so the package is
+still marked and removed once.
+
+**Reported behaviour:** a locally installed `.deb` (example:
+`softmaker-freeoffice-2024`, status `ii`, version `3714`) does not appear in
+Appector's app list.
+
+**Verified root cause:**
+
+- `scan_apt()` correctly finds the package and its six owned desktop files:
+  `textmaker-free24.desktop`, `planmaker-free24.desktop`,
+  `presentations-free24.desktop`, `textmaker-2024.desktop`,
+  `planmaker-2024.desktop`, `presentations-2024.desktop`.
+- When a package owns several desktop files and none matches the package
+  name, `scan_apt()` picks `names[0]` (alphabetically first:
+  `planmaker-2024.desktop`) and parses **only that one**.
+- `planmaker-2024.desktop` has no `[Desktop Entry]` header, so
+  `parse_desktop_file()` returns an empty name; the code then `continue`s and
+  the package is skipped entirely. It never falls back to the valid
+  `*-free24.desktop` entries, which parse correctly with name, category and
+  executable.
+- The `seen_packages` bookkeeping also risks marking a package seen for an
+  invalid candidate in variants of this code path.
+
+**Required fix:**
+
+1. In `scan_apt()`, parse **all** desktop files owned by a package.
+2. Choose the first entry that is visible, has a non-empty name, and has a
+   usable `Exec`/`TryExec`; prefer an entry whose stem matches the package
+   name, then any valid visible entry.
+3. Never mark a package seen until a valid entry has been accepted; if no
+   owned entry is valid, report the package in diagnostics rather than
+   silently dropping it (and consider a metadata-only fallback row).
+4. Salvage malformed-but-parseable entries where safe: a missing
+   `[Desktop Entry]` header should not hide a package when another owned
+   entry is valid; if only malformed entries exist, show a warning instead of
+   an invisible app.
+5. Keep multiarch `name:arch` identities, source detection, install-date
+   lookup, and the existing deduplication rules.
+
+**Acceptance tests (fixture-based, no live system dependency):**
+
+- One package owns six desktop files; two are valid (`*-free24`), several
+  lack the header or leading whitespace — package appears with a valid
+  name/exec (since §13.11: one row per usable launcher, three for
+  FreeOffice).
+- Package-name-matching entry preferred when multiple valid entries exist.
+- Package with only invalid/unowned entries is reported as a diagnostic, not
+  silently omitted.
+- Existing single-entry, multi-app, multiarch, and `NoDisplay`/`Hidden`
+  cases continue to pass.
+- Regression test named for SoftMaker FreeOffice so the real-world case stays
+  covered.
+
+### 13.10 Sequencing and definition of done
+
+1. ~~**Fix F-2 first**~~ **done** (scanner correctness; small, testable, no
+   security surface).
+2. ~~**Fix F-1 second**~~ **done** (settings/scheduler/product-policy change;
+   README and tests updated).
+3. ~~**Phase 0 cleanup foundation**~~ **done** — walker, catalogue, keep list,
+   plan binding, tests.
+4. **Phase 1**: APT `clean`/`autoclean`/lists **done**; Snap disabled
+   revisions deferred (no supported command). **Phase 2 user
+   trash/temp/caches done** — in-process walker, Settings age threshold
+   and keep list. **Phase 3 app leftovers done** — exact-identity
+   detection (§13.6), re-verify before delete, emptied roots removed;
+   auto-clean after uninstall done (§13.6/§13.11); system-scope leftovers
+   stay deferred with phase 4.
+5. **Follow-up batch done** (§13.11): failure-message curation,
+   multi-launcher rows, auto-clean setting, single **Clean up…** chooser,
+   **Updates** column.
+6. Phase 4 items remain deferred unless a concrete need appears.
+
+Done means: FreeOffice-class `.deb` apps are listed; a normal startup checks
+for updates automatically without menu interaction; cleanup features use the
+Phase 0 safety model; every new feature has the tests listed above; README
+and this roadmap agree with the shipped defaults; no code or rules are
+copied from GPL BleachBit.
+
+### 13.11 Follow-up batch — bug screenshots and UI polish
+
+**Status: implemented and tested** (December 2026), independent
+commits, each with its tests:
+
+1. **Failure-message curation** (bug screenshots): a helper reply of
+   `Rejected: Unknown action: '<action>'.` is rewritten into upgrade
+   advice ("the installed helper predates this action — reinstall the
+   helper package"), and `Err:N` APT refresh failures fold up to two
+   indented reason lines under the error instead of showing a bare
+   `Err:8`; a failed lists refresh appends the guidance that the
+   on-disk lists were kept. Any action benefits — the curation happens
+   where a result event becomes a `HelperResult`.
+2. **Multi-launcher rows** (§13.9 follow-up): one row per usable
+   desktop file per package; incremental merge keys on
+   `(key, details, exec_name)`; `get_marked_entries` dedups by key for
+   APT/Flatpak/Snap (Manual/AppImage stay distinct); a check toggle
+   syncs every row sharing the key.
+3. **Auto-clean after uninstall** (§13.6): `auto_clean_leftovers`
+   setting + Settings switch + `clean_after_removal()`, hooked into the
+   single and batch removal completion paths.
+4. **One Clean up… chooser**: the three menu entries ("Cleanup &
+   residuals…" in the main menu, "Clean up files…" and "Clean up app
+   leftovers…" in Tools) collapse into a single **Tools → Clean up…**
+   item whose chooser also offers **App leftovers…** and **Residual
+   configurations…**; both flows are unchanged behind their new entry
+   point (`win.cleanup-residuals` stays as a keyboard shortcut/action,
+   relabelled "Residual configurations"). The chooser itself is an
+   `Adw.Dialog` — 560 px content width, a header bar carrying
+   libadwaita's close control, Cancel owning the initial focus so a
+   reflexive Enter never starts a cleaner. Stacked as
+   `Adw.AlertDialog` responses it rendered 300×710: a narrow tower of
+   nine buttons with no close button at all.
+5. **Updates column**: a dedicated **Updates** column between Version
+   and Installed shows "Update available"/"—" and sorts by the flag;
+   the Name-column badge is gone (grid badge kept). While wiring the
+   cell: the GObject notify detail must be the canonical dash form
+   (`notify::has-update`) — `notify::has_update` matches nothing, which
+   is why the old badge and the grid card badge never updated live.
+6. **Review follow-ups**: cleanup preferences (`cleanup_min_age_hours`,
+   `cleanup_keep_paths`, `auto_clean_leftovers`) join `RESTOREABLE` —
+   a backup/restore no longer silently reverts them — and a restore
+   now filters through `settings.valid_restore()` (known keys, values
+   that pass their validator: a backup is untrusted input, while
+   `settings.update()` trusts its caller); the auto-clean policy
+   deduplicates into `app_leftovers.auto_clean_after()`, shared by the
+   batch and details completion paths, each of which only formats the
+   outcome; `RemovalController` defines `_batch_cancel` from
+   construction so a completion handler can always read it; ruff runs
+   clean again (an unused sorter expression in the Updates column).
+
+**Tests:** new cases in `tests/test_maintenance_controller.py` (the
+chooser's dialog shape: width, one close control, initial focus,
+dispatch), `tests/test_regressions.py`, `tests/test_app_leftovers.py`
+(`CleanAfterRemovalTests`, `AutoCleanAfterTests`),
+`tests/test_auto_updates.py` (`UpdateBadgeTests`), menu-label
+expectations and the batch auto-clean wiring in
+`tests/test_ui_lifecycle.py`, the Settings switch in
+`tests/test_settings.py` and restore filtering in `tests/test_backup.py`.
+
+---
+
+## 14. Next backlog — post-§13.11, recommended implementation order
+
+**Status: in progress** (December 2026). Twelve candidates from the
+post-§13.11 brainstorm, sequenced by effort/impact. N-1 (persisted
+column layout), N-5's read-only verbs, N-6 (storage-health Tools page),
+N-7 (install by drop, MIME and CLI) and the day-sized polish N-2…N-4
+have shipped — waves 1–4 and the between-waves polish are done, and
+N-8…N-12 wait for a concrete need. Every item keeps
+the Phase 0 safety model (root helper, per-action polkit, plan binding,
+no root GUI; user-scope work in-process) and learns from BleachBit
+without copying GPL code.
+
+### Wave 1 — N-1 Persist the column layout (days)
+
+The window remembers its size, view mode and search… but not the table
+the user actually arranged. `ui.json` gains two keys and the header
+gains a column chooser.
+
+* **Widths:** `Gtk.ColumnViewColumn.get_fixed_width()` returns `-1`
+  until something sets it — a user drag is exactly the moment the value
+  becomes real. Save `columns: {key: {"width": int}}` only for widths
+  `>= 0`; `-1` columns keep content sizing on restore (the reason the
+  old `ui_state.py` gave up on widths: `get_width()` does not exist in
+  GTK 4, and blanket-restoring `set_fixed_width` froze content-sized
+  columns — neither problem applies to the `-1` sentinel). The
+  existing `notify::fixed-width` → `MIN_COLUMN_WIDTH` guard keeps
+  honoured on restore.
+* **Visibility:** a **Columns** popover next to the table/grid toggle
+  (`Gtk.MenuButton`, `view-column-symbolic`) listing every entry of
+  `window.column_widgets` as a check button with its column title
+  ("Marked", "Name", "Origin", "Type", "Version", "Updates",
+  "Installed"). Saved as `columns: {key: {"visible": bool}}`; the last
+  visible column can never be unchecked. Every toggle runs
+  `columns.sync_last_column_expand()` and `window.save_ui_state()`
+  immediately (the view-mode button precedent).
+* **Sort:** read back through `Gtk.ColumnViewSorter`
+  (`get_primary_sort_column()` / `get_primary_sort_order()`), saved as
+  `sort: {column: key|None, "order": "ascending"|"descending"}`,
+  restored with `column_view.sort_by_column(...)`. Restore runs *after*
+  the default "Name ascending" is applied so a saved sort wins; an
+  unknown key or an unreadable shape is dropped, never fatal.
+* **Tests:** a second window over the same `XDG_STATE_HOME` must come
+  back with the arranged table (width, hidden column, sort column and
+  direction round trip); the chooser refuses to hide the last visible
+  column; unknown saved keys are ignored; the popover lists exactly
+  the built columns.
+
+### Wave 2 — N-5 CLI / headless mode (weeks)
+
+**Read-only verbs shipped** — `appector list | updates | leftovers`,
+each with `--json`. Subcommands rather than the flags sketched here:
+each verb owns its options (`--keep`, `--min-age-hours`) and its own
+`--help`, and a leading verb dispatches in `main.py` before the GUI
+parser sees it, so `appector file.deb` is untouched. The CLI talks to
+`scanners`/`actions`/`app_leftovers` directly and must not import
+`appector.ui` (a subprocess test pins the whole chain free of `gi`).
+Exit codes are the contract: `0` success, `1` failure or an incomplete
+answer, `2` usage error, `100` = updates available (dnf convention);
+JSON on stdout, diagnostics on stderr. One source bug surfaced while
+building it: python-apt's `Cache()` prints apt progress on stdout at C
+level — `Cache(None)` silences it, which also stops the noise in the
+GUI's terminal.
+
+Still to come: removal verbs behind the same preview → plan → helper
+chain (pkexec works headless) — never a `--force` bypass of the plan
+binding.
+
+### Wave 3 — N-6 "Storage health" dashboard (weeks)
+
+**Shipped as a Tools page** — `Tools → Storage health…` opens a third
+`main_stack` page (chosen over a dialog off `Clean up…`): one pass of
+read-only aggregation over sources the project already owns, each row
+entering the *existing* flows, no new removal paths.
+
+* **Policy layer** (`storage_health.collect()`, pure data): biggest
+  apps by size — one `dpkg-query` batch for APT (`Installed-Size`),
+  `flatpak info --show-size` per install, Snap's `.snap` payload
+  files stat'ed directly (no snapd round-trip; the file size is what
+  a removal would reclaim), recorded paths for AppImage/Manual;
+  leftover folders through `find_leftovers()` with the live keep list
+  and minimum age; unused Flatpak runtimes from the declined
+  `uninstall --unused` preview, refs parsed by the shared
+  `find_unused_refs()`; disabled Snap revisions from `snap list
+  --all`, one row per snap; duplicate groups merged across both sides
+  of each collision; the simulated `apt autoremove` set with its
+  freed-space figure. Rows are capped per section (`limit`) while
+  summaries count the full set. Every section fails independently — a
+  missing tool or failed command becomes its own `unavailable`/
+  `error` block, and `collect()` catches anything unexpected, so one
+  broken source never blanks the page.
+* **Page** (`StorageHealthPageController`): back / title / re-check
+  top bar over the sections; measurement runs off-thread through
+  `run_async` and every open re-collects — a dashboard, not a cache.
+  Rows route only into flows that exist: the details window in place;
+  leftovers, Flatpak cleanup and autoremove close the page first and
+  open their dialogs over the list they came from; duplicates flips
+  the sidebar filter; Snap revisions are informational (no chevron).
+  The empty-state update stands down while the page owns the stack
+  and corrects the list the moment it closes.
+* **CSS find:** GTK4's built-in Adwaita defines no `.error` rule, so
+  the class already applied by the update and maintenance error
+  labels was a silent no-op rendering white — now defined once
+  application-wide (`#e01b24`), all three surfaces read as failures.
+* **Tests:** 22 pure aggregation tests (each source stubbed, the
+  ranking/parse/grouping logic run for real, plus the `collect`
+  contract: page order, a broken source yields an error section not a
+  missing one, settings defaults) and 10 GUI tests through the real
+  window (menu action opens and re-collects, loading precedes the
+  render, every state renders as designed, every row lands in its
+  flow, the guard pins stay-while-open/correct-on-leave). Verified
+  live against a full scan (4.9 GB ranked across 68 apps; every other
+  section correctly empty on a clean machine) and by offscreen GSK
+  snapshots of all six section states.
+
+### Wave 4 — N-7 Install by double-click / drag-drop (weeks)
+
+**Shipped** — Appector is something a file manager can hand packages
+to, on every entry point: drop on the window, the installer dialog, a
+desktop MIME association / double-click (`HANDLES_OPEN` → `do_open` →
+the install dialog), and a headless `appector install <path>` verb.
+The `.deb` path keeps its staging + hash + plan binding in `helper.py`
+throughout; no new install path bypasses review.
+
+* **`.flatpak` bundles** (the roadmap's format gap): the classifier
+  only knew `.flatpakref`, so an offline bundle was "unsupported".
+  New `install_flatpak_bundle(_batch)` runs `flatpak install -y --
+  <abs path>` through the shared gated builder — the `--` terminator,
+  the pkexec system-scope wrap and the S3 plain-HTTP refusal come
+  along for free — with exit code as verdict (F-08: an already
+  installed bundle is "Nothing to do", a success) and the source
+  trashed only after success. Classification moved to a gi-free
+  `install_paths.py` shared by the dialog controller and the CLI.
+  Bundles carry their own consent dialog (offline installer; trust
+  your publisher), then ride the existing batch — including through
+  the deb-review continuation.
+* **`appector install FILE…`** (the N-5 remainder): without `--yes`
+  it is a pure preview — every file listed with its size, the `.deb`
+  path run through the real staged review + APT simulation, staging
+  swept away — exiting `100`, the dnf convention now shared with
+  `updates`. With `--yes` the flag *is* the consent: each bucket
+  installs through its batch manager, one failure fails the command
+  without dropping the rest. Exit `2` gained "unsupported file type"
+  alongside argparse usage errors; the no-root invariant and
+  per-bucket JSON output hold.
+* **Packaging**: the desktop file's `MimeType` gains
+  `application/vnd.flatpak`; chooser filters, dialog labels, README
+  and the man page's new COMMANDS section say `.flatpak`.
+* **Tests:** 7 manager + 5 GUI + 7 CLI tests (preview mutates
+  nothing, consent precedes the batch, every bucket reaches its
+  manager with the right scope, a failure doesn't stop the rest, the
+  no-gi import proof covers the new modules); 1236 total green.
+
+### Between waves — day-sized polish
+
+* **N-2 Chooser type-ahead (shipped):** a `Gtk.SearchEntry` atop the
+  §13.11 chooser filters its rows by title *and* summary as you type
+  (immediately on `changed`, not SearchEntry's delayed signal); an
+  emptied section hides with its heading, a "No options match" line
+  appears only while a query matches nothing, and Escape clears a
+  typed filter first — only an empty one falls through to close the
+  dialog.
+* **N-3 Update-all + off-thread auto-clean (shipped):** the update
+  results dialog's primary button reads "Update all (N)" while every
+  row is checked (they all start that way) and "Update selected (N)"
+  for a partial pass, with Select all / Select none toggles making
+  one-click "all" reachable again; `auto_clean_after` moved off the
+  main loop on both removal paths — the batch runs the policy in its
+  worker and passes formatted lines to the completion handler, the
+  details card hands it to `run_async` and reloads/closes only in the
+  outcome callback (a failed pass still finishes the card).
+* **N-4 Shortcuts-label test (shipped):** one table-driven test
+  asserting the `SHORTCUT_GROUPS` labels still match the menu and
+  chooser vocabulary, in both directions — labels can never drift
+  again (the "Cleanup and residuals" case).
+
+### Later — bigger bets (need-driven)
+
+* **N-8 Post-removal report:** after a batch, a saved report (state
+  dir, `0600`) listing removed packages, paths the keep list
+  *protected*, and residual configs intentionally left, each with a
+  "clean now" link into the existing flows.
+* **N-9 Phase 4 system-scope leftovers** (§13.7 deferral): new helper
+  action re-measuring root-side, plan-bound, per-action polkit — the
+  last piece of the cleanup story.
+* **N-10 Snap disabled revisions:** cleanup for what N-6 now lists
+  read-only — offer removal via supported snapd commands (roadmap §8
+  deferral; low urgency on modern snapd).
+* **N-11 Disk-usage visualization:** size bars/treemap per app using
+  an offscreen GSK render (the §13.11 screenshot probe proved the
+  technique); memorable answer to "what eats my 40 GB".
+* **N-12 Changelog pane per update:** `apt changelog` / Flatpak commit
+  messages behind the "Update available" flag, turning it into a
+  decision.

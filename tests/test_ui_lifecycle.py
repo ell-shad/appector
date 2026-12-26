@@ -253,6 +253,156 @@ class MainWindowLifecycleTests(unittest.TestCase):
         self.assertIsNotNone(state)
         self.assertEqual(state["view_mode"], "grid")
 
+    # -- column layout persistence (§14 N-1) -------------------------
+
+    @staticmethod
+    def _destroy_widget(widget):
+        try:
+            widget.destroy()
+        except Exception:
+            pass
+
+    def _second_window(self):
+        """A fresh window over the same state dir — a restart."""
+        window = MainWindow(self.app)
+        self.addCleanup(self._destroy_widget, window)
+        # Same as setUp: the mocked startup scan never finishes itself.
+        window.populate_apps([], [], flow=window.coordinator.flow)
+        return window
+
+    def _chooser_checks(self):
+        """The header Columns popover's check buttons, keyed by label."""
+        checks = {}
+
+        def walk(widget):
+            child = widget.get_first_child()
+            while child is not None:
+                if isinstance(child, Gtk.CheckButton):
+                    checks[child.get_label()] = child
+                walk(child)
+                child = child.get_next_sibling()
+
+        walk(self.window.columns_button.get_popover())
+        return checks
+
+    def test_the_arranged_table_survives_a_restart(self):
+        columns = self.window.column_widgets
+        columns["source"].set_visible(False)
+        columns["version"].set_fixed_width(177)
+        self.window.column_view.sort_by_column(
+            columns["installed"], Gtk.SortType.DESCENDING
+        )
+
+        self.window.save_ui_state()
+
+        window = self._second_window()
+        again = window.column_widgets
+
+        self.assertFalse(again["source"].get_visible(), "hidden column returned")
+        self.assertEqual(again["version"].get_fixed_width(), 177)
+        sorter = window.column_view.get_sorter()
+        self.assertIs(sorter.get_primary_sort_column(), again["installed"])
+        self.assertEqual(
+            sorter.get_primary_sort_order(), Gtk.SortType.DESCENDING
+        )
+
+    def test_an_unsorted_table_stays_unsorted_after_a_restart(self):
+        # column=None is GTK's unsorted state; it must survive as such
+        # instead of falling back to the Name default.
+        self.window.column_view.sort_by_column(None, Gtk.SortType.ASCENDING)
+        self.window.save_ui_state()
+
+        window = self._second_window()
+
+        sorter = window.column_view.get_sorter()
+        self.assertIsNone(sorter.get_primary_sort_column())
+
+    def test_a_save_does_not_freeze_content_sized_columns(self):
+        # The -1 sentinel: GTK writes fixed-width only when the user
+        # drags a divider. Show the window real frames and confirm an
+        # untouched column never gains a width, so a restore keeps it
+        # sizing to its content.
+        self.window.present()
+        self.assertTrue(_wait_until(lambda: self.window.get_mapped()))
+        _wait_until(lambda: False, timeout=0.2)  # pump real frames
+
+        self.assertEqual(
+            self.window.column_widgets["name"].get_fixed_width(), -1
+        )
+        self.window.save_ui_state()
+        self.assertNotIn("width", self._ui_state()["columns"]["name"])
+
+    def test_the_column_chooser_lists_every_column_and_persists_visibility(self):
+        checks = self._chooser_checks()
+        titles = {
+            column.get_title()
+            for column in self.window.column_widgets.values()
+        }
+        self.assertEqual(set(checks), titles)
+
+        checks["Origin"].set_active(False)
+
+        self.assertFalse(self.window.column_widgets["source"].get_visible())
+        # The choice is on disk the moment it is made … (column keys
+        # are the property names: Origin is "source")
+        self.assertFalse(self._ui_state()["columns"]["source"]["visible"])
+        # … and a restart comes back the same way.
+        self.assertFalse(
+            self._second_window().column_widgets["source"].get_visible()
+        )
+
+    def test_the_chooser_never_hides_the_last_visible_column(self):
+        checks = self._chooser_checks()
+        for label, check in checks.items():
+            if label == "Name":
+                continue
+            check.set_active(False)
+
+        name_column = self.window.column_widgets["name"]
+        self.assertTrue(name_column.get_visible())
+
+        checks["Name"].set_active(False)
+
+        self.assertTrue(checks["Name"].get_active(), "the refusal must show")
+        self.assertTrue(name_column.get_visible())
+
+    def test_unknown_saved_layout_keys_are_ignored(self):
+        # A ui.json from another build, or a hand-edited one: nothing
+        # in it may crash the window or reshape the table.
+        path = Path(self.state_home) / "appector" / "ui.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "columns": {
+                        "gone": {"visible": False, "width": 120},
+                        "name": {"width": "wide", "visible": True},
+                        "source": {"width": -50, "visible": True},
+                        "version": "tall",
+                    },
+                    "sort": {"column": "gone", "order": "sideways"},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        window = self._second_window()
+
+        self.assertTrue(
+            all(
+                column.get_visible()
+                for column in window.column_widgets.values()
+            ),
+            "no saved entry may hide or drop a column",
+        )
+        sorter = window.column_view.get_sorter()
+        self.assertIs(
+            sorter.get_primary_sort_column(), window.column_widgets["name"]
+        )
+        self.assertEqual(
+            sorter.get_primary_sort_order(), Gtk.SortType.ASCENDING
+        )
+
 
 class _MainWindowHarness:
     """A real MainWindow with scanning and on-disk state isolated per test."""
@@ -1176,8 +1326,199 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             self.assertEqual(self._marked_file()["marked"], [app_key(vim)])
             self.assertEqual(flow.requests[-1], "scan")
 
+    def test_the_batch_finish_runs_the_shared_auto_clean_policy(self):
+        # §13.6/§13.11 + N-3: both removal completion paths call the
+        # one app_leftovers.auto_clean_after policy. The batch path runs
+        # it on the worker thread (batch_worker) and hands the formatted
+        # lines to the completion handler, which only reports them into
+        # the still-open result dialog — a huge leftover tree must not
+        # pause the UI.
+        from appector.ui.controllers import removal as removal_module
+
+        apps = self._populate()
+        flow = self.window.begin_flow("removal")
+        self.assertIsNotNone(flow)
+        dialog = Mock()
+        results = [(apps[0], True, "Removed"), (apps[1], False, "FAIL")]
+
+        with patch(
+            "appector.ui.controllers.removal.execute_batch_removal",
+            return_value=(results, "done"),
+        ), patch(
+            "appector.ui.controllers.removal.app_leftovers.auto_clean_after",
+            return_value=(2, 3, 120, ["note"]),
+        ) as policy, patch.object(
+            # Marshal inline: the test drives the worker without a
+            # GLib loop of its own.
+            removal_module.GLib,
+            "idle_add",
+            side_effect=lambda function, *args: function(*args),
+        ):
+            self.window.removal.batch_worker(flow, dialog, apps)
+
+        # Only successful removals reach the policy.
+        policy.assert_called_once_with(apps[0].manager, apps[0].package_id)
+        outputs = [
+            call.args[0] for call in dialog.append_output.call_args_list
+        ]
+        self.assertIn(
+            "Leftovers removed: 2 folder(s), 3 file(s), 120 bytes", outputs
+        )
+        self.assertIn("  note", outputs)
+        # One row failed, so the batch reports failure, not success.
+        dialog.finish_failure.assert_called_once()
+
 
 @unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
+class DetailsAutoCleanTests(unittest.TestCase):
+    """N-3: the details window's auto-clean pass runs off the main loop.
+
+    ``on_removal_finished`` used to scan the disk synchronously for the
+    removed package's folders before it could reload and close. The
+    pass now belongs to ``run_async``; only its outcome formats the
+    second result and finishes the card — and a failed pass must still
+    finish it.
+    """
+
+    def setUp(self):
+        if not GTK_AVAILABLE:
+            self.skipTest("GTK 4 + a display are not available")
+        from appector.ui.details_window import DetailsWindow
+
+        self.parent = Gtk.Window()
+        self.addCleanup(self.parent.destroy)
+        app = SimpleNamespace(
+            name="Hero", manager="APT", version="1.0", source="apt",
+            package_id="hero", installed_at="", category="Apps", details="",
+        )
+        self.dialog = DetailsWindow(self.parent, app)
+        self.addCleanup(self.dialog.force_close)
+
+    def test_the_clean_pass_is_scheduled_not_run_inline(self):
+        cleaned = (2, 3, 120, ["note"])
+        with patch.object(self.dialog, "show_result") as show_result, \
+                patch.object(self.dialog, "close") as close, \
+                patch("appector.ui.details_window.run_async") as run_async:
+            self.dialog.on_removal_finished(None, True, "Hero removed.")
+
+            # Nothing touched the disk: the task was handed to a worker.
+            run_async.assert_called_once()
+            self.assertEqual(run_async.call_args.kwargs.get("name"), "auto-clean")
+            task = run_async.call_args.args[0]
+            with patch(
+                "appector.ui.details_window.app_leftovers.auto_clean_after",
+                return_value=cleaned,
+            ) as policy:
+                self.assertEqual(task(), cleaned)
+            policy.assert_called_once_with("APT", "hero")
+            # The base result showed immediately; the card stays open
+            # until the pass reports back.
+            show_result.assert_called_once_with(True, "Hero removed.")
+            close.assert_not_called()
+
+            run_async.call_args.kwargs["on_done"](cleaned)
+
+        summary = show_result.call_args.args[1]
+        self.assertIn("Leftovers removed: 2 folder(s), 3 file(s), 120 bytes", summary)
+        self.assertIn("  note", summary)
+        close.assert_called_once()
+
+    def test_a_failed_pass_still_finishes_the_card(self):
+        with patch.object(self.dialog, "show_result") as show_result, \
+                patch.object(self.dialog, "close") as close, \
+                patch("appector.ui.details_window.run_async") as run_async:
+            self.dialog.on_removal_finished(None, True, "Hero removed.")
+
+            run_async.call_args.kwargs["on_error"](RuntimeError("boom"))
+
+        # No leftovers line, but the window must not stay open over a
+        # finished removal.
+        show_result.assert_called_once_with(True, "Hero removed.")
+        close.assert_called_once()
+
+
+class UpdateResultsDialogTests(_MainWindowHarness, unittest.TestCase):
+    """N-3: one-click "Update all" in the existing results dialog.
+
+    Every row starts checked, so the primary button says what the
+    first press really does; the select toggles make "all" reachable
+    again after a partial pass.
+    """
+
+    @staticmethod
+    def _message(count):
+        return {
+            "updates": [
+                {"manager": "APT", "id": f"pkg{i}", "detail": "1.0",
+                 "scope": None}
+                for i in range(count)
+            ],
+            "checks": [("APT", count)],
+            "errors": [],
+            "notes": [],
+        }
+
+    def _open_results(self, count=3):
+        flow = self.window.begin_flow("update check")
+        self.assertIsNotNone(flow)
+        captured = []
+        real_present = Gtk.Dialog.present
+
+        def record(dialog, *args, **kwargs):
+            captured.append(dialog)
+            return real_present(dialog, *args, **kwargs)
+
+        with patch.object(Gtk.Dialog, "present", record):
+            self.window.updates.on_check_updates_finished(
+                flow, Mock(), True, self._message(count)
+            )
+
+        self.assertTrue(captured, "the results dialog was never presented")
+        dialog = captured[0]
+        self.addCleanup(dialog.destroy)
+        return dialog
+
+    @staticmethod
+    def _button(dialog, label):
+        for widget in _descendants(dialog):
+            if isinstance(widget, Gtk.Button) and widget.get_label() == label:
+                return widget
+        return None
+
+    def test_all_checked_reads_update_all_and_the_toggles_restore_it(self):
+        dialog = self._open_results(3)
+        update_button = dialog.get_widget_for_response(Gtk.ResponseType.APPLY)
+        rows = [
+            widget for widget in _descendants(dialog)
+            if isinstance(widget, Gtk.CheckButton)
+        ]
+        self.assertEqual(len(rows), 3)
+
+        # Everything checked: the first press is an update-all.
+        self.assertEqual(update_button.get_label(), "Update all (3)")
+        self.assertTrue(update_button.get_sensitive())
+
+        # Select none → the label follows, the action stands down.
+        self._button(dialog, "Select none").emit("clicked")
+        self.assertEqual(update_button.get_label(), "Update selected (0)")
+        self.assertFalse(update_button.get_sensitive())
+
+        # Select all → one click brings the update-all back.
+        self._button(dialog, "Select all").emit("clicked")
+        self.assertEqual(update_button.get_label(), "Update all (3)")
+        self.assertTrue(update_button.get_sensitive())
+
+        # A partial pass reads as what it is.
+        rows[0].set_active(False)
+        self.assertEqual(update_button.get_label(), "Update selected (2)")
+
+    def test_the_dialog_builds_and_presents_its_controls(self):
+        dialog = self._open_results(1)
+        self.assertIsNotNone(self._button(dialog, "Select all"))
+        self.assertIsNotNone(self._button(dialog, "Select none"))
+        self.assertIsNotNone(dialog.get_widget_for_response(Gtk.ResponseType.CLOSE))
+
+
 class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
     """File installation through the window: progress, refresh, result.
 
@@ -1331,7 +1672,7 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             return_value="/usr/bin/apt-get",
         ):
             self.window.install_files.start_deb_install_review(
-                ["/tmp/hero.deb"], [], [], True, False
+                ["/tmp/hero.deb"], [], [], [], True, False
             )
 
             self.assertTrue(
@@ -1386,7 +1727,7 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             "appector.ui.controllers.install_files.install_deb_batch"
         ) as install:
             self.window.install_files.start_deb_install_review(
-                ["/tmp/hero.deb"], [], [], True, False
+                ["/tmp/hero.deb"], [], [], [], True, False
             )
             self.assertTrue(_wait_until(lambda: "review_dialog" in captured))
 
@@ -1447,7 +1788,7 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             return_value="/usr/bin/apt-get",
         ):
             self.window.install_files.start_deb_install_review(
-                ["/tmp/hero.deb"], [], [], True, False
+                ["/tmp/hero.deb"], [], [], [], True, False
             )
             self.assertTrue(_wait_until(lambda: "review_dialog" in captured))
             captured["review_dialog"]._on_install_clicked(None)
@@ -1495,7 +1836,7 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             "appector.ui.controllers.install_files.install_deb_batch"
         ) as install:
             self.window.install_files.start_deb_install_review(
-                ["/tmp/hero.deb"], [], [], True, False
+                ["/tmp/hero.deb"], [], [], [], True, False
             )
             self.assertTrue(_wait_until(lambda: "review_dialog" in captured))
 
@@ -1555,7 +1896,7 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             return_value="/usr/bin/flatpak",
         ):
             self.window.install_files._confirm_appimage_install(
-                [], ["/tmp/hero.flatpakref"], [], True, False
+                [], ["/tmp/hero.flatpakref"], [], [], True, False
             )
 
             self.assertTrue(
@@ -1648,9 +1989,111 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
             )
 
         confirm.assert_called_once_with(
-            [], ["/tmp/hero.flatpakref"], [], True, True
+            [], ["/tmp/hero.flatpakref"], [], [], True, True
         )
         dialog.destroy.assert_called_once_with()
+
+    def test_a_dropped_bundle_opens_the_install_dialog(self):
+        # N-7: a .flatpak dropped on the window is a first-class install
+        # file — it joins the same dialog flow as .deb/.flatpakref.
+        with (
+            patch.object(
+                self.window.install_dialog,
+                "_paths_from_file_list",
+                return_value=["/tmp/hero.flatpak"],
+            ),
+            patch.object(self.window, "on_install_clicked") as clicked,
+            patch.object(self.window, "show_message") as message,
+        ):
+            handled = self.window.install_dialog.on_main_files_dropped(
+                None, None, 0, 0
+            )
+
+        self.assertTrue(handled)
+        clicked.assert_called_once_with(initial_paths=["/tmp/hero.flatpak"])
+        message.assert_not_called()
+
+    def test_a_dropped_unsupported_file_warns_and_installs_nothing(self):
+        with (
+            patch.object(
+                self.window.install_dialog,
+                "_paths_from_file_list",
+                return_value=["/tmp/notes.txt"],
+            ),
+            patch.object(self.window, "on_install_clicked") as clicked,
+            patch.object(self.window, "show_message") as message,
+        ):
+            handled = self.window.install_dialog.on_main_files_dropped(
+                None, None, 0, 0
+            )
+
+        self.assertFalse(handled)
+        clicked.assert_not_called()
+        message.assert_called_once()
+        self.assertEqual(message.call_args.args[2], Gtk.MessageType.WARNING)
+
+    def test_the_bundle_consent_routes_into_the_batch(self):
+        # The bundle warning is the consent step; the batch only starts
+        # when the user presses Continue, with every bucket preserved.
+        captured = {}
+
+        def _capture(title, text, _label, on_confirm):
+            captured["title"] = title
+            captured["text"] = text
+            captured["confirm"] = on_confirm
+
+        with (
+            patch.object(
+                self.window, "_show_confirm_dialog", side_effect=_capture
+            ),
+            patch.object(
+                self.window.install_files, "start_install_files_batch"
+            ) as batch,
+        ):
+            self.window.install_files._confirm_appimage_install(
+                [], [], [], ["/tmp/hero.flatpak"], True, False
+            )
+
+            self.assertIn("Flatpak bundle", captured["title"])
+            self.assertIn("hero.flatpak", captured["text"])
+            self.assertIn("trust", captured["text"])
+            batch.assert_not_called()  # consent precedes any install
+
+            captured["confirm"]()
+            batch.assert_called_once_with(
+                [], [], [], ["/tmp/hero.flatpak"], True, False
+            )
+
+    def test_the_bundle_bucket_runs_inside_the_batch(self):
+        calls = {}
+
+        def _bundle(paths, user_install=True, output_callback=None,
+                    delete_source=False):
+            calls["bundle"] = (list(paths), user_install, delete_source)
+            if output_callback is not None:
+                output_callback("Installing hero.flatpak…")
+            return True, "hero.flatpak installed.", 1
+
+        with self._install_workflow(Mock()) as flow, patch(
+            "appector.ui.controllers.install_files.install_flatpak_bundle_batch",
+            side_effect=_bundle,
+        ), patch(
+            "appector.ui.controllers.install_files.shutil.which",
+            side_effect=lambda name: f"/usr/bin/{name}",
+        ):
+            self.window.start_install_files_batch(
+                [], [], [], ["/tmp/hero.flatpak"], user_install=False
+            )
+
+            self.assertTrue(_wait_until(lambda: "bundle" in calls))
+            self.assertEqual(
+                calls["bundle"], (["/tmp/hero.flatpak"], False, False)
+            )
+            self.assertTrue(_wait_until(lambda: flow.message.called))
+            summary = flow.message.call_args.args[1]
+            self.assertIn("Flatpak bundles:", summary)
+            self.assertIn("hero.flatpak installed.", summary)
+            self.assertEqual(flow.requests[-1], "scan")
 
     def test_flatpakref_app_id_batch_runs_in_the_install_controller(self):
         # A-01 seam 6: the flatpakref browsing + app-id batch flow is
@@ -2641,7 +3084,6 @@ class AboutDialogAndMenuTests(_MainWindowHarness, unittest.TestCase):
             {
                 "Install apps…",
                 "Installed app updates…",
-                "Cleanup & residuals…",
                 "Settings…",
                 "About Appector",
                 "Quit",
@@ -2651,12 +3093,13 @@ class AboutDialogAndMenuTests(_MainWindowHarness, unittest.TestCase):
         for expected in (
             "Install apps…",
             "Installed app updates…",
-            "Cleanup & residuals…",
             "Export as CSV…",
             "Export as JSON…",
             "Create backup…",
             "Restore from backup…",
             "Refresh package sources…",
+            "Clean up…",
+            "Storage health…",
             "Enable APT repository…",
             "Activity Log",
             "Keyboard Shortcuts",

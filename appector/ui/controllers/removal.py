@@ -27,6 +27,7 @@ from ...actions import (
     get_removal_size_estimate,
     prepare_apt_batch_preview,
 )
+from ... import app_leftovers
 from ...policy import can_remove, removal_risk_rows
 from ..confirm_dialog import ConfirmPlanDialog
 from ..dialogs import confirm_flow
@@ -39,6 +40,9 @@ class RemovalController:
 
     def __init__(self, window):
         self.window = window
+        # Rebound by start_batch_removal, but defined from construction
+        # so a completion handler can always read ``cancelled``.
+        self._batch_cancel = CancelToken()
 
     # ------------------------------------------------------------
     # APT batch preview
@@ -337,9 +341,39 @@ class RemovalController:
             cancel=self._batch_cancel.event,
         )
 
-        GLib.idle_add(self.on_batch_finished, flow, dialog, results, summary)
+        # N-3: the auto-clean pass (Settings toggle) scans the disk for
+        # every successfully removed package — a huge leftover tree used
+        # to run inside on_batch_finished and pause the UI. The policy
+        # runs here on the worker thread; the completion handler only
+        # formats the lines this returns.
+        auto_clean_lines = []
+        if any(success for _app, success, _message in results):
+            for app, success, _message in results:
+                if not success:
+                    continue
+                cleaned = app_leftovers.auto_clean_after(
+                    getattr(app, "manager", ""),
+                    getattr(app, "package_id", ""),
+                )
+                if cleaned is None:
+                    continue
+                folders, files, size, notes = cleaned
+                auto_clean_lines.append(
+                    f"Leftovers removed: {folders} folder(s), "
+                    f"{files} file(s), {size} bytes"
+                )
+                auto_clean_lines.extend(f"  {note}" for note in notes)
 
-    def on_batch_finished(self, flow, dialog, results, summary):
+        GLib.idle_add(
+            self.on_batch_finished,
+            flow,
+            dialog,
+            results,
+            summary,
+            auto_clean_lines,
+        )
+
+    def on_batch_finished(self, flow, dialog, results, summary, auto_clean_lines=None):
         for app, success, _message in results:
             if success:
                 self.window.marked_keys.discard(app_key(app))
@@ -366,6 +400,12 @@ class RemovalController:
         if dialog is not None and detailed:
             dialog.append_output("")
             dialog.append_output(detailed)
+
+        # Auto-clean outcomes were computed off-thread in batch_worker
+        # (N-3); this loop only reports them into the open dialog.
+        if auto_clean_lines and dialog is not None:
+            for line in auto_clean_lines:
+                dialog.append_output(line)
 
         stopped = self._batch_cancel.cancelled and any(
             (message or "").startswith((CANCELLED_MESSAGE, NOT_STARTED_MESSAGE))

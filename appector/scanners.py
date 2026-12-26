@@ -626,7 +626,11 @@ def get_apt_source_map(package_names: list[str]) -> dict[str, str]:
         import apt_pkg
 
         apt_pkg.init()
-        cache = apt_pkg.Cache()
+        # None = no OpProgress: the default reports cache-building
+        # progress as text on stdout, which would corrupt
+        # `appector list --json` (and litter the GUI's terminal).
+        # python-apt documents Cache(None) as silent.
+        cache = apt_pkg.Cache(None)
     except (ImportError, OSError, SystemError) as error:
         logger.warning(
             "python-apt is unavailable; APT install sources will be incomplete: %s",
@@ -885,42 +889,79 @@ def scan_apt() -> list[AppEntry]:
         for package_id, names in by_package.items():
             if package_id in seen_packages:
                 continue
-
-            preferred = next(
-                (
-                    name for name in names
-                    if name.rsplit(".", 1)[0].lower()
-                    == _base_package_name(package_id).lower()
+            base_name = _base_package_name(package_id).lower()
+            candidates = sorted(
+                names,
+                key=lambda value: (
+                    value.rsplit(".", 1)[0].lower() != base_name,
+                    value.lower(),
                 ),
-                names[0],
             )
-            path = directory / preferred
 
-            name, categories, no_display, hidden, icon, exec_line = (
-                parse_desktop_file(str(path))
-            )
-            if no_display or hidden or not name:
-                continue
-
-            seen_packages.add(package_id)
-
-            exec_name = normalize_exec(exec_line) or package_id.lower()
-
-            apps.append(
-                AppEntry(
-                    name=name,
-                    manager="APT",
-                    source="APT / Debian",
-                    package_id=package_id,
-                    version=versions.get(package_id, ""),
-                    installed_at=None,
-                    category=map_categories(categories),
-                    is_gui_app=True,
-                    details=str(path),
-                    icon=icon,
-                    exec_name=exec_name,
+            # A package may own several launchers, and each of them is a
+            # separate app row: one-package-per-row hid TextMaker and
+            # Presentations behind PlanMaker, because only the single
+            # "best" desktop file was kept (F-2 picked one file so a
+            # malformed first choice could not hide the package; the loop
+            # below now tries every candidate instead of stopping at the
+            # first usable one). Files can also be malformed (missing the
+            # [Desktop Entry] header — FreeOffice ships three of those),
+            # hidden on purpose (NoDisplay helpers: normal, not a
+            # failure), or duplicates of an entry already emitted (a user
+            # override of the same launcher), so each candidate is
+            # filtered before it earns a row.
+            emitted: set[tuple[str, str]] = set()
+            malformed = False
+            saw_hidden = False
+            for candidate in candidates:
+                path = directory / candidate
+                parsed = parse_desktop_file(str(path))
+                name, categories, no_display, hidden, icon, exec_line = parsed
+                if no_display or hidden:
+                    # Intentionally hidden launchers are normal, not a
+                    # discovery failure (NoDisplay helper entries, for
+                    # example): stay quiet about them.
+                    saw_hidden = True
+                    continue
+                if not name:
+                    malformed = True
+                    continue
+                # Prefer entries that can actually launch, but accept a
+                # named entry without Exec to match the historical
+                # fallback to the package id in exec_name.
+                exec_name = normalize_exec(exec_line) or package_id.lower()
+                identity = (name, exec_name)
+                if identity in emitted:
+                    continue
+                emitted.add(identity)
+                apps.append(
+                    AppEntry(
+                        name=name,
+                        manager="APT",
+                        source="APT / Debian",
+                        package_id=package_id,
+                        version=versions.get(package_id, ""),
+                        installed_at=None,
+                        category=map_categories(categories),
+                        is_gui_app=True,
+                        details=str(path),
+                        icon=icon,
+                        exec_name=exec_name,
+                    )
                 )
-            )
+
+            if not emitted:
+                # The package is only marked seen when it really produced
+                # a row: a later directory may still hold a usable file.
+                if malformed or not saw_hidden:
+                    logger.warning(
+                        "APT package %s owns desktop files but none is a "
+                        "usable launcher: %s",
+                        package_id,
+                        ", ".join(candidates),
+                    )
+                continue
+            seen_packages.add(package_id)
 
     if apps:
         package_ids = [app.package_id for app in apps]

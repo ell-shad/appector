@@ -29,6 +29,7 @@ from ..._proc import _log_action
 from ...flow import FlowState
 from ...managers.appimage import install_appimage_batch
 from ...managers.flatpak import install_flatpak_app_id_batch
+from ...managers.flatpak import install_flatpak_bundle_batch
 from ...managers.deb import install_deb_batch, review_deb_batch
 from ..dialogs import confirm_flow
 from ..progress_dialog import TaskProgressDialog
@@ -98,17 +99,26 @@ class InstallFilesController:
         if not paths:
             return
 
-        deb_paths, flatpakref_paths, appimage_paths, unsupported = (
-            self.window.install_dialog._classify_install_paths(paths)
+        (
+            deb_paths,
+            flatpakref_paths,
+            appimage_paths,
+            flatpak_bundle_paths,
+            unsupported,
+        ) = self.window.install_dialog._classify_install_paths(paths)
+        supported = (
+            deb_paths
+            + flatpakref_paths
+            + appimage_paths
+            + flatpak_bundle_paths
         )
-        supported = deb_paths + flatpakref_paths + appimage_paths
 
         if unsupported:
             self.window.show_message(
                 "Unsupported files",
                 (
-                    "Only .deb packages, .flatpakref files, and .AppImage "
-                    "files can be opened with Appector:\n\n"
+                    "Only .deb packages, .flatpakref and .flatpak files, "
+                    "and .AppImage files can be opened with Appector:\n\n"
                     + "\n".join(unsupported)
                 ),
                 Gtk.MessageType.WARNING,
@@ -123,13 +133,20 @@ class InstallFilesController:
         deb_paths,
         flatpakref_paths,
         appimage_paths=None,
+        flatpak_bundle_paths=None,
         user_install=True,
         delete_source=False,
         deb_review=None,
         flow=None,
     ):
         appimage_paths = appimage_paths or []
-        file_count = len(deb_paths) + len(flatpakref_paths) + len(appimage_paths)
+        flatpak_bundle_paths = flatpak_bundle_paths or []
+        file_count = (
+            len(deb_paths)
+            + len(flatpakref_paths)
+            + len(appimage_paths)
+            + len(flatpak_bundle_paths)
+        )
         if flow is None:
             # A fresh flow: choosing these files was the consent step.
             flow = self.window.begin_flow("installation")
@@ -159,6 +176,7 @@ class InstallFilesController:
                 deb_paths,
                 flatpakref_paths,
                 appimage_paths,
+                flatpak_bundle_paths,
                 user_install,
                 delete_source,
                 deb_review,
@@ -174,6 +192,7 @@ class InstallFilesController:
         deb_paths,
         flatpakref_paths,
         appimage_paths,
+        flatpak_bundle_paths,
         user_install,
         delete_source,
     ):
@@ -183,6 +202,7 @@ class InstallFilesController:
                     deb_paths,
                     flatpakref_paths,
                     appimage_paths,
+                    flatpak_bundle_paths,
                     user_install,
                     delete_source,
                 )
@@ -191,9 +211,37 @@ class InstallFilesController:
                     deb_paths,
                     flatpakref_paths,
                     appimage_paths,
+                    flatpak_bundle_paths,
                     user_install,
                     delete_source,
                 )
+
+        if flatpak_bundle_paths:
+            # Bundles go first in the chain: they carry their own consent
+            # step, and the continuation below still runs the deb review /
+            # batch for everything else in the same flow.
+            names = "\n".join(
+                f"  {Path(path).name}" for path in flatpak_bundle_paths
+            )
+            warning = (
+                "Flatpak bundles are offline installers: each file carries "
+                "the application and its sandbox and installs without "
+                "contacting a remote. Only install bundles from publishers "
+                f"you trust.\n\nFiles:\n{names}"
+            )
+            if delete_source:
+                warning += (
+                    "\n\nAfter successful installation, selected source files "
+                    "will be moved to Trash (not permanently deleted); the "
+                    "installed Flatpaks remain."
+                )
+            self.window._show_confirm_dialog(
+                "Review Flatpak bundle installation",
+                warning,
+                "Continue",
+                start_install,
+            )
+            return
 
         if flatpakref_paths:
             from ...managers.flatpak import FlatpakRefReview
@@ -251,6 +299,7 @@ class InstallFilesController:
         deb_paths,
         flatpakref_paths,
         appimage_paths,
+        flatpak_bundle_paths,
         user_install,
         delete_source,
     ):
@@ -283,6 +332,7 @@ class InstallFilesController:
                 deb_paths,
                 flatpakref_paths,
                 appimage_paths,
+                flatpak_bundle_paths,
                 user_install,
                 delete_source,
             ),
@@ -300,6 +350,7 @@ class InstallFilesController:
         deb_paths,
         flatpakref_paths,
         appimage_paths,
+        flatpak_bundle_paths,
         user_install,
         delete_source,
     ):
@@ -312,6 +363,7 @@ class InstallFilesController:
             error,
             flatpakref_paths,
             appimage_paths,
+            flatpak_bundle_paths,
             user_install,
             delete_source,
         )
@@ -324,6 +376,7 @@ class InstallFilesController:
         error,
         flatpakref_paths,
         appimage_paths,
+        flatpak_bundle_paths,
         user_install,
         delete_source,
     ):
@@ -364,6 +417,7 @@ class InstallFilesController:
                 review.staged_paths,
                 flatpakref_paths,
                 appimage_paths,
+                flatpak_bundle_paths,
                 user_install,
                 delete_source,
                 review,
@@ -382,6 +436,7 @@ class InstallFilesController:
         deb_paths,
         flatpakref_paths,
         appimage_paths,
+        flatpak_bundle_paths,
         user_install,
         delete_source,
         deb_review=None,
@@ -395,7 +450,12 @@ class InstallFilesController:
 
         results = []
         success_count = 0
-        total_count = len(deb_paths) + len(flatpakref_paths) + len(appimage_paths)
+        total_count = (
+            len(deb_paths)
+            + len(flatpakref_paths)
+            + len(appimage_paths)
+            + len(flatpak_bundle_paths)
+        )
 
         if deb_paths:
             if not shutil.which("apt-get"):
@@ -452,6 +512,19 @@ class InstallFilesController:
                     self._flatpakref_staged = None
                     self._flatpakref_reviewed_fields = None
                 results.append(f"Flatpak references:\n{message}")
+                success_count += resolved_count
+
+        if flatpak_bundle_paths:
+            if not shutil.which("flatpak"):
+                results.append("Flatpak bundles:\nFlatpak is not available.")
+            else:
+                success, message, resolved_count = install_flatpak_bundle_batch(
+                    flatpak_bundle_paths,
+                    user_install,
+                    output_callback=output_callback,
+                    delete_source=delete_source,
+                )
+                results.append(f"Flatpak bundles:\n{message}")
                 success_count += resolved_count
 
         if appimage_paths:
@@ -523,10 +596,11 @@ class InstallFilesController:
 
             installer_filter = Gtk.FileFilter()
             installer_filter.set_name(
-                "Installable files (*.deb, *.flatpakref, *.AppImage)"
+                "Installable files (*.deb, *.flatpakref, *.flatpak, *.AppImage)"
             )
             installer_filter.add_pattern("*.deb")
             installer_filter.add_pattern("*.flatpakref")
+            installer_filter.add_pattern("*.flatpak")
             installer_filter.add_pattern("*.AppImage")
             installer_filter.add_pattern("*.appimage")
 
@@ -590,10 +664,11 @@ class InstallFilesController:
 
         installer_filter = Gtk.FileFilter()
         installer_filter.set_name(
-            "Installable files (*.deb, *.flatpakref, *.AppImage)"
+            "Installable files (*.deb, *.flatpakref, *.flatpak, *.AppImage)"
         )
         installer_filter.add_pattern("*.deb")
         installer_filter.add_pattern("*.flatpakref")
+        installer_filter.add_pattern("*.flatpak")
         installer_filter.add_pattern("*.AppImage")
         installer_filter.add_pattern("*.appimage")
 

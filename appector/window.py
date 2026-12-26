@@ -27,6 +27,7 @@ from .ui.controllers.context_menu import ContextMenuController
 from .ui.controllers.grid_view import GridViewController
 from .ui.controllers.flow import FlowController
 from .ui.controllers.empty_state import EmptyStateController
+from .ui.controllers.storage_health_page import StorageHealthPageController
 from .ui.controllers.chrome import ChromeController
 from .ui.controllers.auto_updates import AutoUpdateController
 from .ui.controllers.auto_backup import AutoBackupController
@@ -103,6 +104,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.grid_ui = GridViewController(self)
         # A-01 seam 20: the empty-state region.
         self.empty_state = EmptyStateController(self)
+        # §14 N-6: the storage-health Tools page (built with the stack).
+        self.storage_health_page = StorageHealthPageController(self)
         # A-01 seam 23: the persisted UI state.
         self.ui_state = UiState(self)
         # A-01 seam 25: the static chrome builders (CSS, actions,
@@ -206,6 +209,18 @@ class MainWindow(Adw.ApplicationWindow):
         view_controls.append(self.grid_view_button)
         header.pack_start(view_controls)
 
+        # Column chooser beside the view toggles: which columns you see
+        # is display mode, like table/grid (§14 N-1). The popover shell
+        # exists now; its check buttons are filled by
+        # ``columns.populate_chooser`` once the saved layout is applied.
+        self.columns_button = Gtk.MenuButton(
+            icon_name="view-column-symbolic",
+            tooltip_text="Columns",
+        )
+        _set_accessible_label(self.columns_button, "Columns")
+        self.columns_button.set_popover(self.columns.build_column_chooser())
+        header.pack_start(self.columns_button)
+
         # Header count label: shows what is actually on screen, so the
         # subtitle is never stale after filtering.
         self.count_label = Gtk.Label(label="")
@@ -239,7 +254,6 @@ class MainWindow(Adw.ApplicationWindow):
         direct_section = Gio.Menu()
         direct_section.append("Install apps…", "win.install")
         direct_section.append("Installed app updates…", "win.check-updates")
-        direct_section.append("Cleanup & residuals…", "win.cleanup-residuals")
         primary_menu_model.append_section(None, direct_section)
 
         # Grouped secondary actions. Three small submenus replace the old
@@ -255,6 +269,8 @@ class MainWindow(Adw.ApplicationWindow):
 
         tools_menu = Gio.Menu()
         tools_menu.append("Refresh package sources…", "win.refresh-apt-lists")
+        tools_menu.append("Clean up…", "win.clean-package-cache")
+        tools_menu.append("Storage health…", "win.storage-health")
         tools_menu.append("Enable APT repository…", "win.enable-apt-repo")
         tools_menu.append("Activity Log", "win.show-log")
         tools_menu.append("Keyboard Shortcuts", "win.shortcuts")
@@ -315,6 +331,7 @@ class MainWindow(Adw.ApplicationWindow):
         version_column = self.columns.create_column(
             "Version", "version", expand=False
         )
+        updates_column = self.columns.create_updates_column()
 
         self.installed_column = self.columns.create_column(
             "Installed",
@@ -328,6 +345,7 @@ class MainWindow(Adw.ApplicationWindow):
             source_column,
             manager_column,
             version_column,
+            updates_column,
             self.installed_column,
         ]:
             self.column_view.append_column(column)
@@ -335,13 +353,13 @@ class MainWindow(Adw.ApplicationWindow):
         self.column_widgets = {
             "marked": marked_column, "name": name_column, "source": source_column,
             "manager": manager_column, "version": version_column,
+            "updates": updates_column,
             "installed": self.installed_column,
         }
 
         # The last visible column fills the rest of the window.
         self.columns.sync_last_column_expand()
 
-        self.ui_state.restore_ui_state()
         self.connect("close-request", self.on_close_request)
         # A window of the right size should open at that size, not just hint it.
         self.connect("map", self._on_map_once)
@@ -354,6 +372,14 @@ class MainWindow(Adw.ApplicationWindow):
         sorter = self.column_view.get_sorter()
         if sorter:
             self.sort_model.set_sorter(sorter)
+
+        # The default ordering is in place first, then the saved layout
+        # (§14 N-1): a saved sort beats the default, and hidden/narrow
+        # columns come back exactly as the user arranged them.
+        self.ui_state.restore_ui_state()
+
+        # The chooser starts from the restored state, not from defaults.
+        self.columns.populate_chooser()
 
         scrolled = Gtk.ScrolledWindow()
         scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
@@ -457,6 +483,9 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.main_stack.add_named(self.view_stack, "list")
         self.main_stack.add_named(self.empty_page, "empty")
+        # §14 N-6: the third page is the Tools dashboard; the menu
+        # action and the empty-state guard both key off this name.
+        self.main_stack.add_named(self.storage_health_page.build(), "health")
         self.filter_model.connect("items-changed", self.on_filter_items_changed)
 
         # Sidebar
@@ -661,6 +690,7 @@ class MainWindow(Adw.ApplicationWindow):
         deb_paths,
         flatpakref_paths,
         appimage_paths=None,
+        flatpak_bundle_paths=None,
         user_install=True,
         delete_source=False,
         deb_review=None,
@@ -671,6 +701,7 @@ class MainWindow(Adw.ApplicationWindow):
             deb_paths,
             flatpakref_paths,
             appimage_paths,
+            flatpak_bundle_paths,
             user_install,
             delete_source,
             deb_review,
@@ -722,17 +753,16 @@ class MainWindow(Adw.ApplicationWindow):
         """A-01/phase 2: the privileged list refresh lives in updates."""
         return self.updates.on_refresh_package_sources()
 
-    def check_update_opt_in(self):
-        """The one-time first-run prompt for the auto-check toggles (§9.1).
+    def show_update_notice(self):
+        """The one-time informational notice about background checks (13.8).
 
-        Both toggles default off, so the first launch offers to turn them
-        on instead of assuming consent (R2 §4.2, R3 §6.3). The prompt is
-        recorded as shown *before* it is presented: declining — or closing
-        the window — is a decision, not a reset, and the user can still
-        opt in later from Settings…. Called from ``do_activate`` rather
-        than the map handler so it runs once per launch with a mapped
-        window to present on, and never from the tests' direct window
-        construction.
+        Both checks are on by default now, so the first launch *informs*
+        instead of asking for consent. The notice is recorded as shown
+        before it is presented: closing the window is not a reset, and the
+        user can turn checks off later from Settings…. Called from
+        ``do_activate`` rather than the map handler so it runs once per
+        launch with a mapped window to present on, and never from the
+        tests' direct window construction.
         """
         values = settings.current()
         if values.get("auto_check_opt_in_shown"):
@@ -740,32 +770,22 @@ class MainWindow(Adw.ApplicationWindow):
         settings.update(auto_check_opt_in_shown=True)
 
         alert = Adw.AlertDialog.new(
-            "Check for updates in the background?",
-            "Appector can periodically check whether updates are available "
-            "for your installed apps and for Appector itself. Nothing is "
-            "downloaded or installed without you, and with this off no "
-            "background check ever runs.\n\n"
-            "You can change this at any time in Settings…",
+            "Background update checks are on",
+            "Appector periodically checks whether updates are available for "
+            "your installed apps and for Appector itself. Nothing is "
+            "downloaded or installed without your confirmation.\n\n"
+            "You can turn these checks off at any time in Settings…",
         )
-        alert.add_response("not-now", "Not now")
-        alert.add_response("settings", "Settings…")
-        alert.add_response("enable", "Enable checks")
-        alert.set_response_appearance("enable", Adw.ResponseAppearance.SUGGESTED)
-        # The safe answer owns the keyboard default: a reflexive Enter must
-        # not turn background checks on, only a deliberate click may.
-        alert.set_default_response("not-now")
-        alert.set_close_response("not-now")
-        alert.connect("response", self._on_update_opt_in_response)
+        alert.add_response("ok", "OK")
+        alert.set_default_response("ok")
+        alert.set_close_response("ok")
+        alert.connect("response", self._on_update_notice_response)
         alert.present(self)
 
-    def _on_update_opt_in_response(self, _alert, response):
-        if response == "enable":
-            settings.update(
-                auto_check_app_updates=True,
-                auto_check_self_updates=True,
-            )
-        elif response == "settings":
-            self.open_settings()
+    def _on_update_notice_response(self, _alert, _response):
+        # Informational only: dismissing the notice must never change the
+        # default-on checks (roadmap 13.8).
+        return
 
     def on_check_appector_updates(self):
         """A-01: the self-update workflow lives in the controller."""
@@ -792,6 +812,18 @@ class MainWindow(Adw.ApplicationWindow):
     def on_cleanup_residuals_clicked(self, button=None):
         """A-01: the purge/residuals UI lives in the controller."""
         return self.maintenance.on_cleanup_residuals_clicked(button)
+
+    def on_package_cleanup_clicked(self, button=None):
+        """Roadmap §13.4/§13.5: the built-in cleaners live in the controller."""
+        return self.maintenance.on_package_cleanup_clicked(button)
+
+    def on_app_leftovers_clicked(self, button=None):
+        """Roadmap §13.6: folders of uninstalled apps live in the controller."""
+        return self.maintenance.on_app_leftovers_clicked(button)
+
+    def on_storage_health_clicked(self, button=None):
+        """§14 N-6: the Tools menu opens the storage-health dashboard."""
+        return self.storage_health_page.open()
 
     def on_view_mode_toggled(self, button, mode):
         """A-01: the grid card view lives in the controller."""

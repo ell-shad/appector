@@ -13,6 +13,9 @@ Select a mode with FAKE_HELPER_MODE:
     foreign-nonce the result carries a nonce the client did not generate
     no-nonce      the result omits the nonce field entirely
     silent        exit 0 without sending any event
+    old-action    a result that rejects the action by name, like a
+                  helper whose action table predates it (the version-
+                  mismatch wording the client must show instead)
     cancel        like ok, but waits for a {"cancel": true} line and then
                   reports a cancelled result (CANCEL-1)
     old           reads stdin to EOF before starting, like the helper that
@@ -93,6 +96,15 @@ def main():
     result = {"type": "result", "ok": True, "message": "Removed demo-pkg.",
               "returncode": 0}
 
+    if mode == "old-action":
+        _emit(
+            {"type": "result", "ok": False,
+             "message": "Rejected: Unknown action: 'clean-apt'.",
+             "returncode": 1},
+            4,
+            nonce,
+        )
+        return 0
     if mode == "bad-seq":
         _emit(result, 99, nonce)
     elif mode == "foreign-nonce":

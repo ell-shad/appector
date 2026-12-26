@@ -17,6 +17,7 @@ from ._proc import (
 from .result import (
     apt_lock_busy_message,
     describe_exit,
+    has_fetch_error,
     is_apt_lock_busy,
 )
 from . import helper_client
@@ -469,12 +470,21 @@ def _refresh_apt_lists():
         )
     # ASYNC-1: handle_apt_update returns the raw run output as a payload, so
     # the mapping lives here — a held lock becomes the shared busy wording
-    # (naming the holder), apt's E: line is quoted as the reason, and the
-    # rest of the stream never reaches the notes list. Mapping here also
-    # keeps working with an older helper that still returns raw output.
-    return False, describe_exit(
+    # (naming the holder), apt's E:/Err: line is quoted as the reason with
+    # the failure detail beneath it (a bare "Err:8 <url>" told the user
+    # nothing about the 404), and the rest of the stream never reaches the
+    # notes list. A single failed source also says what was kept. Mapping
+    # here also keeps working with an older helper that still returns raw
+    # output.
+    note = describe_exit(
         getattr(result, "returncode", None), result.message, "APT lists refresh"
     )
+    if has_fetch_error(result.message):
+        note += (
+            " The package lists already on disk were kept; fix the "
+            "failed source and refresh again."
+        )
+    return False, note
 
 
 def _budgeted_timeout(deadline, cap):

@@ -26,6 +26,7 @@ from ...managers.flatpak import (
     flathub_remote_exists,
     parse_flatpak_app_inputs,
 )
+from ...install_paths import classify_install_paths
 from ..tasks import run_async
 
 
@@ -93,40 +94,30 @@ class InstallDialogController:
 
     @staticmethod
     def _classify_install_paths(paths):
-        deb_paths = []
-        flatpakref_paths = []
-        appimage_paths = []
-        unsupported = []
-
-        for path in paths:
-            suffix = Path(path).suffix.lower()
-            if suffix == ".deb":
-                deb_paths.append(path)
-            elif suffix == ".flatpakref":
-                flatpakref_paths.append(path)
-            elif suffix == ".appimage":
-                appimage_paths.append(path)
-            else:
-                unsupported.append(path)
-
-        return deb_paths, flatpakref_paths, appimage_paths, unsupported
+        return classify_install_paths(paths)
 
     def on_main_files_dropped(self, target, file_list, x, y):
         paths = self._paths_from_file_list(file_list)
         if not paths:
             return False
 
-        deb_paths, flatpakref_paths, appimage_paths, unsupported = self._classify_install_paths(paths)
+        deb_paths, flatpakref_paths, appimage_paths, flatpak_bundle_paths, unsupported = self._classify_install_paths(paths)
         if unsupported:
             self.window.show_message(
                 "Unsupported dropped files",
-                "Drop .deb packages, .flatpakref files, and/or .AppImage files.",
+                "Drop .deb packages, .flatpakref files, .flatpak bundles, "
+                "and/or .AppImage files.",
                 Gtk.MessageType.WARNING,
             )
             return False
 
         self.window.on_install_clicked(
-            initial_paths=deb_paths + flatpakref_paths + appimage_paths
+            initial_paths=(
+                deb_paths
+                + flatpakref_paths
+                + appimage_paths
+                + flatpak_bundle_paths
+            )
         )
         return True
 
@@ -135,16 +126,19 @@ class InstallDialogController:
         if not paths:
             return False
 
-        deb_paths, flatpakref_paths, appimage_paths, unsupported = self._classify_install_paths(paths)
+        deb_paths, flatpakref_paths, appimage_paths, flatpak_bundle_paths, unsupported = self._classify_install_paths(paths)
         if unsupported:
             dialog.status_label.set_label(
-                "Drop only .deb, .flatpakref, or .AppImage files."
+                "Drop only .deb, .flatpakref, .flatpak, or .AppImage files."
             )
             return False
 
         self._set_installer_dialog_paths(
             dialog,
-            deb_paths + flatpakref_paths + appimage_paths,
+            deb_paths
+            + flatpakref_paths
+            + appimage_paths
+            + flatpak_bundle_paths,
         )
         dialog.mode_ref_button.set_active(True)
         return True
@@ -434,10 +428,11 @@ class InstallDialogController:
                     and dialog.delete_source_check.get_active()
                 )
 
-                deb_paths, flatpakref_paths, appimage_paths, unsupported = self._classify_install_paths(paths)
+                deb_paths, flatpakref_paths, appimage_paths, flatpak_bundle_paths, unsupported = self._classify_install_paths(paths)
                 if unsupported:
                     dialog.status_label.set_label(
-                        "Only .deb, .flatpakref, or .AppImage files can be installed here."
+                        "Only .deb, .flatpakref, .flatpak, or .AppImage "
+                        "files can be installed here."
                     )
                     return
 
@@ -446,6 +441,7 @@ class InstallDialogController:
                     deb_paths,
                     flatpakref_paths,
                     appimage_paths,
+                    flatpak_bundle_paths,
                     user_install,
                     delete_source,
                 )
@@ -463,9 +459,10 @@ class InstallDialogController:
             if not is_url and Path(value).suffix.lower() in {
                 ".deb",
                 ".flatpakref",
+                ".flatpak",
                 ".appimage",
             }:
-                deb_paths, flatpakref_paths, appimage_paths, unsupported = (
+                deb_paths, flatpakref_paths, appimage_paths, flatpak_bundle_paths, unsupported = (
                     self._classify_install_paths([value])
                 )
                 if unsupported:
@@ -475,6 +472,7 @@ class InstallDialogController:
                     deb_paths,
                     flatpakref_paths,
                     appimage_paths,
+                    flatpak_bundle_paths,
                     user_install,
                     dialog.delete_source_check.get_active(),
                 )

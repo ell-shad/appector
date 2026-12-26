@@ -171,11 +171,24 @@ class ScanningController:
             self.window.save_marked_keys()
 
         if incremental:
-            existing_keys = {app_key(app) for app in self.window.current_apps}
+            # Key alone is not identity here: one package can carry several
+            # launcher rows (FreeOffice), and the merge must keep each of
+            # them instead of collapsing to the first. Identity is the tuple
+            # (key, details, exec_name) — the same key but different rows
+            # (e.g. different desktop files) are distinct.
+            present = {
+                (app_key(app), str(getattr(app, "details", "")),
+                 str(getattr(app, "exec_name", "")))
+                for app in self.window.current_apps
+            }
             for app in apps:
-                if app_key(app) not in existing_keys:
+                identity = (
+                    app_key(app), str(getattr(app, "details", "")),
+                    str(getattr(app, "exec_name", "")),
+                )
+                if identity not in present:
                     self.window.current_apps.append(app)
-                    existing_keys.add(app_key(app))
+                    present.add(identity)
         else:
             self.window.current_apps = apps
             self.detect_duplicates()

@@ -130,10 +130,37 @@ cat > "$STAGING/usr/share/man/man1/appector.1" <<'EOF'
 appector \- manage installed Linux applications
 .SH SYNOPSIS
 .B appector
+.RB [ \-\-version ]
+.RI [ FILE ...]
+.br
+.B appector list | updates | leftovers
+.RB [ \-\-help ]
+.br
+.B appector install
+.RI [ OPTIONS ]
+.I FILE
+...
+.RB [ \-\-help ]
 .SH DESCRIPTION
 Appector is a GTK desktop application for inspecting installed software and
 performing package-management operations. Some actions can remove packages or
 files; review each preview and confirmation before proceeding.
+.SH COMMANDS
+.TP
+.B list , updates , leftovers
+Headless, read-only commands (JSON with --json) that work without the
+GUI or libadwaita. See
+.B appector COMMAND \-\-help
+for their options.
+.TP
+.B install
+Install local package files (.deb, .flatpakref, .flatpak bundle,
+.AppImage). Without
+.B \-\-yes
+it only previews — the .deb path stages the packages and simulates the
+APT transaction — and exits 100; with
+.B \-\-yes
+the flag is the consent step. Never runs as root.
 .SH FILES
 .TP
 .I ~/.local/state/appector/actions.log
@@ -165,7 +192,7 @@ Terminal=false
 Type=Application
 Categories=System;PackageManager;
 Keywords=package;manager;install;uninstall;remove;apt;snap;flatpak;appimage;cleanup;
-MimeType=application/vnd.debian.binary-package;application/vnd.flatpak.ref;application/x-appimage;application/x-executable;
+MimeType=application/vnd.debian.binary-package;application/vnd.flatpak.ref;application/vnd.flatpak;application/x-appimage;application/x-executable;
 StartupNotify=true
 X-GNOME-UsesNotifications=false
 EOF

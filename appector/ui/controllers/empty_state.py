@@ -64,6 +64,12 @@ class EmptyStateController:
 
         self._update_count_label(visible_count)
 
+        # The storage-health page owns the stack while it is open;
+        # filter churn underneath it must not yank it away. Leaving the
+        # page runs this again with the stack already back on "list".
+        if self.window.main_stack.get_visible_child_name() == "health":
+            return
+
         if visible_count > 0:
             self.window.main_stack.set_visible_child_name("list")
             return

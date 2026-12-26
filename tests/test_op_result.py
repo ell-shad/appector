@@ -16,6 +16,7 @@ from appector.result import (
     describe_exit,
     drift,
     failed,
+    has_fetch_error,
     is_apt_lock_busy,
     ok,
     op_from_exit,
@@ -87,6 +88,38 @@ class DescribeExitTests(unittest.TestCase):
         self.assertIn("Unable to locate package frobnicator", message)
         self.assertNotIn("more noise", message)
         self.assertNotIn("Reading package lists", message)
+
+    def test_a_fetch_error_quotes_the_reason_beneath_it(self):
+        # Screenshot regression: apt's per-source failures put the why
+        # (404, DNS, TLS) on the indented lines under "Err:N <url>".
+        # Quoting only the first line showed an error number and a URL
+        # with no clue what went wrong.
+        output = (
+            "Err:8 https://ell-shad.github.io/appector stable InRelease\n"
+            "  404  Not Found [IP: 185.199.108.153 443]\n"
+            "W: Some index files failed to download. They have been "
+            "ignored, or old ones used instead.\n"
+        )
+        message = describe_exit(100, output, "APT lists refresh")
+        self.assertIn(
+            "Err:8 https://ell-shad.github.io/appector stable InRelease",
+            message,
+        )
+        self.assertIn("404", message)
+        self.assertIn("Not Found", message)
+        # Only the failed source's block is quoted, not apt's epilogue.
+        self.assertNotIn("Some index files failed", message)
+
+    def test_a_fetch_error_without_a_reason_stays_one_line(self):
+        message = describe_exit(100, "Err:9 http://example.test dist\n", "scan")
+        self.assertEqual(message, "scan failed: Err:9 http://example.test dist")
+
+    def test_has_fetch_error_only_accepts_apt_err_blocks(self):
+        self.assertTrue(has_fetch_error("Err:8 https://x.test stable\n"))
+        self.assertTrue(has_fetch_error("Get:1 http://x.test\nErr:1 http://y.test\n"))
+        self.assertFalse(has_fetch_error("E: Unable to locate package x\n"))
+        self.assertFalse(has_fetch_error("W: Some index files failed to download.\n"))
+        self.assertFalse(has_fetch_error(""))
 
     def test_non_apt_failure_falls_back_to_the_exit_code(self):
         message = describe_exit(3, "no structured error here", "scan")

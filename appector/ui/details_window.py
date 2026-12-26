@@ -23,6 +23,7 @@ from ..actions import (
     get_removal_size_estimate,
     prepare_apt_removal,
 )
+from .. import app_leftovers
 from ..policy import can_remove_single, get_removal_risk
 from .confirm_dialog import ConfirmPlanDialog
 from .dialogs import confirm_flow
@@ -595,10 +596,43 @@ class DetailsWindow(DetailsCard):
         self.show_result(success, message)
 
         if success:
-            parent = self._parent_window
-            if parent and hasattr(parent, "reload"):
-                GLib.idle_add(parent.reload)
-            self.close()
+            # N-3: the auto-clean pass scans the disk for the removed
+            # package's folders, so it runs off the main loop through
+            # run_async; the reload and close wait in its completion
+            # callback, keeping the old synchronous ordering. The
+            # policy lives in app_leftovers.auto_clean_after — this
+            # only formats the outcome.
+            def auto_clean_task():
+                return app_leftovers.auto_clean_after(
+                    getattr(self.app, "manager", ""),
+                    getattr(self.app, "package_id", ""),
+                )
+
+            def finish_after_clean(cleaned):
+                if cleaned is not None:
+                    folders, files, size, notes = cleaned
+                    text = message + (
+                        f"\n\nLeftovers removed: {folders} folder(s), "
+                        f"{files} file(s), {size} bytes"
+                    )
+                    for note in notes:
+                        text += f"\n  {note}"
+                    self.show_result(success, text)
+
+                parent = self._parent_window
+                if parent and hasattr(parent, "reload"):
+                    GLib.idle_add(parent.reload)
+                self.close()
+
+            run_async(
+                auto_clean_task,
+                on_done=finish_after_clean,
+                # A failed pass must still reload and close — the
+                # window would otherwise stay open over a removal
+                # that already finished (run_async logs the error).
+                on_error=lambda _error: finish_after_clean(None),
+                name="auto-clean",
+            )
 
         return False
 

@@ -19,9 +19,10 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import GLib, Gtk
+from gi.repository import Adw, Gdk, GLib, Gtk
 
 from ..._proc import _log_action
+from ... import app_leftovers, cleanup, cleanup_rules, settings
 from ...actions import (
     app_key,
     execute_apt_autoremove,
@@ -29,7 +30,13 @@ from ...actions import (
     get_removal_size_estimate,
 )
 from ...flow import FlowState
-from ...helper_client import HelperUnavailable, enable_apt_repo, restore_conffiles, undo_last_operation
+from ...helper_client import (
+    HelperUnavailable,
+    clean_apt,
+    enable_apt_repo,
+    restore_conffiles,
+    undo_last_operation,
+)
 from ...plans import Plan
 from ...managers.flatpak import (
     execute_flatpak_unused_cleanup,
@@ -50,6 +57,7 @@ from ...result import describe_exit
 from ...scanners import scan_leftover_configs
 from ..confirm_dialog import ConfirmPlanDialog
 from ..dialogs import confirm_flow
+from ..leftover_selection import LeftoverSelection
 from ..progress_dialog import TaskProgressDialog
 from ..tasks import CancelToken, run_async
 
@@ -745,6 +753,821 @@ class MaintenanceController:
         return False
 
     # ------------------------------------------------------------
+    # File cleanup: user trash/temp/caches and APT (roadmap §13.4/§13.5)
+    # ------------------------------------------------------------
+
+    def on_package_cleanup_clicked(self, button=None):
+        """Offer the built-in cleaners, then preview the chosen one.
+
+        The chooser names rules from the compiled catalogue: the user
+        picks a rule id, never a path, and every later step — measure,
+        confirm, execute — works from that same rule object. User-scoped
+        rules run in-process against this user's files; system rules are
+        handed to the privileged helper, which re-measures root-side
+        before it deletes anything.
+        """
+        user_rules = cleanup_rules.rules_for_scope(cleanup_rules.SCOPE_USER)
+        system_rules = (
+            cleanup_rules.rules_for_scope(cleanup_rules.SCOPE_SYSTEM)
+            if shutil.which("apt-get")
+            else []
+        )
+        rules = user_rules + system_rules
+        if not rules:
+            self.window.show_message(
+                "APT not available",
+                "The apt-get command was not found on this system.",
+                Gtk.MessageType.WARNING,
+            )
+            return
+
+        # A real dialog, not an alert: stacked as alert responses the
+        # chooser rendered 300x710 — a narrow tower of buttons with no
+        # close control, only Cancel. Adw.Dialog pins a readable width
+        # and the header bar supplies libadwaita's own close button
+        # (the same chrome contract as SettingsDialog).
+        dialog = Adw.Dialog()
+        dialog.set_title("Clean up")
+        dialog.set_content_width(560)
+
+        toolbar = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        header.set_show_back_button(False)
+        toolbar.add_top_bar(header)
+
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        content.set_margin_top(12)
+        content.set_margin_bottom(12)
+        content.set_margin_start(18)
+        content.set_margin_end(18)
+
+        intro = Gtk.Label(
+            label="Each option shows what it would remove before "
+            "anything is deleted."
+        )
+        intro.set_wrap(True)
+        intro.set_xalign(0.0)
+        content.append(intro)
+
+        # N-2: type-ahead over the rows below. Sections are collected
+        # so the filter can empty them wholesale — a heading over an
+        # invisible list would just be noise.
+        search = Gtk.SearchEntry()
+        search.set_placeholder_text("Filter options…")
+        search.set_hexpand(True)
+        content.append(search)
+
+        sections = []  # (heading, list box, [(row, title, subtitle)])
+
+        def apply_filter(entry):
+            # "changed" rather than SearchEntry's own "search-changed":
+            # that one waits out a delay, which would make the filter
+            # (and the tests) lag a keystroke for no benefit at this
+            # row count.
+            query = entry.get_text().strip().casefold()
+            visible_total = 0
+            for heading, box, section_rows in sections:
+                visible = 0
+                for row, row_title, subtitle in section_rows:
+                    match = (
+                        not query
+                        or query in row_title.casefold()
+                        or query in subtitle.casefold()
+                    )
+                    row.set_visible(match)
+                    visible += match
+                heading.set_visible(visible > 0)
+                box.set_visible(visible > 0)
+                visible_total += visible
+            no_match.set_visible(bool(query) and visible_total == 0)
+
+        search.connect("changed", apply_filter)
+
+        # Escape clears a typed filter first; only an empty filter
+        # lets the key through to the dialog, which then closes.
+        escape_keys = Gtk.EventControllerKey()
+
+        def on_escape(_controller, keyval, _keycode, _state):
+            if keyval != Gdk.KEY_Escape:
+                return False
+            if search.get_text():
+                search.set_text("")
+                return True
+            return False
+
+        escape_keys.connect("key-pressed", on_escape)
+        search.add_controller(escape_keys)
+        # Reachable for tests: this PyGObject exposes no
+        # widget.get_controllers() getter.
+        search.escape_controller = escape_keys
+
+        def add_section(title, rows):
+            heading = Gtk.Label(label=title)
+            heading.add_css_class("heading")
+            heading.set_xalign(0.0)
+            heading.set_margin_top(14)
+            content.append(heading)
+            # An ActionRow is a ListBoxRow: only a Gtk.ListBox may hold
+            # it (libadwaita warns loudly about any other parent).
+            box = Gtk.ListBox()
+            box.add_css_class("boxed-list")
+            section_rows = []
+            for response_id, row_title, subtitle in rows:
+                row = self._cleanup_choice_row(
+                    dialog, response_id, row_title, subtitle
+                )
+                box.append(row)
+                section_rows.append((row, row_title, subtitle or ""))
+            content.append(box)
+            sections.append((heading, box, section_rows))
+
+        if user_rules:
+            add_section(
+                "Your files",
+                [
+                    (rule.rule_id, rule.title, rule.summary)
+                    for rule in user_rules
+                ],
+            )
+        if system_rules:
+            add_section(
+                "System (administrator)",
+                [
+                    (rule.rule_id, rule.title, rule.summary)
+                    for rule in system_rules
+                ],
+            )
+        add_section(
+            "Other",
+            [
+                (
+                    "app-leftovers",
+                    "App leftovers",
+                    "Folders left by uninstalled apps",
+                ),
+                (
+                    "cleanup-residuals",
+                    "Residual configurations",
+                    "APT leftover config files",
+                ),
+            ],
+        )
+
+        no_match = Gtk.Label(label="No options match your filter.")
+        no_match.add_css_class("dim-label")
+        no_match.set_xalign(0.0)
+        no_match.set_margin_top(14)
+        no_match.set_visible(False)
+        content.append(no_match)
+
+        cancel = Gtk.Button(label="Cancel")
+        cancel.set_halign(Gtk.Align.END)
+        cancel.set_margin_top(16)
+        cancel.connect("clicked", lambda *_args: dialog.close())
+        content.append(cancel)
+
+        toolbar.set_content(content)
+        dialog.set_child(toolbar)
+        # The safe answer owns the initial focus: a reflexive Enter must
+        # not start a cleaner. ``map`` runs after libadwaita's own
+        # initial-focus pass, so the Cancel button wins.
+        dialog.connect("map", lambda *_args: cancel.grab_focus())
+        dialog.present(self.window)
+
+    def _cleanup_choice_row(self, dialog, response_id, title, subtitle):
+        """One choice in the Clean up chooser: an activatable row.
+
+        The catalogue id rides on the widget name so the dispatch and
+        the tests point at the same identifier the rules are keyed by.
+        Closing the dialog any other way (Cancel, Escape, the header
+        bar's close button) dispatches nothing — that is the cancel
+        answer.
+        """
+        row = Adw.ActionRow()
+        row.set_title(title)
+        if subtitle:
+            row.set_subtitle(subtitle)
+        row.set_name(response_id)
+        row.set_activatable(True)
+        row.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
+
+        def on_activated(*_args):
+            dialog.close()
+            self._on_package_cleanup_chosen(response_id)
+
+        row.connect("activated", on_activated)
+        return row
+
+    def _on_package_cleanup_chosen(self, response):
+        if response == "app-leftovers":
+            self.on_app_leftovers_clicked()
+            return
+        if response == "cleanup-residuals":
+            self.on_cleanup_residuals_clicked()
+            return
+        rule = cleanup_rules.get_rule(response)
+        if rule is None:
+            return  # "cancel" — or anything that is not a catalogue rule
+
+        if rule.scope == cleanup_rules.SCOPE_USER:
+            self._start_user_cleanup(rule)
+        else:
+            self._start_system_cleanup(rule)
+
+    def _start_user_cleanup(self, rule):
+        """Preview and delete a user-scoped rule in-process (§13.5).
+
+        No helper and no polkit: the walk only ever touches this user's
+        files, so the gate, the confirmation and the keep list from
+        Settings are the whole safety story.
+        """
+        values = settings.current()
+        effective = cleanup.apply_overrides(
+            rule, min_age_hours=values["cleanup_min_age_hours"]
+        )
+        keep = tuple(values["cleanup_keep_paths"])
+
+        flow = self.window.begin_flow("cleanup")
+        if flow is None:
+            return
+
+        dialog = TaskProgressDialog(self.window, "Measuring reclaimable space")
+        self.window.coordinator.attach_dialog(dialog)
+        dialog.present(self.window)
+        dialog.set_status(f"Measuring {rule.title}…")
+
+        run_async(
+            lambda: self._user_cleanup_preview_worker(
+                flow, dialog, effective, keep
+            ),
+            on_error=lambda error: self.window._worker_failed(
+                "cleanup preview", error
+            ),
+            name="cleanup-preview",
+        )
+
+    def _user_cleanup_preview_worker(self, flow, dialog, rule, keep):
+        try:
+            preview = cleanup.preview_walk(rule, keep=keep)
+            error_message = ""
+        except OSError as error:
+            preview = None
+            error_message = str(error)
+
+        GLib.idle_add(
+            self._on_user_cleanup_preview_finished,
+            flow,
+            dialog,
+            rule,
+            keep,
+            preview,
+            error_message,
+        )
+
+    def _on_user_cleanup_preview_finished(
+        self, flow, dialog, rule, keep, preview, error_message
+    ):
+        if preview is None:
+            self.window._finish_flow(flow, "failed")
+            self.window._close_flow_dialog(dialog, "failed", flow=flow)
+            self.window.show_message(
+                "Cleanup check failed",
+                f"Could not measure {rule.title}: {error_message}",
+                Gtk.MessageType.ERROR,
+            )
+            return False
+
+        # The measuring dialog is done; the flow waits for consent, so
+        # the gate stays closed (release=False).
+        self.window._close_flow_dialog(dialog, "ok", release=False)
+
+        if preview.empty:
+            self.window.show_message(
+                "Nothing to clean up",
+                f"{rule.title} has nothing to remove right now.",
+                Gtk.MessageType.INFO,
+            )
+            self.window._finish_flow(flow, "ok")
+            self.window._release_flow(flow)
+            return False
+
+        if preview.capped:
+            # The delete pass refuses a capped preview too (nothing would
+            # be removed), so say that now instead of offering a
+            # confirmation that cannot do anything.
+            self.window.show_message(
+                "Too many files to clean",
+                f"{rule.title} holds more than the safety limit "
+                f"({rule.max_files} files). Nothing was deleted.",
+                Gtk.MessageType.WARNING,
+            )
+            self.window._finish_flow(flow, "cancelled")
+            self.window._release_flow(flow)
+            return False
+
+        lines = [preview.describe(), "", rule.summary]
+        if keep:
+            lines += ["", "Keep list: " + ", ".join(keep)]
+        message = "\n".join(lines)
+
+        def do_clean():
+            flow.start_running()
+            dialog = TaskProgressDialog(self.window, rule.title)
+            self.window.coordinator.attach_dialog(dialog)
+            dialog.connect(
+                "closed", lambda *_args: self.window._release_flow(flow)
+            )
+            dialog.present(self.window)
+            dialog.set_status(f"Cleaning {rule.title}…")
+            run_async(
+                lambda: self._user_cleanup_worker(
+                    flow, dialog, rule, keep
+                ),
+                on_error=lambda error: self.window._worker_failed(
+                    "cleanup", error
+                ),
+                name="cleanup",
+            )
+
+        def do_decline():
+            # Nothing has been modified: the flow ends right here.
+            self.window._finish_flow(flow, "cancelled")
+            self.window._release_flow(flow)
+
+        flow.ask_confirmation()
+        self.window._show_confirm_dialog(
+            f"Clean {rule.title}?",
+            message,
+            "Clean",
+            do_clean,
+            on_decline=do_decline,
+        )
+        return False
+
+    def _user_cleanup_worker(self, flow, dialog, rule, keep):
+        error_message = ""
+        try:
+            deleted = cleanup.delete_walk(rule, keep=keep)
+        except OSError as error:
+            deleted = None
+            error_message = str(error)
+
+        GLib.idle_add(
+            self._on_user_cleanup_finished,
+            flow,
+            dialog,
+            rule,
+            deleted,
+            error_message,
+        )
+
+    def _on_user_cleanup_finished(
+        self, flow, dialog, rule, deleted, error_message
+    ):
+        if deleted is None:
+            success = False
+            detail = error_message
+        else:
+            # A capped delete pass removes nothing, so it is a refusal,
+            # not a partial success.
+            success = not deleted.capped or deleted.files > 0
+            detail = (
+                "The safety cap was reached mid-delete; "
+                f"{deleted.files} file(s) were removed."
+            )
+        self.window._finish_flow(flow, "ok" if success else "failed")
+        _log_action(
+            f"CLEAN_USER rule={rule.rule_id} ok={success} "
+            f"files={deleted.files if deleted else 0} "
+            f"bytes={deleted.bytes if deleted else 0} "
+            f"message={(detail if not success else error_message)[:200]}"
+        )
+        if dialog is None:
+            self.window._release_flow(flow)
+            return False
+
+        if not success:
+            # Kept open for review; the "closed" handler releases the gate.
+            dialog.finish_failure(f"{rule.title} failed:\n{detail}")
+            return False
+
+        self.window._close_flow_dialog(dialog, "ok", flow=flow)
+        self.window.show_message(
+            "Cleanup finished",
+            f"Removed {deleted.files} file(s), "
+            f"{cleanup.format_bytes(deleted.bytes)}.",
+            Gtk.MessageType.INFO,
+        )
+        return False
+
+    # ------------------------------------------------------------
+    # Leftover files of uninstalled applications (§13.6)
+    # ------------------------------------------------------------
+
+    def on_app_leftovers_clicked(self, button=None):
+        """Find the folders uninstalled applications left behind.
+
+        The scan runs in one worker; the picker and the confirmation
+        follow on the main loop. Everything stays in-process — these are
+        this user's own folders, so there is no helper and no polkit —
+        and the Settings controls apply before anything is offered.
+        """
+        flow = self.window.begin_flow("app leftovers")
+        if flow is None:
+            return
+        dialog = TaskProgressDialog(
+            self.window, "Looking for leftover files"
+        )
+        self.window.coordinator.attach_dialog(dialog)
+        dialog.present(self.window)
+        dialog.set_status(
+            "Checking for folders left by applications that are no "
+            "longer installed…"
+        )
+        values = settings.current()
+        keep = tuple(values["cleanup_keep_paths"])
+        min_age_hours = values["cleanup_min_age_hours"]
+        run_async(
+            lambda: self._app_leftover_scan_worker(
+                flow, dialog, keep, min_age_hours
+            ),
+            on_error=lambda error: self.window._worker_failed(
+                "leftover file check", error
+            ),
+            name="app-leftover-scan",
+        )
+
+    def _app_leftover_scan_worker(self, flow, dialog, keep, min_age_hours):
+        try:
+            leftovers, warnings = app_leftovers.find_leftovers(
+                keep=keep, min_age_hours=min_age_hours
+            )
+        except OSError as error:
+            # ASYNC-1: the scan's failures arrive as curated sentences;
+            # the dialog is already gone, so they ride along as notes.
+            leftovers, warnings = [], [str(error)]
+        GLib.idle_add(
+            self._on_app_leftover_scan_finished,
+            flow,
+            dialog,
+            leftovers,
+            warnings,
+            keep,
+            min_age_hours,
+        )
+
+    def _on_app_leftover_scan_finished(
+        self, flow, dialog, leftovers, warnings, keep, min_age_hours
+    ):
+        # The measuring dialog is done; the flow waits for consent, so
+        # the gate stays closed (release=False).
+        self.window._close_flow_dialog(dialog, "ok", release=False)
+
+        if not leftovers:
+            body = (
+                "No folders left by uninstalled applications were found."
+            )
+            if warnings:
+                body += "\n\n" + "\n".join(warnings)
+            self.window.show_message(
+                "No leftover files",
+                body,
+                Gtk.MessageType.WARNING
+                if warnings
+                else Gtk.MessageType.INFO,
+            )
+            self.window._finish_flow(flow, "ok")
+            self.window._release_flow(flow)
+            return False
+
+        notes = [
+            "A folder is offered only when the system's own records "
+            "show its application is gone: a removed package with the "
+            "exact same name, or an uninstalled Flatpak or Snap app.",
+            "Removal is permanent: these files are not moved to the "
+            "Trash and cannot be undone.",
+            "Only files inside the selected folders are removed; each "
+            "folder itself goes once it is empty.",
+            "Folders in your Settings keep list are never offered, and "
+            "the minimum file age applies.",
+        ]
+
+        selection = LeftoverSelection(leftovers)
+        plan = ConfirmPlanDialog(
+            self.window,
+            f"Remove leftover files from {len(leftovers)} app(s)?",
+            heading=(
+                "These folders belong to applications that are no "
+                "longer installed. Nothing has been deleted yet — "
+                "select the folders to remove."
+            ),
+            warnings=warnings or None,
+            notes=notes,
+            extra_widget=selection,
+            confirm_label="Remove",
+            destructive=True,
+            on_confirm=None,
+        )
+
+        def space_estimate():
+            total = sum(item.bytes for item in selection.selected())
+            return (
+                "Estimated space to be freed: "
+                f"{cleanup.format_bytes(total)}"
+            )
+
+        plan.set_disk_estimate(space_estimate())
+
+        def on_selection_changed():
+            plan.set_disk_estimate(space_estimate())
+            plan.set_blocked(
+                None
+                if selection.selected()
+                else "Select at least one folder."
+            )
+
+        selection.on_changed = on_selection_changed
+
+        on_confirm, connect_closed = confirm_flow(
+            self.window,
+            flow,
+            on_confirmed=lambda: self._start_app_leftover_removal(
+                flow, selection, keep, min_age_hours
+            ),
+        )
+        plan._on_confirm = on_confirm
+        connect_closed(plan)
+        plan.present(self.window)
+        return False
+
+    def _start_app_leftover_removal(
+        self, flow, selection, keep, min_age_hours
+    ):
+        """Consent given: delete the selected folders off the main loop."""
+        selected = selection.selected()
+        if not selected:
+            # The confirm button is blocked with nothing checked, so
+            # this only guards a defensive call: a consent that already
+            # happened must never leave the flow waiting for another.
+            self.window._finish_flow(flow, "cancelled")
+            self.window._release_flow(flow)
+            return
+        flow.start_running()
+        dialog = TaskProgressDialog(
+            self.window, "Removing leftover files"
+        )
+        self.window.coordinator.attach_dialog(dialog)
+        dialog.connect(
+            "closed", lambda *_args: self.window._release_flow(flow)
+        )
+        dialog.present(self.window)
+        dialog.set_status("Removing leftover files…")
+        run_async(
+            lambda: self._app_leftover_remove_worker(
+                flow, dialog, selected, keep, min_age_hours
+            ),
+            on_error=lambda error: self.window._worker_failed(
+                "leftover file removal", error
+            ),
+            name="app-leftover-remove",
+        )
+
+    def _app_leftover_remove_worker(
+        self, flow, dialog, selected, keep, min_age_hours
+    ):
+        # Re-verify right before deleting: the confirmation can sit open
+        # while the system changes around it (a terminal running
+        # apt install is enough), and a folder whose application came
+        # back must survive.
+        still_left, warnings = app_leftovers.reverify(selected)
+        results = []
+        for leftover in still_left:
+            ok, count, size, message = app_leftovers.clean(
+                leftover, keep=keep, min_age_hours=min_age_hours
+            )
+            results.append((leftover, ok, count, size, message))
+        GLib.idle_add(
+            self._on_app_leftover_remove_finished,
+            flow,
+            dialog,
+            results,
+            warnings,
+        )
+
+    def _on_app_leftover_remove_finished(
+        self, flow, dialog, results, warnings
+    ):
+        ok_results = [result for result in results if result[1]]
+        failed = [result for result in results if not result[1]]
+        files = sum(result[2] for result in ok_results)
+        freed = sum(result[3] for result in ok_results)
+        folders = len(ok_results)
+        # Caveats (a capped pass, unreadable entries) and re-verify skips
+        # belong with the result either way.
+        notes = warnings + [
+            result[4] for result in ok_results if result[4]
+        ]
+
+        _log_action(
+            f"CLEAN_APP_LEFTOVERS ok={not failed} folders={folders} "
+            f"files={files} bytes={freed} "
+            f"message={('; '.join(notes) or '-')[:200]}"
+        )
+
+        if failed:
+            # Kept open for review; the "closed" handler releases the
+            # gate. The folders that *were* cleaned are reported in the
+            # same sentence — a partial clean is not a silent one.
+            self.window._finish_flow(flow, "failed")
+            if ok_results:
+                detail = (
+                    f"Removed {files} file(s) from {folders} folder(s), "
+                    "but some folders could not be cleaned:"
+                )
+            else:
+                detail = "Some folders could not be cleaned:"
+            detail += "\n" + "\n".join(
+                f"{result[0].path}: {result[4]}" for result in failed
+            )
+            if notes:
+                detail += "\n\n" + "\n".join(notes)
+            dialog.finish_failure(detail)
+            return False
+
+        self.window._close_flow_dialog(dialog, "ok", flow=flow)
+        if folders:
+            title = "Leftover files removed"
+            body = (
+                f"Removed {files} file(s), "
+                f"{cleanup.format_bytes(freed)} from {folders} folder(s)."
+            )
+        else:
+            # Everything was skipped by the re-verify; the warnings say
+            # why, so nothing was deleted and nothing went wrong.
+            title = "Nothing to remove"
+            body = "Nothing was removed."
+        if notes:
+            body += "\n\n" + "\n".join(notes)
+        self.window.show_message(title, body, Gtk.MessageType.INFO)
+        return False
+
+    def _start_system_cleanup(self, rule):
+        flow = self.window.begin_flow("cleanup")
+        if flow is None:
+            return
+
+        dialog = TaskProgressDialog(self.window, "Measuring reclaimable space")
+        self.window.coordinator.attach_dialog(dialog)
+        dialog.present(self.window)
+        dialog.set_status(f"Measuring {rule.title}…")
+
+        run_async(
+            lambda: self._package_cleanup_preview_worker(flow, dialog, rule),
+            on_error=lambda error: self.window._worker_failed(
+                "package cleanup preview", error
+            ),
+            name="cleanup-preview",
+        )
+
+    def _package_cleanup_preview_worker(self, flow, dialog, rule):
+        try:
+            preview = cleanup.measure(rule)
+            error_message = ""
+        except OSError as error:
+            preview = None
+            error_message = str(error)
+
+        GLib.idle_add(
+            self._on_package_cleanup_preview_finished,
+            flow,
+            dialog,
+            rule,
+            preview,
+            error_message,
+        )
+
+    def _on_package_cleanup_preview_finished(
+        self, flow, dialog, rule, preview, error_message
+    ):
+        if preview is None:
+            self.window._finish_flow(flow, "failed")
+            self.window._close_flow_dialog(dialog, "failed", flow=flow)
+            self.window.show_message(
+                "Cleanup check failed",
+                f"Could not measure {rule.title}: {error_message}",
+                Gtk.MessageType.ERROR,
+            )
+            return False
+
+        # The measuring dialog is done; the flow waits for consent, so
+        # the gate stays closed (release=False).
+        self.window._close_flow_dialog(dialog, "ok", release=False)
+
+        if preview.empty:
+            self.window.show_message(
+                "Nothing to clean up",
+                f"{rule.title} has nothing to remove right now.",
+                Gtk.MessageType.INFO,
+            )
+            self.window._finish_flow(flow, "ok")
+            self.window._release_flow(flow)
+            return False
+
+        # Built while the numbers are on screen: the helper re-measures
+        # root-side and refuses when reality grew past this plan.
+        plan = cleanup.build_plan(rule, preview)
+
+        lines = [preview.describe(), "", rule.summary]
+        if rule.rule_id == "apt-lists":
+            lines += [
+                "",
+                "Afterwards Appector and APT show no available updates "
+                "until the package lists are updated again.",
+            ]
+        message = "\n".join(lines)
+
+        def do_clean():
+            flow.start_running()
+            dialog = TaskProgressDialog(self.window, rule.title)
+            self.window.coordinator.attach_dialog(dialog)
+            dialog.connect(
+                "closed", lambda *_args: self.window._release_flow(flow)
+            )
+            dialog.present(self.window)
+            dialog.set_status(f"Cleaning {rule.title}…")
+            run_async(
+                lambda: self._package_cleanup_worker(flow, dialog, rule, plan),
+                on_error=lambda error: self.window._worker_failed(
+                    "cleanup", error
+                ),
+                name="cleanup",
+            )
+
+        def do_decline():
+            # Nothing has mutated the system: the flow ends right here.
+            self.window._finish_flow(flow, "cancelled")
+            self.window._release_flow(flow)
+
+        flow.ask_confirmation()
+        self.window._show_confirm_dialog(
+            f"Clean {rule.title}?",
+            message,
+            "Clean",
+            do_clean,
+            on_decline=do_decline,
+        )
+        return False
+
+    def _package_cleanup_worker(self, flow, dialog, rule, plan):
+        def output_callback(line):
+            if dialog is not None:
+                GLib.idle_add(dialog.append_output, line)
+
+        error_message = ""
+        try:
+            result = clean_apt(
+                rule.rule_id, plan, output_callback=output_callback
+            )
+        except HelperUnavailable as error:
+            result = None
+            error_message = str(error)
+
+        GLib.idle_add(
+            self._on_package_cleanup_finished,
+            flow,
+            dialog,
+            rule,
+            result,
+            error_message,
+        )
+
+    def _on_package_cleanup_finished(
+        self, flow, dialog, rule, result, error_message
+    ):
+        success = result is not None and result.ok
+        self.window._finish_flow(flow, "ok" if success else "failed")
+        _log_action(
+            f"CLEAN_APT rule={rule.rule_id} ok={success} "
+            f"message={(result.message if result else error_message)[:200]}"
+        )
+        if dialog is None:
+            self.window._release_flow(flow)
+            return False
+
+        if not success:
+            detail = error_message if result is None else result.message
+            # Kept open for review; the "closed" handler releases the gate.
+            dialog.finish_failure(f"{rule.title} failed:\n{detail}")
+            return False
+
+        self.window._close_flow_dialog(dialog, "ok", flow=flow)
+        self.window.reload()
+        self.window.show_message(
+            "Cleanup finished", result.message, Gtk.MessageType.INFO
+        )
+        return False
+
+    # ------------------------------------------------------------
     # Flatpak Unused Runtimes Cleanup
     # ------------------------------------------------------------
 
@@ -896,7 +1719,9 @@ class MaintenanceController:
         dialog = Gtk.Dialog(
             transient_for=self.window,
             modal=True,
-            title="Cleanup & residuals",
+            # Same name the chooser row and the docs use (§13.11): one
+            # vocabulary from shortcut to dialog.
+            title="Residual configurations",
             default_width=600,
         )
         dialog.set_resizable(True)

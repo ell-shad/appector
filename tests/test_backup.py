@@ -137,8 +137,13 @@ class BuildTests(BackupTestCase):
             {
                 "auto_check_app_updates": True,
                 "auto_check_opt_in_shown": False,
-                "auto_check_self_updates": False,
+                "auto_check_self_updates": True,
                 "auto_check_interval_hours": 24,
+                # §13.11: cleanup preferences are user choices, not
+                # caches — a restore must not silently revert them.
+                "cleanup_min_age_hours": 0,
+                "cleanup_keep_paths": [],
+                "auto_clean_leftovers": False,
             },
         )
         self.assertNotIn("self_update_etag", payload["settings"])
@@ -448,6 +453,34 @@ class SettingsLineTests(unittest.TestCase):
         self.assertIn("last_backup", settings._VALIDATORS)
         self.assertTrue(settings._VALIDATORS["last_backup"](1700000000.5))
         self.assertFalse(settings._VALIDATORS["last_backup"]("yesterday"))
+
+    def test_valid_restore_drops_unknown_and_invalid_values(self):
+        # A backup is untrusted input: update() trusts its caller, so
+        # only known keys with values that pass their validator may
+        # reach the live session (§13.11).
+        applied = settings.valid_restore(
+            {
+                "auto_clean_leftovers": True,
+                "cleanup_keep_paths": ["/home/me/keep", "relative/dropped"],
+                "cleanup_min_age_hours": "soon",
+                "auto_check_interval_hours": 24,
+                "self_update_etag": '"abc"',  # a cache: never restorable
+                "schema": 999,  # not part of the restorable subset
+            }
+        )
+
+        # A keep list with a relative entry fails as a whole, exactly
+        # as load() would treat the same file; the bool and the interval
+        # are valid and travel.
+        self.assertEqual(
+            applied,
+            {"auto_clean_leftovers": True, "auto_check_interval_hours": 24},
+        )
+        self.assertEqual(
+            settings.valid_restore({"cleanup_keep_paths": ["/var/data"]}),
+            {"cleanup_keep_paths": ["/var/data"]},
+        )
+        self.assertEqual(settings.valid_restore(None), {})
 
 
 # ---------------------------------------------------------------------------

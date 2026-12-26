@@ -40,7 +40,6 @@ from ...backup import (
 from ...helper_client import HelperUnavailable
 from ...restore import plan_restore
 from ...scanners import collect_app_data, scan_all
-from ...settings import RESTOREABLE
 from ..progress_dialog import TaskProgressDialog
 from ..tasks import CancelToken, run_async
 from .dialogs import _chooser_was_dismissed
@@ -678,7 +677,9 @@ class BackupController:
     def _apply_restore_state(self, backup_data):
         """Step 4: settings subset + marks, both plain 0600 writes."""
         values = backup_data.get("settings") or {}
-        known = {key: values[key] for key in RESTOREABLE if key in values}
+        # A backup is untrusted: only known keys with valid values land
+        # in the live session (settings.valid_restore drops the rest).
+        known = settings.valid_restore(values)
         if known:
             settings.update(**known)
         marks = backup_data.get("marks") or []

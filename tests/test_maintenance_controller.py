@@ -15,10 +15,14 @@ import tempfile
 import time
 import unittest
 import uuid
+from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from appector import app_leftovers, cleanup_rules, settings
 from appector.actions import app_key
+from appector.flow import FlowState
 from appector.models import AppEntry
 from appector.result import apt_lock_busy_message
 
@@ -28,7 +32,7 @@ try:
     gi.require_version("Gtk", "4.0")
     gi.require_version("Adw", "1")
 
-    from gi.repository import Adw, GLib, Gtk
+    from gi.repository import Adw, Gdk, GLib, Gtk
 
     from appector.ui.controllers import maintenance
     from appector.window import MainWindow
@@ -45,6 +49,15 @@ def _wait_until(predicate, timeout=3.0):
     while not predicate() and time.monotonic() < deadline:
         context.iteration(True)
     return predicate()
+
+
+def _walk(widget):
+    """Depth-first yield of every descendant widget (tests assert on trees)."""
+    child = widget.get_first_child()
+    while child is not None:
+        yield child
+        yield from _walk(child)
+        child = child.get_next_sibling()
 
 
 def _application():
@@ -163,7 +176,7 @@ class MaintenanceControllerTests(MainWindowHarness):
             window
             for window in Gtk.Window.list_toplevels()
             if isinstance(window, Gtk.Dialog)
-            and window.get_title() == "Cleanup & residuals"
+            and window.get_title() == "Residual configurations"
         ]
         self.assertEqual(len(dialogs), 1, "cleanup dialog was not shown")
         dialog = dialogs[0]
@@ -706,6 +719,658 @@ class Phase6ActionGuiTests(MainWindowHarness):
 
         dialog.finish_results.assert_called_once_with("APT repository enabled.")
         self.window._release_flow(flow)
+
+
+@unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
+class UserCleanupFlowTests(MainWindowHarness):
+    """Roadmap §13.5: user-scoped cleaners run in-process, no helper.
+
+    The chooser offers catalogue rules (never paths), the preview runs
+    against this user's own trash under a temp ``XDG_DATA_HOME``, and
+    consent — plus the keep list from Settings — decides what is
+    actually deleted.
+    """
+
+    def setUp(self):
+        super().setUp()
+        data_home = tempfile.TemporaryDirectory()
+        self.addCleanup(data_home.cleanup)
+        self.data_home = data_home.name
+        env_patcher = patch.dict(
+            os.environ, {"XDG_DATA_HOME": self.data_home}
+        )
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        # The state home changed under the settings cache: reload it.
+        settings.reset()
+        self.addCleanup(settings.reset)
+
+    def _trash_file(self, name):
+        files = Path(self.data_home) / "Trash" / "files"
+        files.mkdir(parents=True, exist_ok=True)
+        path = files / name
+        path.write_text("x" * 10, encoding="utf-8")
+        info = Path(self.data_home) / "Trash" / "info"
+        info.mkdir(parents=True, exist_ok=True)
+        (info / f"{name}.trashinfo").write_text(
+            "[Trash Info]\nPath=/somewhere\n", encoding="utf-8"
+        )
+        return path
+
+    def _open_chooser(self, apt_path):
+        """Build the chooser for real, present it, and hand it back.
+
+        ``Adw.Dialog`` only materializes its widget tree on present, so
+        the test presents unparented — the same tree the user sees,
+        without depending on the harness window being mapped.
+        """
+        presented = []
+        real_present = maintenance.Adw.Dialog.present
+
+        def record(dialog, *_args, **_kwargs):
+            presented.append(dialog)
+            real_present(dialog)
+
+        with patch.object(
+            maintenance.Adw.Dialog, "present", record
+        ), patch.object(maintenance.shutil, "which", return_value=apt_path):
+            self.controller.on_package_cleanup_clicked()
+
+        self.assertTrue(presented, "the chooser was never presented")
+        dialog = presented[0]
+        self.addCleanup(self._close_quietly, dialog)
+        return dialog
+
+    @staticmethod
+    def _close_quietly(dialog):
+        try:
+            if dialog.get_mapped() or dialog.get_root() is not None:
+                dialog.close()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _chooser_rows(dialog):
+        """Every choice row, keyed by the catalogue id on its name."""
+        return {
+            widget.get_name(): widget
+            for widget in _walk(dialog)
+            if isinstance(widget, Adw.ActionRow)
+        }
+
+    def test_the_chooser_offers_user_rules_even_without_apt(self):
+        dialog = self._open_chooser(None)
+        rows = self._chooser_rows(dialog)
+
+        self.assertIn("user-trash", rows)
+        self.assertIn("thumbnails", rows)
+        self.assertNotIn("apt-cache", rows, "no APT rules without apt-get")
+        # The two extra flows always ride along.
+        self.assertIn("app-leftovers", rows)
+        self.assertIn("cleanup-residuals", rows)
+        # The safe answer stays a real, reachable button.
+        button_labels = [
+            child.get_label()
+            for widget in _walk(dialog)
+            if isinstance(widget, Gtk.Button)
+            for child in [widget.get_first_child()]
+            if isinstance(child, Gtk.Label)
+        ]
+        self.assertIn("Cancel", button_labels)
+
+    def test_the_chooser_is_a_closable_readable_dialog(self):
+        dialog = self._open_chooser(None)
+
+        # The reported bug: as an alert the chooser rendered 300 px wide
+        # with no close control. The dialog pins a readable width and
+        # libadwaita supplies exactly one framework close button.
+        self.assertGreaterEqual(dialog.get_content_width(), 480)
+        close_controls = [
+            widget
+            for widget in _walk(dialog)
+            if isinstance(widget, Gtk.Button)
+            and widget.get_action_name() in ("window.close", "sheet.close")
+        ]
+        self.assertEqual(
+            len(close_controls), 1, "expected one framework close control"
+        )
+        # The keyboard default: a reflexive Enter presses Cancel, not
+        # the first cleaner in the list.
+        focus = dialog.get_focus()
+        self.assertIsInstance(focus, Gtk.Button)
+        self.assertEqual(focus.get_label(), "Cancel")
+
+    def test_the_chooser_offers_system_rules_when_apt_exists(self):
+        rows = self._chooser_rows(self._open_chooser("/usr/bin/apt-get"))
+
+        self.assertIn("apt-cache", rows)
+        self.assertIn("user-trash", rows)
+
+    @staticmethod
+    def _chooser_search(dialog):
+        """The type-ahead entry atop the chooser, if it has one."""
+        for widget in _walk(dialog):
+            if isinstance(widget, Gtk.SearchEntry):
+                return widget
+        return None
+
+    @staticmethod
+    def _visible_rows(dialog):
+        return {
+            name
+            for name, row in UserCleanupFlowTests._chooser_rows(dialog).items()
+            if row.get_visible()
+        }
+
+    @staticmethod
+    def _heading_visible(dialog, title):
+        for widget in _walk(dialog):
+            if (
+                isinstance(widget, Gtk.Label)
+                and widget.get_label() == title
+            ):
+                return widget.get_visible()
+        return None
+
+    def test_the_chooser_filters_its_rows_as_you_type(self):
+        # N-2: type-ahead over title and summary; an emptied section
+        # (heading included) disappears with it.
+        dialog = self._open_chooser(None)
+        search = self._chooser_search(dialog)
+        self.assertIsNotNone(search, "no filter entry atop the chooser")
+
+        search.set_text("residual")
+        visible = self._visible_rows(dialog)
+        self.assertEqual(visible, {"cleanup-residuals"})
+        self.assertFalse(
+            self._heading_visible(dialog, "Your files"),
+            "a section with no matches kept its heading",
+        )
+        self.assertTrue(self._heading_visible(dialog, "Other"))
+
+        # The summary half of the contract: matching works there too.
+        search.set_text("config files")
+        self.assertEqual(self._visible_rows(dialog), {"cleanup-residuals"})
+
+        search.set_text("zzz-no-such-option")
+        self.assertEqual(self._visible_rows(dialog), set())
+        no_match = [
+            widget
+            for widget in _walk(dialog)
+            if isinstance(widget, Gtk.Label)
+            and widget.get_label() == "No options match your filter."
+        ]
+        self.assertTrue(no_match and no_match[0].get_visible())
+
+        search.set_text("")
+        self.assertIn("thumbnails", self._visible_rows(dialog))
+        self.assertIn("app-leftovers", self._visible_rows(dialog))
+        self.assertTrue(self._heading_visible(dialog, "Your files"))
+        self.assertFalse(no_match[0].get_visible())
+
+    def test_escape_clears_the_filter_before_it_closes_the_dialog(self):
+        dialog = self._open_chooser(None)
+        search = self._chooser_search(dialog)
+        escape = search.escape_controller
+        search.set_text("residual")
+
+        with patch.object(dialog, "close") as close:
+            handled = escape.emit("key-pressed", Gdk.KEY_Escape, 0, 0)
+
+        # First Escape: consumed by the entry, filter cleared, dialog
+        # still open — only the next one reaches the dialog.
+        self.assertTrue(handled)
+        self.assertEqual(search.get_text(), "")
+        close.assert_not_called()
+        self.assertIn("thumbnails", self._visible_rows(dialog))
+
+        with patch.object(dialog, "close") as close:
+            handled = escape.emit("key-pressed", Gdk.KEY_Escape, 0, 0)
+
+        # Second Escape: nothing left to clear, so it falls through to
+        # the dialog's own Escape handling and closes it.
+        self.assertFalse(handled)
+        close.assert_not_called()
+
+    def test_activating_a_choice_closes_then_dispatches(self):
+        dialog = self._open_chooser(None)
+        rows = self._chooser_rows(dialog)
+
+        with patch.object(
+            self.controller, "on_app_leftovers_clicked"
+        ) as leftovers, patch.object(dialog, "close") as close:
+            rows["app-leftovers"].emit("activated")
+
+        close.assert_called_once()
+        leftovers.assert_called_once()
+
+    def test_dismissing_the_chooser_dispatches_nothing(self):
+        flow_patcher = patch.object(self.window, "begin_flow")
+        with flow_patcher as begin:
+            dialog = self._open_chooser(None)
+            dialog.close()  # Cancel / Escape / the header close button
+        begin.assert_not_called()
+
+    def test_an_unknown_response_never_starts_a_cleaner(self):
+        flow_patcher = patch.object(self.window, "begin_flow")
+        with flow_patcher as begin:
+            self.controller._on_package_cleanup_chosen("cancel")
+            self.controller._on_package_cleanup_chosen("../../etc")
+        begin.assert_not_called()
+
+    def test_user_cleanup_previews_confirms_and_deletes(self):
+        victim = self._trash_file("old.txt")
+
+        with patch.object(
+            self.window, "_show_confirm_dialog"
+        ) as confirm, patch.object(self.window, "show_message") as message:
+            self.controller._on_package_cleanup_chosen("user-trash")
+            self.assertTrue(
+                _wait_until(lambda: confirm.called), "no consent dialog"
+            )
+            title, body, label = confirm.call_args.args[:3]
+            self.assertEqual(title, "Clean Trash?")
+            self.assertEqual(label, "Clean")
+            self.assertIn("file(s)", body)
+            confirm.call_args.args[3]()  # accept
+
+            self.assertTrue(
+                _wait_until(lambda: message.called), "no result shown"
+            )
+
+        self.assertFalse(victim.exists(), "the trashed file must be gone")
+        self.assertEqual(message.call_args.args[0], "Cleanup finished")
+        self.assertEqual(
+            self.async_mock.call_args.kwargs.get("name"), "cleanup"
+        )
+        self.assertFalse(self.window.coordinator.busy)
+
+    def test_declining_the_cleanup_deletes_nothing_and_frees_the_gate(self):
+        victim = self._trash_file("keep.txt")
+
+        with patch.object(
+            self.window, "_show_confirm_dialog"
+        ) as confirm:
+            self.controller._on_package_cleanup_chosen("user-trash")
+            self.assertTrue(
+                _wait_until(lambda: confirm.called), "no consent dialog"
+            )
+            confirm.call_args.kwargs["on_decline"]()
+
+        self.assertTrue(victim.exists(), "declining must delete nothing")
+        self.assertFalse(self.window.coordinator.busy)
+
+    def test_the_keep_list_from_settings_survives_the_cleanup(self):
+        protected = self._trash_file("protected.txt")
+        doomed = self._trash_file("doomed.txt")
+        settings.update(cleanup_keep_paths=[str(protected)])
+
+        with patch.object(
+            self.window, "_show_confirm_dialog"
+        ) as confirm, patch.object(self.window, "show_message") as message:
+            self.controller._on_package_cleanup_chosen("user-trash")
+            self.assertTrue(
+                _wait_until(lambda: confirm.called), "no consent dialog"
+            )
+            # The keep list is announced before consent, not sprung after.
+            self.assertIn(str(protected), confirm.call_args.args[1])
+            confirm.call_args.args[3]()
+
+            self.assertTrue(
+                _wait_until(lambda: message.called), "no result shown"
+            )
+
+        self.assertTrue(protected.exists(), "the keep list must hold")
+        self.assertFalse(doomed.exists(), "everything else is removable")
+
+    def test_a_capped_preview_refuses_instead_of_half_deleting(self):
+        first = self._trash_file("one.txt")
+        second = self._trash_file("two.txt")
+        rule = replace(
+            cleanup_rules.RULES["user-trash"],
+            title="Trash",
+            max_files=1,
+        )
+
+        with patch.object(self.window, "show_message") as message:
+            self.controller._start_user_cleanup(rule)
+
+            self.assertTrue(
+                _wait_until(lambda: message.called), "no result shown"
+            )
+
+        title, text = message.call_args.args[0], message.call_args.args[1]
+        self.assertEqual(title, "Too many files to clean")
+        self.assertIn("Nothing was deleted", text)
+        self.assertTrue(first.exists() and second.exists())
+        self.assertFalse(self.window.coordinator.busy)
+
+    def test_an_empty_trash_reports_nothing_to_do(self):
+        with patch.object(self.window, "show_message") as message:
+            self.controller._on_package_cleanup_chosen("user-trash")
+
+            self.assertTrue(
+                _wait_until(lambda: message.called), "no result shown"
+            )
+
+        self.assertEqual(message.call_args.args[0], "Nothing to clean up")
+        self.assertFalse(self.window.coordinator.busy)
+
+
+@unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
+class AppLeftoverFlowTests(MainWindowHarness):
+    """Roadmap §13.6: leftovers are found, picked, confirmed and removed.
+
+    The scan, the re-verify and the delete are patched at the module
+    seam; what these tests own is the flow: consent decides, declining
+    deletes nothing, a failed folder ends the flow failed with its
+    dialog up for review, and the gate is freed on every path out.
+    """
+
+    def setUp(self):
+        super().setUp()
+        settings.reset()
+        self.addCleanup(settings.reset)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "org.example.App"
+        self.root.mkdir()
+        (self.root / "data.bin").write_bytes(b"x" * 16)
+
+    @staticmethod
+    def _leftover(root):
+        return app_leftovers.Leftover(
+            path=str(root),
+            kind=app_leftovers.KIND_FLATPAK,
+            name="org.example.App",
+            files=1,
+            bytes=16,
+        )
+
+    def _scan_finds(self, leftovers, warnings=()):
+        """Patch the scan (the only thing that touches the machine)."""
+        return patch.object(
+            maintenance.app_leftovers,
+            "find_leftovers",
+            return_value=(list(leftovers), list(warnings)),
+        )
+
+    @staticmethod
+    def _plan_dialog():
+        """The plan is a widget: patch it and read back its calls."""
+        return patch.object(maintenance, "ConfirmPlanDialog")
+
+    def test_no_leftovers_reports_and_frees_the_gate(self):
+        with self._scan_finds([]) as find, patch.object(
+            self.window, "show_message"
+        ) as message:
+            self.controller.on_app_leftovers_clicked()
+            self.assertTrue(
+                _wait_until(lambda: message.called), "no report"
+            )
+
+        find.assert_called_once()
+        self.assertEqual(message.call_args.args[0], "No leftover files")
+        self.assertEqual(
+            self.async_mock.call_args.kwargs.get("name"),
+            "app-leftover-scan",
+        )
+        self.assertFalse(self.window.coordinator.busy)
+
+    def test_leftovers_are_picked_confirmed_and_removed(self):
+        leftover = self._leftover(self.root)
+        with self._scan_finds([leftover]), self._plan_dialog() as plan_cls, \
+                patch.object(
+                    maintenance.app_leftovers,
+                    "reverify",
+                    side_effect=lambda items: (list(items), []),
+                ) as reverify, patch.object(
+                    maintenance.app_leftovers,
+                    "clean",
+                    return_value=(True, 1, 16, ""),
+                ) as clean, patch.object(
+                    self.window, "show_message"
+                ) as message:
+            self.controller.on_app_leftovers_clicked()
+            self.assertTrue(
+                _wait_until(lambda: plan_cls.called), "no plan dialog"
+            )
+
+            # The plan carries the checkable rows, one per folder.
+            plan = plan_cls.return_value
+            selection = plan_cls.call_args.kwargs["extra_widget"]
+            self.assertEqual(selection.__class__.__name__, "LeftoverSelection")
+            self.assertEqual(len(selection.selected()), 1)
+
+            plan._on_confirm()  # consent
+            self.assertTrue(
+                _wait_until(lambda: message.called), "no result shown"
+            )
+
+        reverify.assert_called_once()
+        clean.assert_called_once()
+        self.assertEqual(clean.call_args.args[0], leftover)
+        self.assertEqual(message.call_args.args[0], "Leftover files removed")
+        self.assertEqual(
+            self.async_mock.call_args.kwargs.get("name"),
+            "app-leftover-remove",
+        )
+        self.assertFalse(self.window.coordinator.busy)
+
+    def test_declining_the_plan_deletes_nothing(self):
+        leftover = self._leftover(self.root)
+        with self._scan_finds([leftover]), self._plan_dialog() as plan_cls, \
+                patch.object(
+                    maintenance.app_leftovers, "clean"
+                ) as clean:
+            self.controller.on_app_leftovers_clicked()
+            self.assertTrue(
+                _wait_until(lambda: plan_cls.called), "no plan dialog"
+            )
+            self.assertTrue(
+                self.window.coordinator.busy, "the gate must be held"
+            )
+
+            # Closing the plan without pressing Remove runs the decline
+            # path: the flow ends cancelled and nothing is touched.
+            plan_cls.return_value.connect.call_args.args[1]()
+            self.assertTrue(
+                _wait_until(lambda: not self.window.coordinator.busy),
+                "declining must free the gate",
+            )
+
+        clean.assert_not_called()
+        self.assertTrue(self.root.exists(), "declining deletes nothing")
+
+    def test_incremental_merge_keeps_same_key_rows_with_different_details(self):
+        from appector.models import AppEntry
+        first = AppEntry(
+            name="PlanMaker 2024",
+            manager="APT",
+            source="APT / Debian",
+            package_id="softmaker-freeoffice-2024",
+            details="/usr/share/applications/planmaker-2024.desktop",
+            exec_name="planmaker24free",
+        )
+        second = AppEntry(
+            name="TextMaker 2024",
+            manager="APT",
+            source="APT / Debian",
+            package_id="softmaker-freeoffice-2024",
+            details="/usr/share/applications/textmaker-2024.desktop",
+            exec_name="textmaker24free",
+        )
+        with patch.object(self.window, "show_message"):
+            self.window.populate_apps([first, second])
+            self.assertTrue(
+                _wait_until(
+                    lambda: self.window.selection.get_n_items() == 2
+                ),
+                "both rows must be present after populate",
+            )
+            # Second scan with the same rows: both must survive the merge.
+            self.window.scanning.populate_apps(
+                [first, second],
+                source_status=("APT", "ok", ""),
+                incremental=True,
+            )
+            self.assertTrue(
+                _wait_until(
+                    lambda: self.window.selection.get_n_items() == 2
+                ),
+                "incremental merge must not drop the second row",
+            )
+
+    def test_get_marked_entries_dedups_by_key_for_multi_launcher_packages(self):
+        from appector.models import AppEntry
+        first = AppEntry(
+            name="PlanMaker 2024",
+            manager="APT",
+            source="APT / Debian",
+            package_id="softmaker-freeoffice-2024",
+            details="/usr/share/applications/planmaker-2024.desktop",
+            exec_name="planmaker24free",
+        )
+        second = AppEntry(
+            name="TextMaker 2024",
+            manager="APT",
+            source="APT / Debian",
+            package_id="softmaker-freeoffice-2024",
+            details="/usr/share/applications/textmaker-2024.desktop",
+            exec_name="textmaker24free",
+        )
+        with patch.object(self.window, "show_message"):
+            self.window.populate_apps([first, second])
+            self.assertTrue(
+                _wait_until(
+                    lambda: self.window.selection.get_n_items() == 2
+                ),
+                "both rows must be present",
+            )
+            self.window.marked_keys.add("APT::softmaker-freeoffice-2024")
+            marked = self.window.marks.get_marked_entries()
+            self.assertEqual(
+                len(marked), 1, "dedup by key for multi-launcher packages"
+            )
+
+    def test_toggling_one_row_marks_the_shared_key(self):
+        from appector.models import AppEntry
+        first = AppEntry(
+            name="PlanMaker 2024",
+            manager="APT",
+            source="APT / Debian",
+            package_id="softmaker-freeoffice-2024",
+            details="/usr/share/applications/planmaker-2024.desktop",
+            exec_name="planmaker24free",
+        )
+        second = AppEntry(
+            name="TextMaker 2024",
+            manager="APT",
+            source="APT / Debian",
+            package_id="softmaker-freeoffice-2024",
+            details="/usr/share/applications/textmaker-2024.desktop",
+            exec_name="textmaker24free",
+        )
+        with patch.object(self.window, "show_message"):
+            self.window.populate_apps([first, second])
+            self.assertTrue(
+                _wait_until(
+                    lambda: self.window.selection.get_n_items() == 2
+                ),
+                "both rows must be present",
+            )
+            # Simulate toggling the checkbox on the first row.
+            self.window.columns.on_check_toggled(
+                Mock(get_active=lambda: True), first
+            )
+            self.assertIn(
+                "APT::softmaker-freeoffice-2024", self.window.marked_keys
+            )
+            # Both rows show as marked (same key).
+            for pos in range(self.window.list_store.get_n_items()):
+                item = self.window.list_store.get_item(pos)
+                self.assertTrue(item.marked, "both rows share the key")
+            # Untoggle one row: key removed.
+            self.window.columns.on_check_toggled(
+                Mock(get_active=lambda: False), second
+            )
+            self.assertNotIn(
+                "APT::softmaker-freeoffice-2024", self.window.marked_keys
+            )
+
+    def test_a_failed_folder_ends_the_flow_failed_for_review(self):
+        leftover = self._leftover(self.root)
+        with self._scan_finds([leftover]), self._plan_dialog() as plan_cls, \
+                patch.object(
+                    maintenance.app_leftovers,
+                    "reverify",
+                    side_effect=lambda items: (list(items), []),
+                ), patch.object(
+                    maintenance.app_leftovers,
+                    "clean",
+                    return_value=(False, 0, 0, "permission denied"),
+                ):
+            self.controller.on_app_leftovers_clicked()
+            self.assertTrue(
+                _wait_until(lambda: plan_cls.called), "no plan dialog"
+            )
+            plan_cls.return_value._on_confirm()
+
+            self.assertTrue(
+                _wait_until(
+                    lambda: self.window.coordinator.flow is not None
+                    and self.window.coordinator.flow.state
+                    == FlowState.FAILED
+                ),
+                "the flow must end failed",
+            )
+            # The failure dialog stays up for review; closing it is what
+            # frees the gate (CONCUR-1).
+            self.window.coordinator.dialog.close()
+            self.assertTrue(
+                _wait_until(lambda: not self.window.coordinator.busy),
+                "closing the review dialog must free the gate",
+            )
+
+        self.assertTrue(self.root.exists())
+
+    def test_an_empty_selection_can_never_hold_the_gate(self):
+        flow = self.window.begin_flow("app leftovers")
+        self.assertIsNotNone(flow)
+        selection = Mock()
+        selection.selected.return_value = []
+
+        # The confirm button is blocked with nothing checked; this is
+        # the defensive branch behind that, and it must not deadlock.
+        self.controller._start_app_leftover_removal(flow, selection, (), 0)
+
+        self.assertFalse(self.window.coordinator.busy)
+
+    def test_the_window_menu_action_reaches_the_controller(self):
+        # The menu item activates win.clean-app-leftovers: without the
+        # window's delegating method the action would report "Not
+        # available" instead of starting the scan.
+        with patch.object(
+            self.controller, "on_app_leftovers_clicked"
+        ) as handler:
+            self.window.on_app_leftovers_clicked()
+        handler.assert_called_once_with(None)
+
+    def test_the_settings_controls_reach_the_scan(self):
+        settings.update(
+            cleanup_keep_paths=["/tmp/appector-kept"],
+            cleanup_min_age_hours=24,
+        )
+        with self._scan_finds([]) as find, patch.object(
+            self.window, "show_message"
+        ):
+            self.controller.on_app_leftovers_clicked()
+            self.assertTrue(_wait_until(lambda: find.called), "no scan")
+
+        self.assertEqual(
+            find.call_args.kwargs["keep"], ("/tmp/appector-kept",)
+        )
+        self.assertEqual(find.call_args.kwargs["min_age_hours"], 24)
 
 
 if __name__ == "__main__":

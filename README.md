@@ -9,7 +9,7 @@ A desktop app to see, install and remove software on Debian-based Linux.
 ## Features
 
 - List APT, Snap, Flatpak, AppImage and manually installed apps
-- Uninstall or install in batches, including `.deb`, `.flatpakref`, AppImage and Flathub, with drag and drop
+- Uninstall or install in batches, including `.deb`, `.flatpakref`, `.flatpak` bundles, AppImage and Flathub, with drag and drop
 - Find duplicates and check APT, Snap and Flatpak apps for updates
 - Export the app list (CSV/JSON), back up and restore
 - Clean up APT and Flatpak leftovers (experimental)
@@ -56,6 +56,24 @@ python3 run.py                             # run (privileged actions need the .d
 ./scripts/build-deb.sh                     # package
 python3 -m unittest discover -s tests -v   # test
 ```
+
+## Headless commands
+
+For scripting (no display needed):
+
+```bash
+appector list                    # human-readable inventory
+appector list --json             # one JSON object per line
+appector leftovers --json       # leftover folders from removed apps
+appector check-updates           # exit 0 = none, 1 = updates available
+appector install app.deb         # staged preview only; exits 100
+appector install app.deb --yes   # consent + run it
+appector --help                  # everything, with exit codes
+```
+
+`appector list --json | jq` is never polluted. Exit codes: `0` success,
+`1` failure, `2` usage error, `100` actionable (updates available, or
+`install` preview awaiting `--yes`).
 
 ## Good to know
 

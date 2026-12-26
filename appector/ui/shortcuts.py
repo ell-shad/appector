@@ -33,7 +33,11 @@ SHORTCUT_GROUPS = (
             ("Search apps", "win.toggle-search"),
             ("Refresh installed app list", "win.refresh"),
             ("Install apps", "win.install"),
-            ("Cleanup and residuals", "win.cleanup-residuals"),
+            # Single-source label for what the shortcut really opens:
+            # the residuals dialog, now reachable as a row inside the
+            # one Clean up… chooser (the old "Cleanup and residuals"
+            # name belonged to the collapsed menu entry).
+            ("Residual configurations", "win.cleanup-residuals"),
             ("Activity Log", "win.show-log"),
             ("Check for installed app updates", "win.check-updates"),
             ("Check for Appector updates", "win.check-appector-updates"),

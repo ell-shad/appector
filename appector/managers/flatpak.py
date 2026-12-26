@@ -36,6 +36,18 @@ FLATPAK_PROMPT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# An ``uninstall --unused`` preview lists what it would remove as ref
+# strings (app/runtime/branch). Shared by the preview itself and the
+# storage-health page (§14 N-6) so the two can never drift apart.
+UNUSED_REF_RE = re.compile(
+    r"\b((?:[A-Za-z0-9_-]+\.)+[A-Za-z0-9_-]+/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+)\b"
+)
+
+
+def find_unused_refs(text):
+    """The ref strings an unused-runtime preview mentions, in order."""
+    return list(dict.fromkeys(UNUSED_REF_RE.findall(text or "")))
+
 FLATHUB_REMOTE_NAME = "flathub"
 FLATHUB_REMOTE_URL = "https://dl.flathub.org/repo/"
 
@@ -428,6 +440,95 @@ def _format_flatpak_batch_summary(installed, already_installed, failures):
         sections.append("Lists are limited to the first 20 entries per section.")
 
     return "\n\n".join(sections)
+
+
+def install_flatpak_bundle(
+    path: str,
+    user_install: bool = True,
+    output_callback=None,
+    delete_source: bool = False,
+):
+    """
+    Install a local .flatpak bundle — an offline Flatpak installer (§14 N-7).
+
+    A bundle carries its own refs, metadata and signature and installs
+    without contacting any remote, so there is nothing to review beyond
+    the file itself and the command is the plain ``flatpak install -y``
+    through the shared builder: the ``--`` terminator, the pkexec wrap
+    for system scope and the S3 guarantees all come along for free.
+
+    Exit code decides (F-08): a bundle that is already installed ends
+    as "Nothing to do" with exit 0 and counts as success — flatpak's
+    own wording travels to the report.
+    """
+    source = Path(path).expanduser()
+    if source.suffix.lower() != ".flatpak":
+        return False, f"Not a Flatpak bundle: {source}"
+    if not source.is_file():
+        return False, f"Flatpak bundle not found: {source}"
+
+    cmd, error = _flatpak_install_command(str(source.resolve()), user_install)
+    if error:
+        return False, error
+
+    _log_action(f"FLATPAK_BUNDLE_INSTALL_START cmd={shlex.join(cmd)}")
+    success, message = _run_command_stream(cmd, output_callback)
+
+    if success:
+        _log_action(f"FLATPAK_BUNDLE_INSTALL_SUCCESS file={source.name}")
+        message = _maybe_delete_source_file(source, delete_source, message)
+        return True, message
+
+    _log_action(
+        f"FLATPAK_BUNDLE_INSTALL_FAILED file={source.name} error={message}"
+    )
+    return False, describe_exit(None, message, "Flatpak bundle install")
+
+
+def install_flatpak_bundle_batch(
+    paths,
+    user_install: bool = True,
+    output_callback=None,
+    delete_source: bool = False,
+):
+    """Install local .flatpak bundles one at a time, continuing after failures.
+
+    Returns ``(success, summary, count)`` in the shape the install
+    controller's finish handler already expects.
+    """
+    if not paths:
+        return True, "Installed (0): none\nAlready installed (0): none\nFailed (0): none", 0
+
+    installed = []
+    failures = []
+    total = len(paths)
+
+    for index, path in enumerate(paths, start=1):
+        name = Path(path).name
+        if output_callback:
+            output_callback(f"[{index}/{total}] Installing {name}…")
+
+        success, message = install_flatpak_bundle(
+            path,
+            user_install,
+            output_callback,
+            delete_source,
+        )
+
+        if success:
+            installed.append(name)
+            result = "INSTALLED"
+        else:
+            message_lines = (message or "").splitlines()
+            first_line = message_lines[0] if message_lines else "Installation failed"
+            failures.append(f"{name}: {first_line}")
+            result = "FAILED"
+
+        if output_callback:
+            output_callback(f"[{index}/{total}] {result} {name}")
+
+    summary = _format_flatpak_batch_summary(installed, [], failures)
+    return not failures, summary, len(installed)
 
 
 def extract_flathub_app_id(value: str):
@@ -955,10 +1056,7 @@ def get_flatpak_unused_preview():
             return False, "", f"{scope}: {error}"
 
         if output:
-            refs = list(dict.fromkeys(re.findall(
-                r"\b((?:[A-Za-z0-9_-]+\.)+[A-Za-z0-9_-]+/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+)\b",
-                output,
-            )))
+            refs = find_unused_refs(output)
             if refs:
                 refs_by_scope[scope] = refs
             preview = "\n".join(
