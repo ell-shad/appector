@@ -881,14 +881,13 @@ expectations and the batch auto-clean wiring in
 
 **Status: in progress** (December 2026). Twelve candidates from the
 post-§13.11 brainstorm, sequenced by effort/impact. N-1 (persisted
-column layout), N-5's read-only verbs, N-6 (storage-health Tools page)
-and N-7 (install by drop, MIME and CLI) have shipped; the rest is
-planned. Every item keeps
+column layout), N-5's read-only verbs, N-6 (storage-health Tools page),
+N-7 (install by drop, MIME and CLI) and the day-sized polish N-2…N-4
+have shipped — waves 1–4 and the between-waves polish are done, and
+N-8…N-12 wait for a concrete need. Every item keeps
 the Phase 0 safety model (root helper, per-action polkit, plan binding,
 no root GUI; user-scope work in-process) and learns from BleachBit
-without copying GPL code. Waves 1–4 (`N-1 → N-5 → N-6 → N-7`) are
-shipped; what remains of the recommended head is the day-sized polish
-N-2…N-4, and N-8…N-12 wait for a concrete need.
+without copying GPL code.
 
 ### Wave 1 — N-1 Persist the column layout (days)
 
@@ -1032,16 +1031,26 @@ throughout; no new install path bypasses review.
 
 ### Between waves — day-sized polish
 
-* **N-2 Chooser type-ahead:** a `Gtk.SearchEntry` atop the §13.11
-  chooser filtering its rows by title/summary; Escape clears first,
-  closes second.
-* **N-3 Update-all + off-thread auto-clean:** an "Update all" button
-  in the existing update results dialog; `auto_clean_after` moves off
-  the main loop through `run_async` with the report marshalled back
-  via `GLib.idle_add` (a huge leftover tree currently pauses the UI).
-* **N-4 Shortcuts-label test:** one table-driven test asserting the
-  `SHORTCUT_GROUPS` labels still match the menu vocabulary, so labels
-  can never drift again (the "Cleanup and residuals" case).
+* **N-2 Chooser type-ahead (shipped):** a `Gtk.SearchEntry` atop the
+  §13.11 chooser filters its rows by title *and* summary as you type
+  (immediately on `changed`, not SearchEntry's delayed signal); an
+  emptied section hides with its heading, a "No options match" line
+  appears only while a query matches nothing, and Escape clears a
+  typed filter first — only an empty one falls through to close the
+  dialog.
+* **N-3 Update-all + off-thread auto-clean (shipped):** the update
+  results dialog's primary button reads "Update all (N)" while every
+  row is checked (they all start that way) and "Update selected (N)"
+  for a partial pass, with Select all / Select none toggles making
+  one-click "all" reachable again; `auto_clean_after` moved off the
+  main loop on both removal paths — the batch runs the policy in its
+  worker and passes formatted lines to the completion handler, the
+  details card hands it to `run_async` and reloads/closes only in the
+  outcome callback (a failed pass still finishes the card).
+* **N-4 Shortcuts-label test (shipped):** one table-driven test
+  asserting the `SHORTCUT_GROUPS` labels still match the menu and
+  chooser vocabulary, in both directions — labels can never drift
+  again (the "Cleanup and residuals" case).
 
 ### Later — bigger bets (need-driven)
 
