@@ -27,6 +27,7 @@ from .ui.controllers.context_menu import ContextMenuController
 from .ui.controllers.grid_view import GridViewController
 from .ui.controllers.flow import FlowController
 from .ui.controllers.empty_state import EmptyStateController
+from .ui.controllers.storage_health_page import StorageHealthPageController
 from .ui.controllers.chrome import ChromeController
 from .ui.controllers.auto_updates import AutoUpdateController
 from .ui.controllers.auto_backup import AutoBackupController
@@ -103,6 +104,8 @@ class MainWindow(Adw.ApplicationWindow):
         self.grid_ui = GridViewController(self)
         # A-01 seam 20: the empty-state region.
         self.empty_state = EmptyStateController(self)
+        # §14 N-6: the storage-health Tools page (built with the stack).
+        self.storage_health_page = StorageHealthPageController(self)
         # A-01 seam 23: the persisted UI state.
         self.ui_state = UiState(self)
         # A-01 seam 25: the static chrome builders (CSS, actions,
@@ -267,6 +270,7 @@ class MainWindow(Adw.ApplicationWindow):
         tools_menu = Gio.Menu()
         tools_menu.append("Refresh package sources…", "win.refresh-apt-lists")
         tools_menu.append("Clean up…", "win.clean-package-cache")
+        tools_menu.append("Storage health…", "win.storage-health")
         tools_menu.append("Enable APT repository…", "win.enable-apt-repo")
         tools_menu.append("Activity Log", "win.show-log")
         tools_menu.append("Keyboard Shortcuts", "win.shortcuts")
@@ -479,6 +483,9 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.main_stack.add_named(self.view_stack, "list")
         self.main_stack.add_named(self.empty_page, "empty")
+        # §14 N-6: the third page is the Tools dashboard; the menu
+        # action and the empty-state guard both key off this name.
+        self.main_stack.add_named(self.storage_health_page.build(), "health")
         self.filter_model.connect("items-changed", self.on_filter_items_changed)
 
         # Sidebar
@@ -811,6 +818,10 @@ class MainWindow(Adw.ApplicationWindow):
     def on_app_leftovers_clicked(self, button=None):
         """Roadmap §13.6: folders of uninstalled apps live in the controller."""
         return self.maintenance.on_app_leftovers_clicked(button)
+
+    def on_storage_health_clicked(self, button=None):
+        """§14 N-6: the Tools menu opens the storage-health dashboard."""
+        return self.storage_health_page.open()
 
     def on_view_mode_toggled(self, button, mode):
         """A-01: the grid card view lives in the controller."""

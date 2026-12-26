@@ -2836,6 +2836,7 @@ class AboutDialogAndMenuTests(_MainWindowHarness, unittest.TestCase):
             "Restore from backup…",
             "Refresh package sources…",
             "Clean up…",
+            "Storage health…",
             "Enable APT repository…",
             "Activity Log",
             "Keyboard Shortcuts",
