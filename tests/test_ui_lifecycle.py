@@ -1327,9 +1327,14 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             self.assertEqual(flow.requests[-1], "scan")
 
     def test_the_batch_finish_runs_the_shared_auto_clean_policy(self):
-        # §13.6/§13.11: both removal completion paths call the one
-        # app_leftovers.auto_clean_after policy; the batch path appends
-        # its outcome to the still-open result dialog.
+        # §13.6/§13.11 + N-3: both removal completion paths call the
+        # one app_leftovers.auto_clean_after policy. The batch path runs
+        # it on the worker thread (batch_worker) and hands the formatted
+        # lines to the completion handler, which only reports them into
+        # the still-open result dialog — a huge leftover tree must not
+        # pause the UI.
+        from appector.ui.controllers import removal as removal_module
+
         apps = self._populate()
         flow = self.window.begin_flow("removal")
         self.assertIsNotNone(flow)
@@ -1337,12 +1342,19 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
         results = [(apps[0], True, "Removed"), (apps[1], False, "FAIL")]
 
         with patch(
+            "appector.ui.controllers.removal.execute_batch_removal",
+            return_value=(results, "done"),
+        ), patch(
             "appector.ui.controllers.removal.app_leftovers.auto_clean_after",
             return_value=(2, 3, 120, ["note"]),
-        ) as policy:
-            self.window.removal.on_batch_finished(
-                flow, dialog, results, "done"
-            )
+        ) as policy, patch.object(
+            # Marshal inline: the test drives the worker without a
+            # GLib loop of its own.
+            removal_module.GLib,
+            "idle_add",
+            side_effect=lambda function, *args: function(*args),
+        ):
+            self.window.removal.batch_worker(flow, dialog, apps)
 
         # Only successful removals reach the policy.
         policy.assert_called_once_with(apps[0].manager, apps[0].package_id)
@@ -1358,6 +1370,155 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
 
 
 @unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
+class DetailsAutoCleanTests(unittest.TestCase):
+    """N-3: the details window's auto-clean pass runs off the main loop.
+
+    ``on_removal_finished`` used to scan the disk synchronously for the
+    removed package's folders before it could reload and close. The
+    pass now belongs to ``run_async``; only its outcome formats the
+    second result and finishes the card — and a failed pass must still
+    finish it.
+    """
+
+    def setUp(self):
+        if not GTK_AVAILABLE:
+            self.skipTest("GTK 4 + a display are not available")
+        from appector.ui.details_window import DetailsWindow
+
+        self.parent = Gtk.Window()
+        self.addCleanup(self.parent.destroy)
+        app = SimpleNamespace(
+            name="Hero", manager="APT", version="1.0", source="apt",
+            package_id="hero", installed_at="", category="Apps", details="",
+        )
+        self.dialog = DetailsWindow(self.parent, app)
+        self.addCleanup(self.dialog.force_close)
+
+    def test_the_clean_pass_is_scheduled_not_run_inline(self):
+        cleaned = (2, 3, 120, ["note"])
+        with patch.object(self.dialog, "show_result") as show_result, \
+                patch.object(self.dialog, "close") as close, \
+                patch("appector.ui.details_window.run_async") as run_async:
+            self.dialog.on_removal_finished(None, True, "Hero removed.")
+
+            # Nothing touched the disk: the task was handed to a worker.
+            run_async.assert_called_once()
+            self.assertEqual(run_async.call_args.kwargs.get("name"), "auto-clean")
+            task = run_async.call_args.args[0]
+            with patch(
+                "appector.ui.details_window.app_leftovers.auto_clean_after",
+                return_value=cleaned,
+            ) as policy:
+                self.assertEqual(task(), cleaned)
+            policy.assert_called_once_with("APT", "hero")
+            # The base result showed immediately; the card stays open
+            # until the pass reports back.
+            show_result.assert_called_once_with(True, "Hero removed.")
+            close.assert_not_called()
+
+            run_async.call_args.kwargs["on_done"](cleaned)
+
+        summary = show_result.call_args.args[1]
+        self.assertIn("Leftovers removed: 2 folder(s), 3 file(s), 120 bytes", summary)
+        self.assertIn("  note", summary)
+        close.assert_called_once()
+
+    def test_a_failed_pass_still_finishes_the_card(self):
+        with patch.object(self.dialog, "show_result") as show_result, \
+                patch.object(self.dialog, "close") as close, \
+                patch("appector.ui.details_window.run_async") as run_async:
+            self.dialog.on_removal_finished(None, True, "Hero removed.")
+
+            run_async.call_args.kwargs["on_error"](RuntimeError("boom"))
+
+        # No leftovers line, but the window must not stay open over a
+        # finished removal.
+        show_result.assert_called_once_with(True, "Hero removed.")
+        close.assert_called_once()
+
+
+class UpdateResultsDialogTests(_MainWindowHarness, unittest.TestCase):
+    """N-3: one-click "Update all" in the existing results dialog.
+
+    Every row starts checked, so the primary button says what the
+    first press really does; the select toggles make "all" reachable
+    again after a partial pass.
+    """
+
+    @staticmethod
+    def _message(count):
+        return {
+            "updates": [
+                {"manager": "APT", "id": f"pkg{i}", "detail": "1.0",
+                 "scope": None}
+                for i in range(count)
+            ],
+            "checks": [("APT", count)],
+            "errors": [],
+            "notes": [],
+        }
+
+    def _open_results(self, count=3):
+        flow = self.window.begin_flow("update check")
+        self.assertIsNotNone(flow)
+        captured = []
+        real_present = Gtk.Dialog.present
+
+        def record(dialog, *args, **kwargs):
+            captured.append(dialog)
+            return real_present(dialog, *args, **kwargs)
+
+        with patch.object(Gtk.Dialog, "present", record):
+            self.window.updates.on_check_updates_finished(
+                flow, Mock(), True, self._message(count)
+            )
+
+        self.assertTrue(captured, "the results dialog was never presented")
+        dialog = captured[0]
+        self.addCleanup(dialog.destroy)
+        return dialog
+
+    @staticmethod
+    def _button(dialog, label):
+        for widget in _descendants(dialog):
+            if isinstance(widget, Gtk.Button) and widget.get_label() == label:
+                return widget
+        return None
+
+    def test_all_checked_reads_update_all_and_the_toggles_restore_it(self):
+        dialog = self._open_results(3)
+        update_button = dialog.get_widget_for_response(Gtk.ResponseType.APPLY)
+        rows = [
+            widget for widget in _descendants(dialog)
+            if isinstance(widget, Gtk.CheckButton)
+        ]
+        self.assertEqual(len(rows), 3)
+
+        # Everything checked: the first press is an update-all.
+        self.assertEqual(update_button.get_label(), "Update all (3)")
+        self.assertTrue(update_button.get_sensitive())
+
+        # Select none → the label follows, the action stands down.
+        self._button(dialog, "Select none").emit("clicked")
+        self.assertEqual(update_button.get_label(), "Update selected (0)")
+        self.assertFalse(update_button.get_sensitive())
+
+        # Select all → one click brings the update-all back.
+        self._button(dialog, "Select all").emit("clicked")
+        self.assertEqual(update_button.get_label(), "Update all (3)")
+        self.assertTrue(update_button.get_sensitive())
+
+        # A partial pass reads as what it is.
+        rows[0].set_active(False)
+        self.assertEqual(update_button.get_label(), "Update selected (2)")
+
+    def test_the_dialog_builds_and_presents_its_controls(self):
+        dialog = self._open_results(1)
+        self.assertIsNotNone(self._button(dialog, "Select all"))
+        self.assertIsNotNone(self._button(dialog, "Select none"))
+        self.assertIsNotNone(dialog.get_widget_for_response(Gtk.ResponseType.CLOSE))
+
+
 class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
     """File installation through the window: progress, refresh, result.
 

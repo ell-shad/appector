@@ -596,27 +596,43 @@ class DetailsWindow(DetailsCard):
         self.show_result(success, message)
 
         if success:
-            # Auto-clean leftovers after a successful removal (Settings
-            # toggle): policy in app_leftovers.auto_clean_after, the
-            # result dialog only formats the outcome.
-            cleaned = app_leftovers.auto_clean_after(
-                getattr(self.app, "manager", ""),
-                getattr(self.app, "package_id", ""),
-            )
-            if cleaned is not None:
-                folders, files, size, notes = cleaned
-                message += (
-                    f"\n\nLeftovers removed: {folders} folder(s), "
-                    f"{files} file(s), {size} bytes"
+            # N-3: the auto-clean pass scans the disk for the removed
+            # package's folders, so it runs off the main loop through
+            # run_async; the reload and close wait in its completion
+            # callback, keeping the old synchronous ordering. The
+            # policy lives in app_leftovers.auto_clean_after — this
+            # only formats the outcome.
+            def auto_clean_task():
+                return app_leftovers.auto_clean_after(
+                    getattr(self.app, "manager", ""),
+                    getattr(self.app, "package_id", ""),
                 )
-                for note in notes:
-                    message += f"\n  {note}"
-                self.show_result(success, message)
 
-            parent = self._parent_window
-            if parent and hasattr(parent, "reload"):
-                GLib.idle_add(parent.reload)
-            self.close()
+            def finish_after_clean(cleaned):
+                if cleaned is not None:
+                    folders, files, size, notes = cleaned
+                    text = message + (
+                        f"\n\nLeftovers removed: {folders} folder(s), "
+                        f"{files} file(s), {size} bytes"
+                    )
+                    for note in notes:
+                        text += f"\n  {note}"
+                    self.show_result(success, text)
+
+                parent = self._parent_window
+                if parent and hasattr(parent, "reload"):
+                    GLib.idle_add(parent.reload)
+                self.close()
+
+            run_async(
+                auto_clean_task,
+                on_done=finish_after_clean,
+                # A failed pass must still reload and close — the
+                # window would otherwise stay open over a removal
+                # that already finished (run_async logs the error).
+                on_error=lambda _error: finish_after_clean(None),
+                name="auto-clean",
+            )
 
         return False
 

@@ -674,6 +674,15 @@ class UpdatesController:
             note_label.add_css_class("dim-label")
             results_box.append(note_label)
 
+        # N-3: every row starts checked, so the first press is already
+        # an update-all — the label says so — and the select toggles
+        # make one-click "all" reachable again after a partial pass.
+        selection_toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        select_all = Gtk.Button(label="Select all")
+        select_none = Gtk.Button(label="Select none")
+        selection_toolbar.append(select_all)
+        selection_toolbar.append(select_none)
+        content.append(selection_toolbar)
         content.append(scrolled)
 
         update_button = dialog.add_button(
@@ -686,10 +695,18 @@ class UpdatesController:
 
         def update_selection_state(*_args):
             selected_count = sum(button.get_active() for button, _item in selections)
-            update_button.set_label(
-                f"Update selected ({selected_count})"
-            )
+            if selections and selected_count == len(selections):
+                update_button.set_label(f"Update all ({selected_count})")
+            else:
+                update_button.set_label(f"Update selected ({selected_count})")
             update_button.set_sensitive(selected_count > 0)
+
+        def set_all(active):
+            for check_button, _item in selections:
+                check_button.set_active(active)
+
+        select_all.connect("clicked", lambda *_args: set_all(True))
+        select_none.connect("clicked", lambda *_args: set_all(False))
 
         for check_button, _item in selections:
             check_button.connect("toggled", update_selection_state)
