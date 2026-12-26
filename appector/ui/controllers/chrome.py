@@ -60,6 +60,13 @@ class ChromeController:
         .app-grid-card:hover {
             background-color: alpha(currentColor, 0.04);
         }
+        /* Labels flagging a failed check (storage health, update and
+           maintenance errors). GTK4's built-in Adwaita defines no
+           .error rule, so without this the class is a silent no-op
+           and failures render as ordinary white text. */
+        .error {
+            color: #e01b24;
+        }
         """
         provider = Gtk.CssProvider()
         try:
