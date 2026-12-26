@@ -1,24 +1,31 @@
-"""Headless read-only commands (§14 N-5).
+"""Headless commands (§14 N-5, N-7).
 
-``appector list | updates | leftovers`` for scripts and SSH sessions,
-reusing the non-UI stack the GUI already drives: ``scanners``,
-``actions``, ``app_leftovers``, ``settings``. The controllers stay
-thin, so nothing here talks to ``appector.ui`` — and no module in the
-import chain touches ``gi``, which the subprocess test pins: the
-commands must work on a machine without libadwaita.
+``appector list | updates | leftovers | install`` for scripts and SSH
+sessions, reusing the non-UI stack the GUI already drives: ``scanners``,
+``actions``, ``app_leftovers``, ``settings``, and the install managers.
+The controllers stay thin, so nothing here talks to ``appector.ui`` —
+and no module in the import chain touches ``gi``, which the subprocess
+test pins: the commands must work on a machine without libadwaita.
 
 The contract (stable, for scripting):
 
 * JSON goes to stdout, diagnostics (warnings, notes, errors) to
   stderr, so ``appector list --json | jq`` is never polluted;
 * exit codes: ``0`` success, ``1`` failure or an incomplete answer,
-  ``2`` usage error (argparse), ``100`` updates available (``updates``
-  only — the dnf convention: found something real, act on it);
+  ``2`` usage error (argparse, or an unsupported install file),
+  ``100`` an action is pending: updates available (``updates``) or an
+  install preview awaiting ``--yes`` (``install``) — the dnf
+  convention: found something real, act on it;
 * like the GUI, never runs as root: privileged work belongs to the
   polkit helper, and a headless run must not weaken that;
 * ``list`` scans fresh (the GUI's scan cache is not consulted), so a
   script always sees the current system.
 
+``install`` is the one writing verb and keeps the GUI's safety model:
+without ``--yes`` it is a pure preview (the .deb path runs the same
+staged review + APT simulation the dialog shows) and exits ``100``;
+with ``--yes`` consent is the explicit flag and every file goes
+through the same staged-bytes / plan-bound managers the GUI drives.
 Removal verbs are deliberately absent for now: they join later behind
 the same preview → plan → helper chain (roadmap §14 N-5), never as a
 ``--force`` bypass of the plan binding.
@@ -28,11 +35,13 @@ import argparse
 import json
 import os
 import sys
+from pathlib import Path
 
 from .export import EXPORT_FIELDS  # stable row shape: the GUI's vocabulary
 
 EXIT_OK = 0
 EXIT_FAILURE = 1
+EXIT_USAGE = 2
 EXIT_UPDATES_AVAILABLE = 100
 
 
@@ -111,6 +120,48 @@ def build_command_parser():
             "ignore folders younger than N hours; defaults to the "
             "Settings → Cleanup minimum age"
         ),
+    )
+
+    install_parser = subparsers.add_parser(
+        "install",
+        help="install local package files (.deb, .flatpakref, .flatpak, .AppImage)",
+        description=(
+            "Install local package files through the same chain the "
+            "GUI uses. Without --yes this is a pure preview: .deb "
+            "files are staged and their APT transaction simulated "
+            "(exit code 100 = confirmation needed). With --yes the "
+            "explicit flag is the consent step. Never runs as root: "
+            "system-scope Flatpaks go through the polkit helper."
+        ),
+    )
+    install_parser.add_argument(
+        "files",
+        metavar="FILE",
+        nargs="+",
+        help="local .deb, .flatpakref, .flatpak or .AppImage files",
+    )
+    install_parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="actually install (without it, only the preview runs)",
+    )
+    install_parser.add_argument(
+        "--system",
+        action="store_true",
+        help="install Flatpaks system-wide instead of per-user (via polkit)",
+    )
+    install_parser.add_argument(
+        "--delete-source",
+        action="store_true",
+        help=(
+            "move the source files to Trash after a successful "
+            "installation (never on failure)"
+        ),
+    )
+    install_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="emit one JSON document on stdout",
     )
     return parser
 
@@ -289,6 +340,182 @@ def _cmd_leftovers(arguments):
 
 
 # ---------------------------------------------------------------------------
+# appector install
+# ---------------------------------------------------------------------------
+
+
+def _bucket_paths(buckets):
+    """Non-empty buckets in install order, as ``(name, label, paths)``."""
+    labels = {
+        "deb": "DEB packages",
+        "flatpakref": "Flatpak references",
+        "bundle": "Flatpak bundles",
+        "appimage": "AppImages",
+    }
+    for name in ("deb", "flatpakref", "bundle", "appimage"):
+        if buckets[name]:
+            yield name, labels[name], buckets[name]
+
+
+def _preview_install(arguments, buckets):
+    """The no-``--yes`` half: what would be installed, and nothing else."""
+    from .managers.deb import review_deb_batch
+
+    payload = {"command": "install", "preview": True, "buckets": {}}
+    review = None
+    try:
+        for name, label, paths in _bucket_paths(buckets):
+            payload["buckets"][name] = list(paths)
+            if arguments.json:
+                continue
+            print(f"{label} ({len(paths)}):")
+            for path in paths:
+                try:
+                    size = _human_size(Path(path).stat().st_size)
+                except OSError:
+                    size = "size unknown"
+                print(f"  {path}  ({size})")
+
+        # The .deb preview is the real one: staged copies, metadata and
+        # the simulated APT transaction — exactly what the GUI's review
+        # dialog shows before its consent button.
+        if buckets["deb"]:
+            review, error = review_deb_batch(buckets["deb"])
+            if error:
+                payload["deb_review"] = {"error": error}
+                _warn(f"deb review failed: {error}")
+            else:
+                payload["deb_review"] = {
+                    "summary": review.summary,
+                    "simulation": review.simulation,
+                    "warnings": review.all_warnings,
+                }
+                if not arguments.json:
+                    print("\nDEB review:")
+                    print(review.summary)
+                    if review.simulation.strip():
+                        print(review.simulation)
+                    for warning in review.all_warnings:
+                        _warn(f"warning: {warning}")
+
+        if arguments.json:
+            _emit_json(payload)
+        else:
+            print(
+                "\nNothing installed. Re-run with --yes to install "
+                "these files."
+            )
+        return EXIT_UPDATES_AVAILABLE
+    finally:
+        if review is not None:
+            # The staged copies are only needed for this preview run.
+            review.close()
+
+
+def _run_install(arguments, buckets):
+    """The ``--yes`` half: consent is the flag, the managers do the work."""
+    from .actions import install_flatpak_ref_batch
+    from .managers.appimage import install_appimage_batch
+    from .managers.deb import install_deb_batch, review_deb_batch
+    from .managers.flatpak import install_flatpak_bundle_batch
+
+    user_install = not arguments.system
+    output_lines = []
+
+    def output(line):
+        if arguments.json:
+            output_lines.append(line)
+        else:
+            print(line)
+
+    results = {}
+    for name, label, paths in _bucket_paths(buckets):
+        success, message = False, ""
+        if name == "deb":
+            review, error = review_deb_batch(paths)
+            if error:
+                message = error
+            else:
+                try:
+                    success, message = install_deb_batch(
+                        review.staged_paths,
+                        output_callback=output,
+                        delete_source=arguments.delete_source,
+                        review=review,
+                    )
+                finally:
+                    review.close()
+        elif name == "flatpakref":
+            success, message, _count = install_flatpak_ref_batch(
+                paths,
+                user_install=user_install,
+                output_callback=output,
+                delete_source=arguments.delete_source,
+            )
+        elif name == "bundle":
+            success, message, _count = install_flatpak_bundle_batch(
+                paths,
+                user_install=user_install,
+                output_callback=output,
+                delete_source=arguments.delete_source,
+            )
+        else:  # appimage
+            success, message, _count = install_appimage_batch(
+                paths,
+                output_callback=output,
+                delete_source=arguments.delete_source,
+            )
+        results[name] = {"success": bool(success), "message": message}
+        if not arguments.json:
+            print(f"\n{label}:\n{message}")
+
+    all_succeeded = all(result["success"] for result in results.values())
+    if arguments.json:
+        _emit_json(
+            {
+                "command": "install",
+                "preview": False,
+                "buckets": {name: list(paths) for name, paths in buckets.items() if paths},
+                "results": results,
+                "output": output_lines,
+            }
+        )
+    else:
+        _warn("Installation finished." if all_succeeded else "Installation failed.")
+    return EXIT_OK if all_succeeded else EXIT_FAILURE
+
+
+def _cmd_install(arguments):
+    from .install_paths import classify_install_paths
+
+    # argparse already rejected an empty FILE list (nargs="+"), so the
+    # only filtering left is blank arguments.
+    paths = [str(path) for path in arguments.files if str(path or "").strip()]
+    if not paths:
+        _warn("appector install: no files given.")
+        return EXIT_USAGE
+
+    deb_paths, ref_paths, appimage_paths, bundle_paths, unsupported = (
+        classify_install_paths(paths)
+    )
+    if unsupported:
+        for path in unsupported:
+            _warn(f"unsupported file: {path}")
+        _warn("Supported file types: .deb, .flatpakref, .flatpak, .AppImage.")
+        return EXIT_USAGE
+
+    buckets = {
+        "deb": deb_paths,
+        "flatpakref": ref_paths,
+        "bundle": bundle_paths,
+        "appimage": appimage_paths,
+    }
+    if not arguments.yes:
+        return _preview_install(arguments, buckets)
+    return _run_install(arguments, buckets)
+
+
+# ---------------------------------------------------------------------------
 # Entry
 # ---------------------------------------------------------------------------
 
@@ -296,6 +523,7 @@ _HANDLERS = {
     "list": _cmd_list,
     "updates": _cmd_updates,
     "leftovers": _cmd_leftovers,
+    "install": _cmd_install,
 }
 
 

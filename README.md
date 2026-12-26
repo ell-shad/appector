@@ -3,7 +3,8 @@
 Appector is a desktop app for listing, removing or installing software
 and performing package-management tasks on Linux. It can list APT, Snap,
 Flatpak, AppImage, and detected manual installs; install local `.deb`,
-`.flatpakref`, and AppImage files; and preview selected cleanup operations.
+`.flatpakref`, `.flatpak`, and AppImage files; and preview selected cleanup
+operations.
 
 <p align="center">
   <img src="assets/icons/hicolor/256x256/apps/com.appector.appector.png" width="160" alt="Appector app icon: a package box and magnifying glass">
@@ -26,7 +27,7 @@ Flatpak, AppImage, and detected manual installs; install local `.deb`,
 ## Features
 
 - Uninstall existing apps installed from different sources: manually, APT, snap, AppImage, Flatpak. Batch uninstall is also supported.
-- Install applications from .deb, .AppImage, .flatpakref files or directly from FlatHub URL/ID. Batch install is also supported, as well as drag & drop.
+- Install applications from .deb, .AppImage, .flatpakref, .flatpak bundle files or directly from FlatHub URL/ID. Batch install is also supported, as well as drag & drop.
 - Find duplicate application in the system.
 - Every launcher of a multi-app package gets its own row (SoftMaker
   FreeOffice shows PlanMaker, TextMaker and Presentations separately);
@@ -415,22 +416,27 @@ removal never happens without a fresh preview and confirmation.
 
 ### Headless commands
 
-Three read-only commands run without the GUI — and without libadwaita,
-so they also work over SSH:
+Four commands run without the GUI — the first three read-only, and
+without libadwaita, so they also work over SSH:
 
 ```bash
 appector list --json      # every installed app as typed JSON rows
 appector updates          # APT/Flatpak/Snap updates; exit 100 = updates exist
 appector leftovers --json # folders removed applications left behind
+appector install pkg.deb  # preview an install; add --yes to perform it
 ```
 
 JSON goes to stdout and warnings/notes to stderr, so
 `appector list --json | jq` is never polluted. Exit codes: `0` success,
-`1` failure or an incomplete answer, `2` usage error, and `100` for
-`updates` when updates are available (the dnf convention). None of the
-commands ever asks for administrator authorization: like the GUI they
-run as your user, and privileged work stays behind the polkit helper.
-`leftovers` only detects — cleaning stays in **Tools → Clean up…**.
+`1` failure or an incomplete answer, `2` usage error (including an
+unsupported install file), and `100` when there is something real to act
+on: updates available, or an install preview waiting for `--yes` (the
+dnf convention). None of the commands ever asks for administrator
+authorization: like the GUI they run as your user, and privileged work
+stays behind the polkit helper. `leftovers` only detects — cleaning
+stays in **Tools → Clean up…**. `appector install` without `--yes`
+installs nothing: it stages and simulates the `.deb` transaction and
+lists the other files, exactly like the GUI's review dialogs.
 `appector <command> --help` documents each verb.
 
 ## Appector updates and network use
