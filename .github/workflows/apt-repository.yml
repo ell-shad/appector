@@ -205,7 +205,7 @@ jobs:
       # attempt gives every attempt exactly one artifact to deploy; the Pages
       # API only ever receives the resolved artifact id, never the name.
       - name: Upload the repository as a Pages artifact
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf
         with:
           path: apt-repo
           name: github-pages-${{ github.run_attempt }}
@@ -317,7 +317,7 @@ jobs:
       # one run and deploy-pages would refuse to choose (issue #86).
       - name: Upload the repository as a Pages artifact
         if: steps.published.outputs.exists == '1'
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf
         with:
           path: apt-repo
           name: github-pages-${{ github.run_attempt }}
