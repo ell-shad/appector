@@ -18,12 +18,12 @@ def _app(name="Example", manager="Flatpak", package_id=None, metadata=None):
 
 class RemovalRiskRowTests(unittest.TestCase):
     def test_row_carries_the_policy_reason(self):
-        rows = removal_risk_rows([_app(name="GIMP")])
+        rows = removal_risk_rows([_app(name="GraphicsEditor")])
         self.assertEqual(
             rows,
             [
                 (
-                    "GIMP",
+                    "GraphicsEditor",
                     "low",
                     "Removes a Flatpak application.",
                 )

@@ -65,7 +65,7 @@ class DpkgStateTests(unittest.TestCase):
         # Multiarch collapses to one base name: they share one folder.
         self.assertEqual(removed, {"bar", "corge"})
         # "un" is dpkg's never-installed state: a folder named after one
-        # proves nothing (zeitgeist/libreoffice on a real system).
+        # proves nothing (notifier/office on a real system).
         self.assertNotIn("baz", removed)
         self.assertNotIn("qux", removed)
         self.assertNotIn("baz", installed)
@@ -149,11 +149,11 @@ class FindLeftoversTests(unittest.TestCase):
         self.assertEqual(leftovers, [])
 
     def test_an_installed_suite_protects_the_folder_it_owns(self):
-        # The real trap: libreoffice's folder next to an installed
-        # libreoffice-core belongs to the installed suite.
-        self._folder(".config/libreoffice")
+        # The real trap: office's folder next to an installed
+        # office-core belongs to the installed suite.
+        self._folder(".config/office")
         with self._stub_dpkg(
-            removed={"libreoffice"}, installed={"libreoffice-core"}
+            removed={"office"}, installed={"office-core"}
         ):
             leftovers, _warnings = app_leftovers.find_leftovers()
         self.assertEqual(leftovers, [])
@@ -362,12 +362,12 @@ class ReverifyTests(unittest.TestCase):
 
     def test_a_package_folder_is_rechecked_against_the_suite(self):
         package = Leftover(
-            path=str(self.root), kind=KIND_PACKAGE, name="libreoffice"
+            path=str(self.root), kind=KIND_PACKAGE, name="office"
         )
         with patch.object(
             app_leftovers,
             "_dpkg_package_states",
-            return_value=({"libreoffice-core"}, set()),
+            return_value=({"office-core"}, set()),
         ):
             still, warnings = app_leftovers.reverify([package])
         self.assertEqual(still, [])

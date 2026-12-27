@@ -775,7 +775,8 @@ therefore cannot see pre-releases.
   matched on their launchpad host.
 - **F10**: manual scanner marks CLI-only executables as non-GUI, uses
   common per-user tool directories, derives removal paths from the
-  resolved Exec target only, and classifies Chrome/Steam/Wine launchers.
+  resolved Exec target only, and classifies browser, game and
+  compatibility-layer launchers.
 - **F11**: Flatpak installation scope comes from the recorded installation
   name; "already installed" detection uses `flatpak info` exit codes.
 - **F14**: XDG_STATE_HOME/XDG_CACHE_HOME are honoured with one-time

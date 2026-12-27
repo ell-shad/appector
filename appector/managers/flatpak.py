@@ -297,7 +297,7 @@ def install_flatpak_app_id(app_id: str, user_install: bool = True, output_callba
         return False, "Flatpak app ID is empty."
 
     if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", app_id):
-        return False, "Invalid Flatpak app ID.\n\nExample: org.gimp.GIMP"
+        return False, "Invalid Flatpak app ID.\n\nExample: org.example.GraphicsEditor"
 
     if not flathub_remote_exists(user_install):
         return False, (

@@ -79,7 +79,7 @@ class ExecuteUpdatesMessageTests(unittest.TestCase):
     def test_a_snap_update_goes_through_the_privileged_helper(self):
         # G-06: running `snap refresh` as the user only printed
         # "access denied (try with sudo)"; the helper authorizes it.
-        updates = [{"manager": "Snap", "scope": None, "id": "firefox"}]
+        updates = [{"manager": "Snap", "scope": None, "id": "browser"}]
         upgraded = HelperResult(ok=True, message="Updated.")
         with (
             patch.object(
@@ -100,7 +100,7 @@ class ExecuteUpdatesMessageTests(unittest.TestCase):
 
         self.assertTrue(ok)
         self.assertIn("Snap: updated 1 item(s).", summary)
-        self.assertEqual(snap_update.call_args.args[0], ["firefox"])
+        self.assertEqual(snap_update.call_args.args[0], ["browser"])
         stream.assert_not_called()
 
     def test_a_user_flatpak_update_failure_is_mapped(self):

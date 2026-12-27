@@ -15,8 +15,8 @@ summary: GNOME Calculator
 apps:
   gnome-calculator:
     command: usr/bin/gnome-calculator
-    common-id: org.gnome.Calculator
-    desktop: usr/share/applications/org.gnome.Calculator.desktop
+    common-id: org.example.Calculator
+    desktop: usr/share/applications/org.example.Calculator.desktop
 """
 
 THEMES_YAML = """\
@@ -49,19 +49,19 @@ apps:
     daemon: forking
 """
 
-THUNDERBIRD_YAML = """\
-name: thunderbird
+MAILCLIENT_YAML = """\
+name: mailclient
 version: 162.0-1
 apps:
-  thunderbird:
-    command: thunderbird.launcher
+  mailclient:
+    command: mailclient.launcher
 """
 
 VISIBLE_DESKTOP = """\
 [Desktop Entry]
 Type=Application
-Name=Thunderbird Mail
-Exec=thunderbird %u
+Name=MailClient Mail
+Exec=mailclient %u
 """
 
 HIDDEN_DESKTOP = """\
@@ -146,15 +146,15 @@ class SnapYamlParserTests(unittest.TestCase):
     def test_a_visible_meta_gui_desktop_entry_marks_a_gui_app(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            meta = root / "thunderbird" / "current" / "meta"
+            meta = root / "mailclient" / "current" / "meta"
             (meta / "gui").mkdir(parents=True)
-            (meta / "snap.yaml").write_text(THUNDERBIRD_YAML, encoding="utf-8")
-            (meta / "gui" / "thunderbird.desktop").write_text(
+            (meta / "snap.yaml").write_text(MAILCLIENT_YAML, encoding="utf-8")
+            (meta / "gui" / "mailclient.desktop").write_text(
                 VISIBLE_DESKTOP, encoding="utf-8"
             )
 
             metadata = snap_meta.read_snap_metadata(
-                "thunderbird", roots=[root]
+                "mailclient", roots=[root]
             )
 
         self.assertTrue(metadata.has_desktop_entry)
@@ -168,7 +168,7 @@ class SnapYamlParserTests(unittest.TestCase):
             root = Path(temporary)
             meta = root / "prompting-client" / "current" / "meta"
             (meta / "gui").mkdir(parents=True)
-            (meta / "snap.yaml").write_text(THUNDERBIRD_YAML, encoding="utf-8")
+            (meta / "snap.yaml").write_text(MAILCLIENT_YAML, encoding="utf-8")
             (meta / "gui" / "daemon.desktop").write_text(
                 HIDDEN_DESKTOP, encoding="utf-8"
             )
@@ -288,19 +288,19 @@ class SnapScanClassificationTests(unittest.TestCase):
     def test_snap_with_only_meta_gui_desktop_is_a_gui_app(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            self._write_meta(root, "thunderbird", THUNDERBIRD_YAML)
-            gui = root / "thunderbird" / "current" / "meta" / "gui"
+            self._write_meta(root, "mailclient", MAILCLIENT_YAML)
+            gui = root / "mailclient" / "current" / "meta" / "gui"
             gui.mkdir(parents=True)
-            (gui / "thunderbird.desktop").write_text(
+            (gui / "mailclient.desktop").write_text(
                 VISIBLE_DESKTOP, encoding="utf-8"
             )
             apps = self._scan(
                 root,
                 self._snap_list(
-                    "thunderbird  162.0  123  latest/stable  Canonical  -"
+                    "mailclient  162.0  123  latest/stable  Canonical  -"
                 ),
             )
-        app = apps["thunderbird"]
+        app = apps["mailclient"]
         self.assertEqual(app.category, "Apps")
         self.assertTrue(app.is_gui_app)
 

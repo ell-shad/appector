@@ -899,13 +899,14 @@ def scan_apt() -> list[AppEntry]:
             )
 
             # A package may own several launchers, and each of them is a
-            # separate app row: one-package-per-row hid TextMaker and
-            # Presentations behind PlanMaker, because only the single
+            # separate app row: one-package-per-row hid the second and
+            # third launchers behind the first, because only the single
             # "best" desktop file was kept (F-2 picked one file so a
             # malformed first choice could not hide the package; the loop
             # below now tries every candidate instead of stopping at the
             # first usable one). Files can also be malformed (missing the
-            # [Desktop Entry] header — FreeOffice ships three of those),
+            # [Desktop Entry] header — an office suite ships three of
+            # those),
             # hidden on purpose (NoDisplay helpers: normal, not a
             # failure), or duplicates of an entry already emitted (a user
             # override of the same launcher), so each candidate is

@@ -15,7 +15,7 @@ Two kinds of rule exist:
 
 ``WALK``
     A set of roots whose *contents* are previewed and deleted. Roots are
-    never themselves removed, only their entries (BleachBit #2123), and
+    never themselves removed, only their entries (upstream #2123), and
     every entry must pass the rule's kind, owner, age and exclusion
     filters before it is a candidate.
 
@@ -47,7 +47,7 @@ KIND_COMMAND = "command"
 
 # Entry kinds a walk rule may delete. Directories are excluded by
 # default: a cleaner removes the *contents* of a tree, never the tree's
-# own directories (BleachBit #2123 — deleting a directory root broke
+# own directories (upstream #2123 — deleting a directory root broke
 # applications that expected it to exist).
 KIND_REGULAR = "regular"
 KIND_DIRECTORY = "directory"

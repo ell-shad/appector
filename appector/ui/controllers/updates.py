@@ -28,7 +28,7 @@ from ...actions import (
     check_available_updates,
     execute_available_updates,
 )
-from ... import settings
+from ... import changelog, settings
 from ...updater import (
     UpdateCancelled,
     UpdateError,
@@ -39,6 +39,7 @@ from ...updater import (
     verify_release_update,
 )
 from ... import __version__
+from ..changelog_dialog import show_changelog
 from ..progress_dialog import TaskProgressDialog
 from ..tasks import CancelToken, run_async
 
@@ -507,6 +508,59 @@ class UpdatesController:
         return GLib.SOURCE_REMOVE
 
 
+    # -- the results dialog (N-12: the changelog door) ---------------
+
+    def _append_update_row(self, results_box, item, selections):
+        """One consent row: its checkbox plus its changelog door.
+
+        APT and Flatpak updates open the changelog pane (N-12) so the
+        press that follows is a decision, not a hope; Snap has no
+        changelog to offer, so its row stays exactly the checkbox it
+        was — a door to nothing would only disappoint.
+        """
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        check = Gtk.CheckButton()
+        check.set_active(True)
+        label = Gtk.Label(
+            label=item["id"]
+            + (f"   {item['detail']}" if item.get("detail") else ""),
+        )
+        label.set_xalign(0)
+        label.set_wrap(True)
+        label.set_selectable(True)
+        check.set_child(label)
+        check.set_hexpand(True)
+        box.append(check)
+
+        if changelog.supports(item.get("manager")):
+            button = Gtk.Button(label="Changelog")
+            button.add_css_class("flat")
+            button.set_tooltip_text(
+                "Read what this update changes before installing it"
+            )
+            button.connect(
+                "clicked", self._on_row_changelog_clicked, item
+            )
+            box.append(button)
+
+        results_box.append(box)
+        selections.append((check, item))
+
+    @staticmethod
+    def _on_row_changelog_clicked(button, item):
+        # The pane anchors to the button's own window — the results
+        # dialog — so it opens over the decision it informs. The check
+        # read the exact ref off remote-ls; it travels so the pane
+        # never has to guess a branch.
+        show_changelog(
+            button,
+            item.get("manager"),
+            item.get("id"),
+            item.get("scope"),
+            item.get("remote"),
+            item.get("ref"),
+        )
+
     def on_check_updates_clicked(self, button=None):
         flow = self.window.begin_flow("update check")
         if flow is None:
@@ -596,27 +650,20 @@ class UpdatesController:
             header.add_css_class("heading")
             results_box.append(header)
 
-            key = (
-                "Flatpak",
-                manager.removeprefix("Flatpak (").removesuffix(")")
-                if manager.startswith("Flatpak (")
-                else None,
-            )
-            for item in groups.pop(key, []):
-                row = Gtk.CheckButton()
-                row.set_active(True)
-                label = Gtk.Label(
-                    label=item["id"] + (
-                        f"   {item['detail']}" if item.get("detail") else ""
-                    ),
+            # One key per check: APT/Snap are (manager, None), a scoped
+            # Flatpak check is ("Flatpak", scope). (This used to build
+            # ("Flatpak", …) for every manager, so APT and Snap fell
+            # through to the leftover loop and rendered a second,
+            # empty heading above their real rows.)
+            if manager.startswith("Flatpak ("):
+                key = (
+                    "Flatpak",
+                    manager.removeprefix("Flatpak (").removesuffix(")"),
                 )
-                label.set_xalign(0)
-                label.set_wrap(True)
-                label.set_selectable(True)
-                row.set_child(label)
-                row.set_hexpand(True)
-                results_box.append(row)
-                selections.append((row, item))
+            else:
+                key = (manager, None)
+            for item in groups.pop(key, []):
+                self._append_update_row(results_box, item, selections)
 
             if count == 0:
                 empty = Gtk.Label(label="No updates available.")
@@ -635,19 +682,7 @@ class UpdatesController:
             heading.add_css_class("heading")
             results_box.append(heading)
             for item in items:
-                row = Gtk.CheckButton()
-                row.set_active(True)
-                text = item["id"] + (
-                    f"   {item['detail']}" if item.get("detail") else ""
-                )
-                row_label = Gtk.Label(label=text)
-                row_label.set_xalign(0)
-                row_label.set_wrap(True)
-                row_label.set_selectable(True)
-                row.set_child(row_label)
-                row.set_hexpand(True)
-                results_box.append(row)
-                selections.append((row, item))
+                self._append_update_row(results_box, item, selections)
 
         for error in message.get("errors", []):
             error_label = Gtk.Label(label=error)

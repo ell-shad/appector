@@ -22,6 +22,9 @@ AUDIT_REPORT.md
 RELEASE_CHECKLIST.md
 TEST_MATRIX.md
 
+# Private planning document; kept locally, never pushed.
+docs/roadmap.md
+
 # Third-party agent tooling checked out for reference; not part of Appector.
 agent-skills-*/
 

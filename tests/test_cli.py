@@ -101,10 +101,10 @@ class ListCommandTests(unittest.TestCase):
         return ScanResult(
             apps=[
                 AppEntry(
-                    name="Firefox",
+                    name="Browser",
                     manager="APT",
                     source="local",
-                    package_id="firefox",
+                    package_id="browser",
                     version="1.0",
                 ),
                 AppEntry(
@@ -134,7 +134,7 @@ class ListCommandTests(unittest.TestCase):
         self.assertEqual(payload["command"], "list")
         self.assertEqual(
             [row["package_id"] for row in payload["apps"]],
-            ["firefox", "org.example.Editor"],
+            ["browser", "org.example.Editor"],
         )
         # Real JSON types, not the export's "yes"/"" stringification.
         self.assertIs(payload["apps"][0]["is_gui_app"], True)
@@ -152,7 +152,7 @@ class ListCommandTests(unittest.TestCase):
             code = cli.run(["list"])
 
         self.assertEqual(code, 0)
-        self.assertIn("firefox", stdout.getvalue())
+        self.assertIn("browser", stdout.getvalue())
         self.assertNotIn("warning", stdout.getvalue())
         self.assertIn("warning: Snap scan failed: boom", stderr.getvalue())
         self.assertIn("2 application(s).", stderr.getvalue())
@@ -191,7 +191,7 @@ class UpdatesCommandTests(unittest.TestCase):
                 {
                     "manager": "APT",
                     "scope": None,
-                    "id": "firefox",
+                    "id": "browser",
                     "detail": "1.0 [upgradable from: 0.9]",
                 }
             ]
@@ -210,7 +210,7 @@ class UpdatesCommandTests(unittest.TestCase):
         self.assertEqual(code, cli.EXIT_UPDATES_AVAILABLE)
         # The background-check mode: no polkit prompt, ever.
         check.assert_called_once_with(interactive=False)
-        self.assertIn("APT firefox", stdout.getvalue())
+        self.assertIn("APT browser", stdout.getvalue())
         self.assertIn("note: stale lists", stderr.getvalue())
 
     def test_a_confident_all_clear_exits_zero(self):

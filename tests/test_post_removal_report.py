@@ -28,22 +28,22 @@ class BuildReportTests(unittest.TestCase):
 
     def test_every_section_names_the_flow_that_can_still_clean(self):
         text = post_removal_report.build_report(
-            removed=[("Firefox", "APT", "firefox")],
-            protected=[("Firefox", "/home/u/.config/firefox")],
-            residuals=[("firefox", ["/etc/firefox/firefox.rc"])],
+            removed=[("Browser", "APT", "browser")],
+            protected=[("Browser", "/home/u/.config/browser")],
+            residuals=[("browser", ["/etc/browser/browser.rc"])],
             generated="2026-12-26 15:40",
         )
 
         self.assertIn("Appector post-removal report", text)
         self.assertIn("Generated: 2026-12-26 15:40", text)
         self.assertIn("Removed applications (1)", text)
-        self.assertIn("  Firefox (APT)", text)
+        self.assertIn("  Browser (APT)", text)
         self.assertIn("Protected by your keep list (1)", text)
-        self.assertIn("  /home/u/.config/firefox \u2014 Firefox", text)
+        self.assertIn("  /home/u/.config/browser \u2014 Browser", text)
         self.assertIn(
             "Residual configuration left in place (1 package, 1 file)", text
         )
-        self.assertIn("  firefox: /etc/firefox/firefox.rc", text)
+        self.assertIn("  browser: /etc/browser/browser.rc", text)
 
         # Each section carries its "clean now" line, and the sections
         # stay in the report's fixed order.

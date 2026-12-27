@@ -851,6 +851,10 @@ class MainWindow(Adw.ApplicationWindow):
         """A-01: the context menu lives in the controller."""
         return self.context_menu.on_action_details(action, param)
 
+    def on_action_view_changelog(self, action, param):
+        """N-12: the changelog pane lives in the context menu too."""
+        return self.context_menu.on_action_view_changelog(action, param)
+
     def on_action_mark_selected(self, action, param):
         """A-01: the context menu lives in the controller."""
         return self.context_menu.on_action_mark_selected(action, param)

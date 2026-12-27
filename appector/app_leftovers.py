@@ -8,7 +8,7 @@ exact name match — never a substring:
   package's base name, the package sits in dpkg's *status* database in a
   removed state (``rc``/``rn``), and no installed package could be the
   folder's real owner (a suite keeps its data under the suite name, so a
-  ``libreoffice`` folder next to an installed ``libreoffice-core`` is
+  ``office`` folder next to an installed ``office-core`` is
   refused);
 * a **Flatpak app** — ``~/.var/app/<id>`` next to no registration for
   ``<id>`` in ``flatpak list``;
@@ -18,8 +18,8 @@ exact name match — never a substring:
 Two sources of evidence were considered and deliberately rejected:
 
 * package names known only to APT's repositories. On a real system that
-  rule offered the *live* data of ``zeitgeist`` (its daemon was running
-  under an installed ``zeitgeist-core``) and of ``libreoffice`` (touched
+  rule offered the *live* data of ``notifier`` (its daemon was running
+  under an installed ``notifier-core``) and of ``office`` (touched
   three days earlier, installed by other means) — a name a repository
   knows proves nothing about a folder.
 * dpkg's "available" database. Its ``un`` entries are packages that
@@ -31,7 +31,7 @@ never even offered, and the minimum age can only tighten the rule.
 
 Deleting differs from the built-in rules in exactly one way: those never
 remove a *directory root*, because a live application may expect it to
-exist (BleachBit #2123). A leftover's root belongs to an application
+exist (upstream #2123). A leftover's root belongs to an application
 that is gone, so once its files are gone the emptied folder — and the
 links and empty folders inside it — go too.
 """
@@ -198,7 +198,7 @@ def _owned_by_installed(name, installed):
     """True when an *installed* package could be this folder's real owner.
 
     A suite keeps its data under the suite name: the folder
-    ``libreoffice`` next to an installed ``libreoffice-core`` belongs to
+    ``office`` next to an installed ``office-core`` belongs to
     the installed suite, not to a removed metapackage. Both directions
     of a ``-`` extension are refused; the check can only ever remove
     candidates, which is the safe direction.

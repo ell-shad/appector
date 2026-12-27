@@ -95,7 +95,7 @@ class CollectAppDataTests(AppDataTestCase):
     def test_other_managers_are_ignored(self):
         self.flatpak_dir()
         records = scanners.collect_app_data(
-            [_app(manager="APT", package_id="firefox"),
+            [_app(manager="APT", package_id="browser"),
              _app(manager="AppImage", package_id="/home/x/App.AppImage")]
         )
         self.assertEqual(records, [])

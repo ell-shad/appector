@@ -22,27 +22,27 @@ SAMPLE = (
     "Name    Version  Rev  Tracking       Publisher  Notes\n"
     "core22  1.0      100  latest/stable  canonical**  -\n"
     "core22  1.0      99   latest/stable  canonical**  disabled\n"
-    "firefox 147.0.3  7766 latest/stable  mozilla**    disabled\n"
+    "browser 147.0.3  7766 latest/stable  example**    disabled\n"
     "foo     2.0      5    latest/stable  someone      -\n"
 )
 
 
 class PairTests(unittest.TestCase):
     def test_the_safe_shapes_are_accepted(self):
-        self.assertTrue(snap_revisions.valid_pair("firefox:7766"))
+        self.assertTrue(snap_revisions.valid_pair("browser:7766"))
         self.assertTrue(snap_revisions.valid_pair("bare-name:1"))
         self.assertEqual(
-            snap_revisions.split_pair("firefox:7766"), ("firefox", "7766")
+            snap_revisions.split_pair("browser:7766"), ("browser", "7766")
         )
 
     def test_anything_else_is_refused(self):
         for bad in (
-            "firefox",
-            "firefox:",
-            "firefox:0",
-            "firefox:-1",
-            "firefox:7766:1",
-            "Firefox:7766",
+            "browser",
+            "browser:",
+            "browser:0",
+            "browser:-1",
+            "browser:7766:1",
+            "Browser:7766",
             "../x:1",
             "",
             None,
@@ -55,7 +55,7 @@ class PairTests(unittest.TestCase):
     def test_parse_disabled_only_takes_snaps_own_marker(self):
         self.assertEqual(
             snap_revisions.parse_disabled(SAMPLE),
-            [("core22", "99"), ("firefox", "7766")],
+            [("core22", "99"), ("browser", "7766")],
         )
         self.assertEqual(snap_revisions.parse_disabled(""), [])
         self.assertEqual(snap_revisions.parse_disabled(None), [])
@@ -90,23 +90,23 @@ class PairTests(unittest.TestCase):
 
 
 class PlanTests(unittest.TestCase):
-    PAIRS = (("core22", "99"), ("firefox", "7766"))
+    PAIRS = (("core22", "99"), ("browser", "7766"))
 
     def test_the_plan_binds_the_exact_pairs(self):
         plan = snap_revisions.build_plan(self.PAIRS)
 
         self.assertEqual(plan.action, "snap-revision")
-        self.assertEqual(plan.package_ids, ["core22:99", "firefox:7766"])
+        self.assertEqual(plan.package_ids, ["core22:99", "browser:7766"])
         self.assertIn("2 disabled Snap revisions", plan.text)
-        self.assertIn("firefox 7766", plan.text)
+        self.assertIn("browser 7766", plan.text)
 
     def test_the_gate_accepts_the_confirmed_set(self):
         plan = snap_revisions.build_plan(self.PAIRS)
 
         ok, message = plans.check_snap_revision_plan(
             plan,
-            ["core22:99", "firefox:7766"],
-            {"core22:99", "firefox:7766"},
+            ["core22:99", "browser:7766"],
+            {"core22:99", "browser:7766"},
         )
         self.assertTrue(ok, message)
 
@@ -203,7 +203,7 @@ class HelperValidationTests(unittest.TestCase):
         self.assertIn("plan", str(caught.exception).lower())
 
     def test_a_plan_naming_another_set_is_rejected(self):
-        plan = snap_revisions.build_plan([("firefox", "7766")])
+        plan = snap_revisions.build_plan([("browser", "7766")])
         request = _request(["core22:99"], plan=plan)
 
         with self.assertRaises(RequestError) as caught:
@@ -237,8 +237,8 @@ class HandlerTests(unittest.TestCase):
 
     def test_every_confirmed_pair_runs_snaps_own_remove(self):
         result, executed = self._run(
-            ["core22:99", "firefox:7766"],
-            disabled=[("core22", "99"), ("firefox", "7766")],
+            ["core22:99", "browser:7766"],
+            disabled=[("core22", "99"), ("browser", "7766")],
         )
 
         self.assertTrue(result["ok"], result["message"])
@@ -251,7 +251,7 @@ class HandlerTests(unittest.TestCase):
                     "remove",
                     "--revision=7766",
                     "--",
-                    "firefox",
+                    "browser",
                 ],
             ],
         )

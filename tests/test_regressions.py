@@ -131,7 +131,7 @@ class S7LockTests(unittest.TestCase):
 
     def test_flatpak_is_not_serialised_as_apt(self):
         self.assertFalse(_proc._command_uses_apt(["flatpak", "uninstall", "app"]))
-        self.assertFalse(_proc._command_uses_apt(["snap", "remove", "firefox"]))
+        self.assertFalse(_proc._command_uses_apt(["snap", "remove", "browser"]))
         self.assertTrue(_proc._command_uses_apt(["apt-get", "remove", "vim"]))
 
 
@@ -168,7 +168,7 @@ class UX1AptLockAdvisoryTests(unittest.TestCase):
         with (
             patch("appector.actions.os.listdir", return_value=["4242"]),
             patch("appector.actions.os.getpid", return_value=1),
-            patch("appector.actions._proc_comm", return_value="firefox"),
+            patch("appector.actions._proc_comm", return_value="browser"),
         ):
             self.assertIsNone(actions.running_package_manager())
 
@@ -275,7 +275,7 @@ class F2DuplicateDetectionTests(unittest.TestCase):
         from appector.models import AppEntry, mark_duplicate_apps
 
         a = AppEntry(
-            "Client", "Flatpak", "flathub", "com.spotify.Client", exec_name="client"
+            "Client", "Flatpak", "flathub", "com.example.MusicPlayer", exec_name="client"
         )
         b = AppEntry(
             "Client", "Flatpak", "flathub", "org.example.Other.Client",
@@ -288,9 +288,9 @@ class F2DuplicateDetectionTests(unittest.TestCase):
     def test_real_duplicates_still_detected(self):
         from appector.models import AppEntry, mark_duplicate_apps
 
-        a = AppEntry("Firefox", "APT", "Ubuntu", "firefox", exec_name="firefox")
-        b = AppEntry("Firefox", "Flatpak", "flathub", "org.mozilla.firefox",
-                     exec_name="firefox")
+        a = AppEntry("Browser", "APT", "Ubuntu", "browser", exec_name="browser")
+        b = AppEntry("Browser", "Flatpak", "flathub", "org.example.browser",
+                     exec_name="browser")
         mark_duplicate_apps([a, b])
         self.assertTrue(a.is_duplicate)
         self.assertTrue(b.is_duplicate)
@@ -332,14 +332,14 @@ class F6DuplicateKeyTests(unittest.TestCase):
         self.assertFalse(b.is_duplicate)
 
     def test_cross_manager_name_match_is_a_duplicate(self):
-        a = self._app("Firefox", "APT", "firefox", "firefox")
-        b = self._app("Firefox", "Flatpak", "org.mozilla.firefox", "firefox")
+        a = self._app("Browser", "APT", "browser", "browser")
+        b = self._app("Browser", "Flatpak", "org.example.browser", "browser")
         from appector.models import mark_duplicate_apps
 
         mark_duplicate_apps([a, b])
         self.assertTrue(a.is_duplicate)
         self.assertTrue(b.is_duplicate)
-        self.assertIn("Flatpak::org.mozilla.firefox", a.duplicate_with)
+        self.assertIn("Flatpak::org.example.browser", a.duplicate_with)
 
     def test_cross_manager_pairs_ignore_same_manager_neighbours(self):
         apt_a = self._app("Editor", "APT", "editor-a", "editor-a")
@@ -409,16 +409,16 @@ class F3NormalizeExecTests(unittest.TestCase):
 
     def test_normalize_exec_unwraps_and_quotes(self):
         cases = {
-            "/usr/bin/flatpak run --branch=stable com.spotify.Client":
-                "com.spotify.client",
+            "/usr/bin/flatpak run --branch=stable com.example.MusicPlayer":
+                "com.example.musicplayer",
             '"/opt/My App/app" %U': "app",
             "gamemoderun /usr/bin/game %U": "game",
-            "env FIREFOX_SNAP=1 firefox %u": "firefox",
+            "env BROWSER_SNAP=1 browser %u": "browser",
             "sh -c 'exec foo'": "foo",
             "/usr/bin/env python3 -m http.server": "python3",
-            "snap run firefox": "firefox",
+            "snap run browser": "browser",
             "pkexec /usr/sbin/dangerous-tool": "dangerous-tool",
-            "flatpak run org.gimp.GIMP": "org.gimp.gimp",
+            "flatpak run org.example.GraphicsEditor": "org.example.graphicseditor",
             "": "",
         }
         for exec_line, expected in cases.items():
@@ -473,13 +473,13 @@ class F2DebDiscoveryTests(unittest.TestCase):
     """F-2: a package's broken first desktop file hid the whole .deb app."""
 
     def test_scan_apt_falls_back_to_a_valid_owned_desktop_file(self):
-        """SoftMaker FreeOffice: one package, six files, three valid launchers."""
+        """bundled office suite: one package, six files, three valid launchers."""
         import tempfile
 
-        package_id = "softmaker-freeoffice-2024"
+        package_id = "office-suite-2024"
         valid_free = (
             "[Desktop Entry]\nType=Application\n"
-            "Name=FreeOffice 2024 {app}\n"
+            "Name=Office 2024 {app}\n"
             "Exec=/usr/bin/{app}24free %F\n"
         )
         with tempfile.TemporaryDirectory() as temporary:
@@ -487,25 +487,25 @@ class F2DebDiscoveryTests(unittest.TestCase):
             desktop_dir.mkdir()
 
             # Alphabetically first, and malformed: no [Desktop Entry] header.
-            (desktop_dir / "planmaker-2024.desktop").write_text(
-                "Version=1.0\nName=PlanMaker 2024\n"
-                "TryExec=/usr/bin/planmaker24\nExec=/usr/bin/planmaker24 %F\n",
+            (desktop_dir / "sheet-2024.desktop").write_text(
+                "Version=1.0\nName=Sheet 2024\n"
+                "TryExec=/usr/bin/sheet24\nExec=/usr/bin/sheet24 %F\n",
                 encoding="utf-8",
             )
-            (desktop_dir / "presentations-2024.desktop").write_text(
-                "Version=1.0\nName=Presentations 2024\n"
-                "TryExec=/usr/bin/presentations24\n"
-                "Exec=/usr/bin/presentations24 %F\n",
+            (desktop_dir / "slides-2024.desktop").write_text(
+                "Version=1.0\nName=Slides 2024\n"
+                "TryExec=/usr/bin/slides24\n"
+                "Exec=/usr/bin/slides24 %F\n",
                 encoding="utf-8",
             )
-            (desktop_dir / "textmaker-2024.desktop").write_text(
-                "\nVersion=1.0\nName=TextMaker 2024\n"
-                "TryExec=/usr/bin/textmaker24\nExec=/usr/bin/textmaker24 %F\n",
+            (desktop_dir / "doc-2024.desktop").write_text(
+                "\nVersion=1.0\nName=Doc 2024\n"
+                "TryExec=/usr/bin/doc24\nExec=/usr/bin/doc24 %F\n",
                 encoding="utf-8",
             )
 
             valid_files = {}
-            for app in ("planmaker", "presentations", "textmaker"):
+            for app in ("sheet", "slides", "doc"):
                 path = desktop_dir / f"{app}-free24.desktop"
                 path.write_text(
                     valid_free.format(app=app.title()), encoding="utf-8"
@@ -538,9 +538,9 @@ class F2DebDiscoveryTests(unittest.TestCase):
         matching = [app for app in apps if app.package_id == package_id]
         self.assertEqual(len(matching), 3, "three launchers per package")
         names = {app.name for app in matching}
-        self.assertEqual(names, {"FreeOffice 2024 Planmaker",
-                                   "FreeOffice 2024 Textmaker",
-                                   "FreeOffice 2024 Presentations"})
+        self.assertEqual(names, {"Office 2024 Sheet",
+                                   "Office 2024 Doc",
+                                   "Office 2024 Slides"})
         for app in matching:
             self.assertEqual(app.manager, "APT")
             self.assertTrue(app.is_gui_app)
@@ -770,7 +770,7 @@ class SafePackageIdPropertyTests(unittest.TestCase):
         from appector.policy import _is_safe_package_id
 
         for value in (
-            "vim", "libfoo:amd64", "org.gimp.GIMP", "a+b:c.d_e-f",
+            "vim", "libfoo:amd64", "org.example.GraphicsEditor", "a+b:c.d_e-f",
             "2to3", "g++-13", "linux-image-6.8.0-49-generic",
         ):
             with self.subTest(value=value):

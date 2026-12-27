@@ -135,7 +135,7 @@ class WalkTests(unittest.TestCase):
         deleted = cleanup.delete_walk(rule)
 
         self.assertEqual(deleted.files, 5)
-        # The root and its directories survive (BleachBit #2123).
+        # The root and its directories survive (upstream #2123).
         self.assertTrue(self.root.is_dir())
         self.assertTrue((self.root / "sub").is_dir())
         self.assertTrue((self.root / "sub" / "deep").is_dir())

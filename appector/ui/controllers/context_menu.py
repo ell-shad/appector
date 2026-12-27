@@ -14,6 +14,8 @@ gi.require_version("Gtk", "4.0")
 
 from gi.repository import Gdk, Gio, Gtk
 
+from ... import changelog
+from ..changelog_dialog import show_changelog
 from ..details_window import DetailsWindow
 
 
@@ -180,6 +182,38 @@ class ContextMenuController:
     def on_action_remove_marked(self, action, param):
         self.window.on_remove_marked_clicked()
 
+    def _changelog_item(self):
+        """The item "View Changelog" would open the pane for, or None.
+
+        One item only — a pane is per update — and only when its flag
+        is up and its manager has a changelog to show (N-12).
+        """
+        item = self.window.context_item
+
+        if not item:
+            selected_items = self.window.get_selected_items()
+
+            if len(selected_items) == 1:
+                item = selected_items[0]
+
+        if not item or not getattr(item, "has_update", False):
+            return None
+        if not changelog.supports(getattr(item, "manager", "")):
+            return None
+        return item
+
+    def on_action_view_changelog(self, action, param):
+        item = self._changelog_item()
+        if not item:
+            return
+        show_changelog(
+            self.window,
+            getattr(item, "manager", ""),
+            getattr(item, "package_id", ""),
+            getattr(item, "installation", ""),
+            getattr(item, "source", ""),
+        )
+
     def build_context_menu_model(self):
         model = Gio.Menu()
 
@@ -197,6 +231,9 @@ class ContextMenuController:
 
         if details_enabled:
             model.append("Details", "win.details")
+
+        if self._changelog_item() is not None:
+            model.append("View Changelog", "win.view-changelog")
 
         if mark_enabled:
             model.append("Mark for Removal", "win.mark-selected")
@@ -228,6 +265,8 @@ class ContextMenuController:
         )
 
         self.window.action_details.set_enabled(details_enabled)
+        changelog_enabled = self._changelog_item() is not None
+        self.window.action_view_changelog.set_enabled(changelog_enabled)
         self.window.action_mark_selected.set_enabled(mark_enabled)
         self.window.action_unmark_selected.set_enabled(unmark_enabled)
         # CONCUR-1: the gate has the final word on the destructive action,

@@ -20,9 +20,11 @@ from gi.repository import Gtk, GdkPixbuf, Pango
 
 from ...actions import app_key
 from ...app_item import AppItem
+from ... import changelog
 from ...models import compare_debian_versions
 from ...policy import is_blocked
 from ..a11y import _set_accessible_label
+from ..changelog_dialog import show_changelog
 from ..details_window import DetailsWindow
 from ..icons import IconPixbufCache
 
@@ -156,11 +158,13 @@ class ColumnsController:
             column.set_fixed_width(MIN_COLUMN_WIDTH)
 
     def create_updates_column(self):
-        """The "Updates" column: shows "Update available" or a dash.
+        """The "Updates" column: the flag, and its changelog door (N-12).
 
         The row's ``has_update`` property drives the text; the cell
         follows the GObject property so a background check updates the
-        column in place without a rebuild.
+        column in place without a rebuild. With an update whose manager
+        has a changelog the flag itself becomes the button that opens
+        the pane — the roadmap's "behind the Update available flag".
         """
         factory = Gtk.SignalListItemFactory()
         factory.connect("setup", self.on_setup_updates_cell)
@@ -180,31 +184,76 @@ class ColumnsController:
         return column
 
     def on_setup_updates_cell(self, factory, list_item):
-        label = Gtk.Label()
-        label.set_xalign(0.0)
-        label.set_halign(Gtk.Align.START)
-        label.add_css_class("caption")
-        list_item.set_child(label)
-        list_item._updates_label = label
+        # Three states, one slot: the clickable flag (an update with a
+        # changelog), the plain flag (an update without one — Snap) and
+        # the dash (no update). Only one is visible at a time.
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+
+        flag_button = Gtk.Button(label="Update available")
+        flag_button.add_css_class("flat")
+        flag_button.add_css_class("success")
+        flag_button.set_tooltip_text(
+            "Read what this update changes before installing it"
+        )
+        flag_button.connect(
+            "clicked", self._on_updates_flag_clicked, list_item
+        )
+
+        flag_label = Gtk.Label(label="Update available")
+        flag_label.add_css_class("success")
+
+        dash = Gtk.Label(label="—")
+
+        for widget in (flag_button, flag_label, dash):
+            widget.set_visible(False)
+            # One size for the whole cell: the flag's caption text and
+            # the button that replaces it must not shift the column.
+            widget.add_css_class("caption")
+            box.append(widget)
+
+        list_item.set_child(box)
+        list_item._updates_box = box
+        list_item._updates_button = flag_button
+        list_item._updates_flag = flag_label
+        list_item._updates_dash = dash
+
+    def _on_updates_flag_clicked(self, button, list_item):
+        item = getattr(list_item, "_updates_item", None)
+        if item is None:
+            return
+        show_changelog(
+            button,
+            getattr(item, "manager", ""),
+            getattr(item, "package_id", ""),
+            getattr(item, "installation", ""),
+            getattr(item, "source", ""),
+        )
 
     def on_bind_updates_cell(self, factory, list_item):
         item = list_item.get_item()
-        label = getattr(list_item, "_updates_label", None)
-        if item is None or label is None:
+        box = getattr(list_item, "_updates_box", None)
+        if item is None or box is None:
             return
+        list_item._updates_item = item
+
+        flag_button = list_item._updates_button
+        flag_label = list_item._updates_flag
+        dash = list_item._updates_dash
 
         def sync(*_args):
             has = bool(getattr(item, "has_update", False))
-            label.set_label("Update available" if has else "—")
-            if has:
-                label.add_css_class("success")
-            else:
-                label.remove_css_class("success")
+            # The flag becomes a button only when there is a changelog
+            # behind it; an update with nothing to read keeps the
+            # plain label it always was.
+            clickable = has and changelog.supports(item.manager)
+            flag_button.set_visible(clickable)
+            flag_label.set_visible(has and not clickable)
+            dash.set_visible(not has)
 
         # Follow the GObject property so a background check updates the
         # cell in place without rebinding the row. The detail must be the
         # canonical dash form: notify::has_update matches nothing.
-        watch = getattr(label, "_updates_watch", None)
+        watch = getattr(box, "_updates_watch", None)
         if watch is not None:
             watched, handler = watch
             try:
@@ -212,18 +261,20 @@ class ColumnsController:
             except (TypeError, RuntimeError):
                 pass
         handler = item.connect("notify::has-update", sync)
-        label._updates_watch = (item, handler)
+        box._updates_watch = (item, handler)
         sync()
 
     def on_unbind_updates_cell(self, factory, list_item):
-        label = getattr(list_item, "_updates_label", None)
-        if label is None:
+        box = getattr(list_item, "_updates_box", None)
+        if box is None:
             return
-        watch = getattr(label, "_updates_watch", None)
+        if hasattr(list_item, "_updates_item"):
+            list_item._updates_item = None
+        watch = getattr(box, "_updates_watch", None)
         if watch is None:
             return
         watched, handler = watch
-        label._updates_watch = None
+        box._updates_watch = None
         try:
             watched.disconnect(handler)
         except (TypeError, RuntimeError):

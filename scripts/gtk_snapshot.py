@@ -72,9 +72,9 @@ def _app(name, manager, package_id, size=None):
 def _sections():
     """One section per state: rows, informational, empty and error."""
     big = storage_health.HealthRow(
-        title="ONLYOFFICE", detail="APT · onlyoffice-desktopeditors",
+        title="DocSuite", detail="APT · docsuite-desktopeditors",
         meta="1.0 GB", action="details", target=_app(
-            "ONLYOFFICE", "APT", "onlyoffice-desktopeditors"),
+            "DocSuite", "APT", "docsuite-desktopeditors"),
         size=1_000_000_000,
     )
     left = storage_health.HealthRow(
@@ -92,12 +92,12 @@ def _sections():
         action="", target="core22",
     )
     dup = storage_health.HealthRow(
-        title="Firefox", detail="APT::firefox · Flatpak::org.mozilla.firefox",
+        title="Browser", detail="APT::browser · Flatpak::org.example.browser",
         meta="2 installs", action="duplicates", target=None,
     )
     auto = storage_health.HealthRow(
-        title="libreoffice-core", detail="Auto-installed dependency nothing needs",
-        action="autoremove", target="libreoffice-core",
+        title="office-core", detail="Auto-installed dependency nothing needs",
+        action="autoremove", target="office-core",
     )
     return [
         storage_health.HealthSection(
@@ -172,8 +172,8 @@ def main():
         window = MainWindow(app)
         window.populate_apps(
             [
-                _app("ONLYOFFICE", "APT", "onlyoffice-desktopeditors"),
-                _app("Firefox", "Flatpak", "org.mozilla.firefox"),
+                _app("DocSuite", "APT", "docsuite-desktopeditors"),
+                _app("Browser", "Flatpak", "org.example.browser"),
             ],
             [],
             flow=window.coordinator.flow,

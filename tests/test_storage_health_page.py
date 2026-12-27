@@ -195,8 +195,8 @@ class StorageHealthPageTests(unittest.TestCase):
 
     def test_sections_render_rows_summaries_and_states(self):
         row = storage_health.HealthRow(
-            title="Firefox",
-            detail="APT · firefox",
+            title="Browser",
+            detail="APT · browser",
             meta="1.0 GB",
             action="details",
             target=object(),
@@ -219,8 +219,8 @@ class StorageHealthPageTests(unittest.TestCase):
 
         rendered = _rows(self.page.page)
         self.assertEqual(len(rendered), 1)
-        self.assertEqual(rendered[0].get_title(), "Firefox")
-        self.assertEqual(rendered[0].get_subtitle(), "APT · firefox")
+        self.assertEqual(rendered[0].get_title(), "Browser")
+        self.assertEqual(rendered[0].get_subtitle(), "APT · browser")
         self.assertTrue(rendered[0].get_activatable())
 
         group_titles = [
@@ -260,7 +260,7 @@ class StorageHealthPageTests(unittest.TestCase):
         # applications) gets the chart above them; a block without
         # numbers renders exactly as it did before.
         sized = storage_health.HealthRow(
-            title="Firefox", detail="Flatpak · org.mozilla.firefox",
+            title="Browser", detail="Flatpak · org.example.browser",
             meta="3.0 GB", action="details", target=object(),
             size=3_000_000_000,
         )
@@ -283,7 +283,7 @@ class StorageHealthPageTests(unittest.TestCase):
             if isinstance(widget, Treemap)
         ]
         self.assertEqual(len(charts), 1)
-        self.assertEqual(charts[0].get_items(), (("Firefox", 3_000_000_000),))
+        self.assertEqual(charts[0].get_items(), (("Browser", 3_000_000_000),))
 
         # The charted block splits into header group → chart → rows
         # group (PreferencesGroup's internal list box would otherwise
@@ -354,11 +354,11 @@ class StorageHealthPageTests(unittest.TestCase):
 
     def test_a_details_row_stays_on_the_page_and_shows_the_window(self):
         target = AppEntry(
-            name="Firefox", manager="APT", source="local",
-            package_id="firefox",
+            name="Browser", manager="APT", source="local",
+            package_id="browser",
         )
         row = storage_health.HealthRow(
-            title="Firefox", action="details", target=target
+            title="Browser", action="details", target=target
         )
         self.page.render([self._section("biggest", "ok", rows=[row])])
         self.window.main_stack.set_visible_child_name("health")
@@ -374,7 +374,7 @@ class StorageHealthPageTests(unittest.TestCase):
 
     def test_a_duplicates_row_flips_the_existing_filter(self):
         row = storage_health.HealthRow(
-            title="Firefox", action="duplicates", target=None
+            title="Browser", action="duplicates", target=None
         )
         self.page.render([self._section("duplicates", "ok", rows=[row])])
         self.window.main_stack.set_visible_child_name("health")

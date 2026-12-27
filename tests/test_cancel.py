@@ -252,7 +252,7 @@ class HelperCancelProtocolTests(unittest.TestCase):
             "version": 1,
             "action": "remove-snap",
             "nonce": "a" * 32,
-            "packages": ["firefox"],
+            "packages": ["browser"],
         }
         stream = io.StringIO()
         cancel = threading.Event()
@@ -280,7 +280,7 @@ class HelperCancelProtocolTests(unittest.TestCase):
             "version": 1,
             "action": "remove-snap",
             "nonce": "a" * 32,
-            "packages": ["firefox"],
+            "packages": ["browser"],
         }
         stream = io.StringIO()
         with patch.dict(helper.HANDLERS, {"remove-snap": fake_handler}):
@@ -341,7 +341,7 @@ class OperationCancelTests(unittest.TestCase):
             "run_helper",
             return_value=helper_client.HelperResult(ok=True, message="ok"),
         ) as run:
-            helper_client.remove_snap(["firefox"], cancel=cancel)
+            helper_client.remove_snap(["browser"], cancel=cancel)
             helper_client.remove_flatpak_system(
                 ["org.example.App"], installation="system", cancel=cancel
             )
@@ -395,7 +395,7 @@ class OperationCancelTests(unittest.TestCase):
         cancel.set()
         updates = [
             {"manager": "APT", "scope": None, "id": "vim"},
-            {"manager": "Snap", "scope": None, "id": "firefox"},
+            {"manager": "Snap", "scope": None, "id": "browser"},
         ]
         with (
             patch.object(actions, "prepare_available_updates", return_value=({}, [])),
@@ -425,7 +425,7 @@ class OperationCancelTests(unittest.TestCase):
             {"manager": "APT", "scope": None, "id": "vim"},
             {"manager": "Flatpak", "scope": "user", "id": "org.example.User"},
             {"manager": "Flatpak", "scope": "system", "id": "org.example.App"},
-            {"manager": "Snap", "scope": None, "id": "firefox"},
+            {"manager": "Snap", "scope": None, "id": "browser"},
         ]
         helper_ok = helper_client.HelperResult(ok=True, message="ok")
         with (
@@ -652,7 +652,7 @@ class CancellationReviewTests(unittest.TestCase):
         snap_app = types.SimpleNamespace(
             name="Snap App",
             manager="Snap",
-            package_id="firefox",
+            package_id="browser",
             installation="",
             details="",
         )
