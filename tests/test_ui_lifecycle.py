@@ -1347,7 +1347,11 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
         ), patch(
             "appector.ui.controllers.removal.app_leftovers.auto_clean_after",
             return_value=(2, 3, 120, ["note"]),
-        ) as policy, patch.object(
+        ) as policy, patch(
+            "appector.ui.controllers.removal.post_removal_report"
+            ".save_for_batch",
+            return_value=None,
+        ), patch.object(
             # Marshal inline: the test drives the worker without a
             # GLib loop of its own.
             removal_module.GLib,
@@ -1367,6 +1371,92 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
         self.assertIn("  note", outputs)
         # One row failed, so the batch reports failure, not success.
         dialog.finish_failure.assert_called_once()
+
+    def test_the_batch_worker_saves_the_report_and_points_at_it(self):
+        # N-8: the report is gathered and written on the worker thread
+        # (registry checks and dpkg queries are subprocesses); the
+        # completion handler only receives the path and points at it —
+        # here in the dialog, which stays open for a partial run.
+        from appector.ui.controllers import removal as removal_module
+
+        apps = self._populate()
+        flow = self.window.begin_flow("removal")
+        self.assertIsNotNone(flow)
+        dialog = Mock()
+        results = [(apps[0], True, "Removed"), (apps[1], False, "FAIL")]
+
+        with patch(
+            "appector.ui.controllers.removal.execute_batch_removal",
+            return_value=(results, "done"),
+        ), patch(
+            "appector.ui.controllers.removal.app_leftovers.auto_clean_after",
+            return_value=None,
+        ), patch(
+            "appector.ui.controllers.removal.post_removal_report"
+            ".save_for_batch",
+            return_value=Path("/tmp/opencode/report.txt"),
+        ) as save, patch.object(
+            removal_module.GLib,
+            "idle_add",
+            side_effect=lambda function, *args: function(*args),
+        ):
+            self.window.removal.batch_worker(flow, dialog, apps)
+
+        # The keep list from Settings is what the report honours.
+        self.assertIsInstance(save.call_args.kwargs["keep"], tuple)
+        outputs = [
+            call.args[0] for call in dialog.append_output.call_args_list
+        ]
+        self.assertIn("Post-removal report: /tmp/opencode/report.txt", outputs)
+        dialog.finish_failure.assert_called_once()
+
+    def test_a_report_that_cannot_be_written_never_fails_the_batch(self):
+        # The removal already happened: a full disk or a locked state
+        # dir must cost a log line, not a failed batch (N-8).
+        from appector.ui.controllers import removal as removal_module
+
+        apps = self._populate()
+        flow = self.window.begin_flow("removal")
+        self.assertIsNotNone(flow)
+        dialog = Mock()
+        results = [(apps[0], True, "Removed")]
+
+        with patch(
+            "appector.ui.controllers.removal.execute_batch_removal",
+            return_value=(results, "done"),
+        ), patch(
+            "appector.ui.controllers.removal.app_leftovers.auto_clean_after",
+            return_value=None,
+        ), patch(
+            "appector.ui.controllers.removal.post_removal_report"
+            ".save_for_batch",
+            side_effect=OSError("state dir is read-only"),
+        ), patch(
+            "appector.ui.controllers.removal._log_action"
+        ) as log_action, patch.object(
+            removal_module.GLib,
+            "idle_add",
+            side_effect=lambda function, *args: function(*args),
+        ), patch.object(
+            self.window, "show_message"
+        ):
+            # No exception reaches run_async: the batch still completes.
+            self.window.removal.batch_worker(flow, dialog, apps)
+
+        self.assertTrue(
+            any(
+                "REMOVAL_REPORT_FAILED" in call.args[0]
+                for call in log_action.call_args_list
+            )
+        )
+        # The completion handler got None instead of a path.
+        outputs = [
+            call.args[0] for call in dialog.append_output.call_args_list
+        ]
+        self.assertFalse(
+            any("Post-removal report" in line for line in outputs)
+        )
+        dialog.finish_success.assert_called_once()
 
 
 @unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")

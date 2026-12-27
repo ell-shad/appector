@@ -37,8 +37,8 @@ def state_dir() -> Path:
     return _ensure_private(preferred)
 
 
-def write_private_json(path, data) -> None:
-    """Atomically replace *path* with JSON that only this user can read.
+def _atomic_private_write(path, payload: bytes) -> None:
+    """Atomically replace *path* with *payload* that only this user can read.
 
     The temporary file is created beside the target with O_EXCL (so a
     planted symlink at that name is refused) and 0600, then renamed over the
@@ -55,10 +55,7 @@ def write_private_json(path, data) -> None:
     descriptor = os.open(temporary, flags, 0o600)
     try:
         with os.fdopen(descriptor, "wb") as output:
-            output.write(
-                json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
-            )
-            output.write(b"\n")
+            output.write(payload)
         os.replace(temporary, path)
         os.chmod(path, 0o600)
     except Exception:
@@ -67,6 +64,24 @@ def write_private_json(path, data) -> None:
         except OSError:
             pass
         raise
+
+
+def write_private_json(path, data) -> None:
+    """Atomically replace *path* with JSON that only this user can read."""
+    _atomic_private_write(
+        path,
+        json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8") + b"\n",
+    )
+
+
+def write_private_text(path, text) -> None:
+    """Atomically replace *path* with *text* that only this user can read.
+
+    The same 0600/O_EXCL/replace contract as :func:`write_private_json`
+    for plain-text state — the post-removal report (§14 N-8) is read by
+    humans and tools alike and must never be world-readable.
+    """
+    _atomic_private_write(path, text.encode("utf-8"))
 
 
 def _preferred_state_dir() -> Path:

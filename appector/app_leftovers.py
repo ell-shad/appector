@@ -580,6 +580,85 @@ def clean(leftover, *, keep=(), min_age_hours=0, now=None):
     return True, deleted.files, deleted.bytes, "; ".join(caveats)
 
 
+def removal_candidates(
+    manager: str, package_id: str
+) -> tuple[list[tuple[str, str, str]], list[str]]:
+    """Candidate leftover folders for one just-removed identity.
+
+    The single source of the per-manager candidate rules, shared by the
+    auto-clean pass (``clean_after_removal``) and the post-removal
+    report (§14 N-8): Flatpak ``~/.var/app/<id>``, Snap
+    ``~/snap/<name>``, and APT config/cache/share directories whose
+    exact name equals the package.
+
+    Returns ``(candidates, notes)``. Non-empty *notes* is the reason the
+    caller must stop — the registry could not be read, the identity is
+    still present, or the manager is unsupported — and candidates are
+    empty in that case; empty notes with empty candidates simply means
+    nothing was left behind.
+    """
+    candidates: list[tuple[str, str, str]] = []  # (path, kind, name)
+
+    home = Path.home()
+
+    if manager == "Flatpak":
+        kind = KIND_FLATPAK
+        ids = _flatpak_installed_ids()
+        if ids is None:
+            return [], ["Flatpak registry could not be read."]
+        if package_id in ids:
+            return [], [f"{package_id} is still installed."]
+        candidate = home / ".var" / "app" / package_id
+        if candidate.is_dir() and not candidate.is_symlink():
+            candidates.append((str(candidate), kind, package_id))
+    elif manager == "Snap":
+        kind = KIND_SNAP
+        names = _snap_installed_names()
+        if names is None:
+            return [], ["Snap registry could not be read."]
+        if package_id in names:
+            return [], [f"{package_id} is still installed."]
+        candidate = home / "snap" / package_id
+        if candidate.is_dir() and not candidate.is_symlink():
+            candidates.append((str(candidate), kind, package_id))
+    elif manager == "APT":
+        kind = KIND_PACKAGE
+        try:
+            installed, _removed = _dpkg_package_states()
+        except OSError as error:
+            return [], [f"Package state could not be read: {error}"]
+        if package_id in installed or _owned_by_installed(package_id, installed):
+            return [], [f"{package_id} is still installed."]
+        for base in (home / ".config", home / ".cache", home / ".local" / "share"):
+            for entry in _existing_dirs(base):
+                if entry.name == package_id:
+                    candidates.append((str(entry), kind, package_id))
+                    break  # one match per base is enough
+    else:
+        return [], [f"Unsupported manager: {manager}"]
+
+    return candidates, []
+
+
+def protected_after_removal(
+    manager: str, package_id: str, *, keep: tuple[str, ...] = ()
+) -> list[str]:
+    """Candidate folders the keep list protects for one removed identity.
+
+    The post-removal report's (§14 N-8) view of what the auto-clean pass
+    silently skips: nothing is measured or deleted here, only listed, so
+    the user can see which folders their keep list deliberately left
+    behind. An empty keep list protects nothing, so the registry checks
+    are skipped outright.
+    """
+    if not keep:
+        return []
+    candidates, _notes = removal_candidates(manager, package_id)
+    return [
+        path for path, _kind, _name in candidates if _is_kept(path, keep)
+    ]
+
+
 def clean_after_removal(
     manager: str,
     package_id: str,
@@ -594,54 +673,16 @@ def clean_after_removal(
     Only the invoking user's own folders are touched; no helper, no
     polkit. Returns ``(folders_removed, files, bytes, notes)``.
 
-    The candidate set is computed from the identity that was just
-    removed: Flatpak ``~/.var/app/<id>``, Snap ``~/snap/<name>``, and
-    APT config/cache/share directories whose exact name equals the
-    package. Each candidate is filtered by the keep list and the
-    minimum age, then re-verified against the registry (the app must
-    not have come back) before ``clean()`` runs.
+    The candidate set comes from :func:`removal_candidates`; each
+    candidate is filtered by the keep list and the minimum age, then
+    re-verified against the registry (the app must not have come back)
+    before ``clean()`` runs.
     """
     warnings: list[str] = []
-    candidates: list[tuple[str, str, str]] = []  # (path, kind, name)
 
-    home = Path.home()
-
-    if manager == "Flatpak":
-        kind = KIND_FLATPAK
-        ids = _flatpak_installed_ids()
-        if ids is None:
-            return 0, 0, 0, ["Flatpak registry could not be read."]
-        if package_id in ids:
-            return 0, 0, 0, [f"{package_id} is still installed."]
-        candidate = home / ".var" / "app" / package_id
-        if candidate.is_dir() and not candidate.is_symlink():
-            candidates.append((str(candidate), kind, package_id))
-    elif manager == "Snap":
-        kind = KIND_SNAP
-        names = _snap_installed_names()
-        if names is None:
-            return 0, 0, 0, ["Snap registry could not be read."]
-        if package_id in names:
-            return 0, 0, 0, [f"{package_id} is still installed."]
-        candidate = home / "snap" / package_id
-        if candidate.is_dir() and not candidate.is_symlink():
-            candidates.append((str(candidate), kind, package_id))
-    elif manager == "APT":
-        kind = KIND_PACKAGE
-        try:
-            installed, _removed = _dpkg_package_states()
-        except OSError as error:
-            return 0, 0, 0, [f"Package state could not be read: {error}"]
-        if package_id in installed or _owned_by_installed(package_id, installed):
-            return 0, 0, 0, [f"{package_id} is still installed."]
-        for base in (home / ".config", home / ".cache", home / ".local" / "share"):
-            for entry in _existing_dirs(base):
-                if entry.name == package_id:
-                    candidates.append((str(entry), kind, package_id))
-                    break  # one match per base is enough
-    else:
-        return 0, 0, 0, [f"Unsupported manager: {manager}"]
-
+    candidates, notes = removal_candidates(manager, package_id)
+    if notes:
+        return 0, 0, 0, notes
     if not candidates:
         return 0, 0, 0, []
 
