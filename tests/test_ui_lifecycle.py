@@ -1527,6 +1527,7 @@ class DetailsAutoCleanTests(unittest.TestCase):
         close.assert_called_once()
 
 
+@unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
 class UpdateResultsDialogTests(_MainWindowHarness, unittest.TestCase):
     """N-3: one-click "Update all" in the existing results dialog.
 
@@ -1662,6 +1663,7 @@ class UpdateResultsDialogTests(_MainWindowHarness, unittest.TestCase):
         )
 
 
+@unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
 class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
     """File installation through the window: progress, refresh, result.
 

@@ -1391,6 +1391,7 @@ class AppLeftoverFlowTests(MainWindowHarness):
         self.assertEqual(find.call_args.kwargs["min_age_hours"], 24)
 
 
+@unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
 class SystemLeftoverFlowTests(MainWindowHarness):
     """Roadmap §14 N-9: the root-side scan → picker → plan-bound delete."""
 
@@ -1522,6 +1523,7 @@ class SystemLeftoverFlowTests(MainWindowHarness):
             dialog.close()
 
 
+@unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
 class SnapRevisionFlowTests(MainWindowHarness):
     """Roadmap §14 N-10: live list → revision IDs first → plan-bound run."""
 
