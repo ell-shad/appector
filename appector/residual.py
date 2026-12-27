@@ -826,6 +826,7 @@ def purge_leftover_configs(
     package_ids,
     output_callback=None,
     skip_unreadable_backup=False,
+    cap_override=False,
 ):
     """
     Purges leftover APT configuration packages.
@@ -974,10 +975,15 @@ def purge_leftover_configs(
         package_ids=list(packages_to_purge),
         removed_preview=list(sim_purged),
         text="",
+        # The one-shot consent the confirm dialog obtained when the
+        # simulated purge cascade exceeded APT_MAX_REMOVALS; the helper's
+        # gate reads it back from the hashed plan.
+        cap_override=cap_override,
     )
 
     _log_action(
         f"LEFTOVER_PURGE_START helper=purge-residual packages={len(packages_to_purge)}"
+        + (" over_cap=1" if cap_override else "")
     )
 
     try:

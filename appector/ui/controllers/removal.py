@@ -186,6 +186,10 @@ class RemovalController:
             also_removed = apt_preview.get("removed_packages") or None
 
         warnings = list(apt_preview.get("warnings", [])) if apt_preview else []
+        # One-shot override: the cascade over APT_MAX_REMOVALS is not
+        # blocked, but only the destructive "Remove anyway" button below
+        # may call Plan.allow_over_cap — consent is bound at the press.
+        over_cap = bool(apt_preview and apt_preview.get("over_cap"))
         if skipped:
             warnings.append(
                 f"{len(skipped)} marked item(s) were skipped by the safety policy."
@@ -265,7 +269,10 @@ class RemovalController:
             warnings=warnings or None,
             risk_rows=risk_rows,
             notes=notes or None,
-            confirm_label="Remove",
+            # An over-cap cascade is confirmed by name, never by the plain
+            # button: the Warnings section carries the safety-limit
+            # sentence the preview produced.
+            confirm_label=("Remove anyway" if over_cap else "Remove"),
             destructive=True,
             on_confirm=None,  # set below
             extra_widget=extra_widget,
@@ -275,6 +282,11 @@ class RemovalController:
             purge = bool(
                 purge_holder.get("check") and purge_holder["check"].get_active()
             )
+            # The destructive button above is the consent: bind it to the
+            # plan (allow_over_cap folds it into the plan hash) before the
+            # worker — and then the root side — ever sees the plan.
+            if over_cap and apt_preview and apt_preview.get("plan") is not None:
+                apt_preview["plan"].allow_over_cap()
             self.start_batch_removal(removable, purge, apt_preview, flow)
 
         on_confirm, connect_closed = confirm_flow(

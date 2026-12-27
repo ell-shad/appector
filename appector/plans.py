@@ -33,6 +33,12 @@ class Plan:
     # copies and refuses on any drift. Empty for removal/upgrade plans,
     # which bind their effects through removed_preview instead.
     effects: list[str] = field(default_factory=list)
+    # One-shot consent (post-§14): a preview whose APT cascade exceeds
+    # APT_MAX_REMOVALS is no longer a dead end — the confirm dialog names
+    # the count and the user may approve it explicitly. The flag is part
+    # of the hashed payload, so the root side sees the consent bound to
+    # this exact transaction; a fresh plan never carries it.
+    cap_override: bool = False
 
     def __post_init__(self):
         if not self.plan_hash:
@@ -45,11 +51,36 @@ class Plan:
                 "package_ids": sorted(self.package_ids),
                 "removed_preview": sorted(self.removed_preview),
                 "effects": sorted(self.effects),
+                "cap_override": self.cap_override,
             },
             sort_keys=True,
             separators=(",", ":"),
         )
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def allow_over_cap(self) -> None:
+        """Attach explicit consent to exceed ``APT_MAX_REMOVALS``.
+
+        Called at the moment the user accepts an over-cap confirmation;
+        the hash is recomputed so the root side validates the consent as
+        part of the plan rather than trusting a separate flag.
+        """
+        self.cap_override = True
+        self.plan_hash = self.compute_hash()
+
+
+def over_cap_warning(count: int) -> str:
+    """The Warnings-section sentence for a plan over ``APT_MAX_REMOVALS``.
+
+    The cap became a one-shot override: this sentence travels in the
+    confirm dialog while :meth:`Plan.cap_override` (or a plan built with
+    it) carries the consent through every re-check, client and root side.
+    """
+    return (
+        f"Over the safety limit: {count} packages would be removed; the "
+        f"safety limit is {APT_MAX_REMOVALS}. Review the full list and "
+        "confirm to proceed anyway."
+    )
 
 
 def plan_stats(plan: Plan | None) -> tuple[int, int]:
@@ -183,7 +214,9 @@ def check_apt_removal_plan(
     * a plan is mandatory (consent must exist and be bound to a preview);
     * the executed package set must match the confirmed one;
     * the re-simulation must not have grown beyond the preview;
-    * critical packages and the >``APT_MAX_REMOVALS`` cascade still apply.
+    * critical packages and the >``APT_MAX_REMOVALS`` cascade still apply,
+      the cascade only when the plan does not carry the one-shot
+      ``cap_override`` the user bound at confirmation.
 
     ``residual=True`` is used only by the residual-configuration purge flow,
     where every identity has already been verified (twice, on the root side)
@@ -234,7 +267,7 @@ def check_apt_removal_plan(
                 + "\n".join(f"• {name}" for name in critical)
             )
 
-    if len(actual_removed) > APT_MAX_REMOVALS:
+    if len(actual_removed) > APT_MAX_REMOVALS and not plan.cap_override:
         return False, (
             "Blocked by safety policy.\n\n"
             f"APT simulation says {len(actual_removed)} packages would be "

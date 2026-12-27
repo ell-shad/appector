@@ -24,7 +24,7 @@ from ..actions import (
     prepare_apt_removal,
 )
 from .. import app_leftovers
-from ..policy import can_remove_single, get_removal_risk
+from ..policy import APT_MAX_REMOVALS, can_remove_single, get_removal_risk
 from .confirm_dialog import ConfirmPlanDialog
 from .dialogs import confirm_flow
 from .progress_dialog import TaskProgressDialog
@@ -457,6 +457,15 @@ class DetailsWindow(DetailsCard):
             if line.startswith("• ")
         ]
 
+        # One-shot override: only a cascade over the cap is confirmed by
+        # name, and pressing that button is what binds the consent to the
+        # plan (Plan.allow_over_cap, part of the plan hash) — so a run
+        # that never saw this dialog can never execute over the cap.
+        over_cap = (
+            plan is not None
+            and len(plan.removed_preview) > APT_MAX_REMOVALS
+        )
+
         dialog = ConfirmPlanDialog(
             self._parent_window,
             f"Remove {name} using APT?",
@@ -471,7 +480,9 @@ class DetailsWindow(DetailsCard):
             ] or None,
             warnings=[warnings] if warnings else None,
             notes=[message],
-            confirm_label="Remove",
+            # The over-cap plan may only be confirmed by name: the normal
+            # "Remove" would hide the safety-limit exception.
+            confirm_label=("Remove anyway" if over_cap else "Remove"),
             destructive=True,
             on_confirm=None,  # set below
         )
@@ -480,6 +491,9 @@ class DetailsWindow(DetailsCard):
             self._parent_window,
             flow,
             on_confirmed=lambda: (
+                # The destructive button above is the consent; bind it to
+                # the plan before anything runs.
+                plan.allow_over_cap() if over_cap else None,
                 setattr(self, "_removal_in_progress", True),
                 self.set_can_close(False),
                 (

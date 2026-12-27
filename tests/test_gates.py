@@ -88,6 +88,62 @@ class AptRemovalPlanBindingTests(unittest.TestCase):
         self.assertIn("critical", message.lower())
         run.assert_not_called()
 
+    def test_over_cap_cascade_without_consent_is_refused(self):
+        """The count cap holds until the destructive press binds consent."""
+        removed = ["demo-pkg"] + [
+            f"pkg{index}" for index in range(policy.APT_MAX_REMOVALS)
+        ]
+        plan = Plan(action="remove", package_ids=["demo-pkg"],
+                    removed_preview=list(removed))
+        self.assertFalse(plan.cap_override)
+
+        success, message, run = self._run(plan, removed)
+        self.assertFalse(success)
+        self.assertIn("safety limit", message)
+        run.assert_not_called()
+
+    def test_the_bound_consent_lets_the_over_cap_cascade_run(self):
+        removed = ["demo-pkg"] + [
+            f"pkg{index}" for index in range(policy.APT_MAX_REMOVALS)
+        ]
+        plan = Plan(action="remove", package_ids=["demo-pkg"],
+                    removed_preview=list(removed))
+        plan.allow_over_cap()
+
+        success, message, run = self._run(plan, removed)
+        self.assertTrue(success, message)
+        run.assert_called_once()
+        # The same over-cap plan — flag inside the hash — reached the
+        # privileged helper, which re-validates it as root.
+        self.assertTrue(run.call_args.kwargs.get("plan").cap_override)
+
+    def test_the_consent_never_lifts_the_critical_rule(self):
+        removed = ["sudo"] + [
+            f"pkg{index}" for index in range(policy.APT_MAX_REMOVALS)
+        ]
+        plan = Plan(action="remove", package_ids=["sudo"],
+                    removed_preview=list(removed))
+        plan.allow_over_cap()
+
+        success, message, run = self._run(plan, removed)
+        self.assertFalse(success)
+        self.assertIn("critical", message.lower())
+        run.assert_not_called()
+
+    def test_allow_over_cap_is_bound_by_the_plan_hash(self):
+        clean = Plan(action="remove", package_ids=["demo-pkg"],
+                     removed_preview=["demo-pkg"])
+        consented = Plan(action="remove", package_ids=["demo-pkg"],
+                         removed_preview=["demo-pkg"])
+        consented.allow_over_cap()
+
+        self.assertNotEqual(clean.plan_hash, consented.plan_hash)
+        # The root side re-derives the hash from the payload, so a plan
+        # rebuilt with the flag must reproduce the client's hash exactly.
+        rebuilt = Plan(action="remove", package_ids=["demo-pkg"],
+                       removed_preview=["demo-pkg"], cap_override=True)
+        self.assertEqual(rebuilt.plan_hash, consented.plan_hash)
+
     def test_mutation_disabled_gate_would_have_run(self):
         """Ground rule 2: with the gate disabled, execution proceeds.
 

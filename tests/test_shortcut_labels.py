@@ -56,6 +56,9 @@ MENU_VOCABULARY = (
     ("win.settings", "Settings…", None),
     ("win.about", "About Appector", None),
     ("app.quit", "Quit", None),
+    # The Clean up… chooser (Tools menu) and the residuals row inside it:
+    # one vocabulary from menu to shortcuts window.
+    ("win.clean-package-cache", "Clean up…", "Clean up"),
     # The residuals shortcut opens the Clean up… chooser row (the old
     # "Cleanup and residuals" menu entry is gone; the row label is the
     # vocabulary now).

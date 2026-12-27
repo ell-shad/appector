@@ -48,12 +48,16 @@ from ...helper_client import (
     restore_conffiles,
     undo_last_operation,
 )
-from ...plans import Plan
+from ...plans import Plan, over_cap_warning
 from ...managers.flatpak import (
     execute_flatpak_unused_cleanup,
     get_flatpak_unused_preview,
 )
-from ...policy import APT_SOURCE_URL_RE, is_critical_apt_package_name
+from ...policy import (
+    APT_MAX_REMOVALS,
+    APT_SOURCE_URL_RE,
+    is_critical_apt_package_name,
+)
 from ...residual import (
     RESIDUAL_PURGE_BACKUP_KEEP,
     backup_root_dir,
@@ -301,11 +305,11 @@ class MaintenanceController:
             # The simulation dialog is done; the plan dialog takes over
             # the flow, so the gate stays closed (release=False).
             self.window._close_flow_dialog(progress, "ok", release=False)
-            sim_success, sim_output, _sim_purged, estimate = result
+            sim_success, sim_output, sim_purged, estimate = result
             self._show_leftover_purge_plan(
                 leftovers, package_ids, conffile_details,
                 sim_success, sim_output, estimate,
-                flow=flow,
+                sim_purged=sim_purged, flow=flow,
             )
 
         run_async(
@@ -319,7 +323,7 @@ class MaintenanceController:
 
     def _show_leftover_purge_plan(
         self, leftovers, package_ids, conffile_details,
-        sim_success, sim_output, estimate, flow=None,
+        sim_success, sim_output, estimate, sim_purged=None, flow=None,
     ):
         """Present the residual-purge plan (U1)."""
         total_conffiles = sum(
@@ -334,6 +338,12 @@ class MaintenanceController:
             existing_backups = 0
 
         warnings = []
+        # The helper's gate refuses a purge cascade over APT_MAX_REMOVALS
+        # unless the plan carries the one-shot consent; the consent is
+        # taken here, where the simulation's own list is on screen.
+        over_cap = bool(sim_purged) and len(sim_purged) > APT_MAX_REMOVALS
+        if over_cap:
+            warnings.append(over_cap_warning(len(sim_purged)))
         if critical:
             warnings.append(
                 "System packages selected — their saved customizations will "
@@ -379,7 +389,7 @@ class MaintenanceController:
             files_to_delete=files_to_delete or None,
             warnings=warnings or None,
             notes=notes,
-            confirm_label="Purge",
+            confirm_label="Purge anyway" if over_cap else "Purge",
             destructive=True,
             on_confirm=None,  # set below
         )
@@ -399,7 +409,9 @@ class MaintenanceController:
         on_confirm, connect_closed = confirm_flow(
             self.window,
             flow,
-            on_confirmed=lambda: self.start_purge_leftovers(leftovers, flow=flow),
+            on_confirmed=lambda: self.start_purge_leftovers(
+                leftovers, flow=flow, cap_override=over_cap
+            ),
         )
         dialog._on_confirm = on_confirm
         connect_closed(dialog)
@@ -501,7 +513,7 @@ class MaintenanceController:
     # Leftover purge execution
     # ------------------------------------------------------------
 
-    def start_purge_leftovers(self, leftovers, flow=None):
+    def start_purge_leftovers(self, leftovers, flow=None, cap_override=False):
         if flow is None:
             # A fresh flow: the plan dialog was the consent step.
             flow = self.window.begin_flow("residual purge")
@@ -534,14 +546,18 @@ class MaintenanceController:
         )
 
         run_async(
-            lambda: self.purge_leftover_worker(flow, dialog, package_ids),
+            lambda: self.purge_leftover_worker(
+                flow, dialog, package_ids, cap_override=cap_override
+            ),
             on_error=lambda error: self.window._worker_failed(
                 "leftover purge", error
             ),
             name="purge-leftovers",
         )
 
-    def purge_leftover_worker(self, flow, dialog, package_ids):
+    def purge_leftover_worker(
+        self, flow, dialog, package_ids, cap_override=False
+    ):
         def output_callback(line):
             if dialog is not None:
                 GLib.idle_add(
@@ -552,6 +568,7 @@ class MaintenanceController:
         success, message = purge_leftover_configs(
             package_ids,
             output_callback=output_callback,
+            cap_override=cap_override,
         )
 
         GLib.idle_add(
@@ -659,8 +676,16 @@ class MaintenanceController:
             self.window._release_flow(flow)
             return False
 
-        # Build confirmation dialog
+        # Build confirmation dialog. The execution gate refuses a cascade
+        # over APT_MAX_REMOVALS unless the plan carries the one-shot
+        # consent — so the consent has to happen here, with the count in
+        # plain sight and the button named for what it does.
+        over_cap = len(packages) > APT_MAX_REMOVALS
+
         lines = []
+        if over_cap:
+            lines.append(over_cap_warning(len(packages)))
+            lines.append("")
         lines.append("The following orphaned packages will be removed:")
         lines.append("")
 
@@ -679,6 +704,8 @@ class MaintenanceController:
         title = f"Remove {len(packages)} orphaned packages?"
 
         def do_autoremove():
+            if over_cap and plan is not None:
+                plan.allow_over_cap()
             flow.start_running()
             self._autoremove_cancel = CancelToken()
             dialog = TaskProgressDialog(
@@ -706,7 +733,11 @@ class MaintenanceController:
 
         flow.ask_confirmation()
         self.window._show_confirm_dialog(
-            title, message, "Remove", do_autoremove, on_decline=do_decline
+            title,
+            message,
+            "Remove anyway" if over_cap else "Remove",
+            do_autoremove,
+            on_decline=do_decline,
         )
         return False
 
@@ -777,6 +808,12 @@ class MaintenanceController:
         handed to the privileged helper, which re-measures root-side
         before it deletes anything.
         """
+        # U5: accelerators are evaluated in the capture phase, so
+        # Ctrl+Shift+C must not open the chooser while the user is
+        # editing text (same rule as mark-all/remove-marked).
+        if self.window.filtering._focus_is_editable():
+            return
+
         user_rules = cleanup_rules.rules_for_scope(cleanup_rules.SCOPE_USER)
         system_rules = (
             cleanup_rules.rules_for_scope(cleanup_rules.SCOPE_SYSTEM)

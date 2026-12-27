@@ -27,6 +27,7 @@ from .plans import (
     Plan,
     check_apt_removal_plan,
     check_apt_upgrade_plan,
+    over_cap_warning,
 )
 from .policy import (
     APT_MAX_REMOVALS,
@@ -1835,16 +1836,16 @@ def prepare_apt_removal(app, purge=False):
         )
         return False, message, None, ""
 
-    if len(removed_packages) > APT_MAX_REMOVALS:
-        message = (
-            "Blocked by safety policy.\n\n"
-            f"APT simulation says {len(removed_packages)} packages would be removed.\n"
-            f"The current safety limit is {APT_MAX_REMOVALS} packages.\n\n"
-            "Please review this manually in a terminal."
-        )
-        return False, message, None, ""
-
     warnings = []
+
+    # One-shot override: a cascade over the cap no longer dead-ends the
+    # preview. This sentence travels in the confirm dialog's Warnings
+    # section, whose destructive "Remove anyway" button is the only
+    # control that may call Plan.allow_over_cap — the plan built below
+    # stays clean until then, so every gate refuses an over-cap run that
+    # somehow skipped that dialog.
+    if len(removed_packages) > APT_MAX_REMOVALS:
+        warnings.append(over_cap_warning(len(removed_packages)))
 
     if len(removed_packages) > 1:
         warnings.append(
@@ -1921,7 +1922,10 @@ def execute_apt_removal(app, purge=False, plan=None, cancel=None):
     # S6: the removal runs through the privileged helper, which
     # re-validates the plan and the policy as root. A purge's conffile
     # backup is made there too, as root (S9).
-    _log_action(f"APT_REMOVE_START {key} helper=remove-apt purge={purge}")
+    _log_action(
+        f"APT_REMOVE_START {key} helper=remove-apt purge={purge}"
+        + (" over_cap=1" if plan is not None and plan.cap_override else "")
+    )
 
     try:
         result = helper_client.remove_apt(
@@ -1984,6 +1988,12 @@ def prepare_apt_batch_preview(apps, purge=False):
 
         warnings:
             list of warning strings
+
+        over_cap:
+            True when the APT cascade exceeds APT_MAX_REMOVALS — the
+            batch is not blocked, but the confirm dialog must obtain the
+            one-shot "Remove anyway" consent (the plan carries
+            ``cap_override``)
     """
 
     apts = [
@@ -2000,6 +2010,9 @@ def prepare_apt_batch_preview(apps, purge=False):
         "blocked_keys": set(),
         "removed_packages": [],
         "warnings": [],
+        # The cascade exceeded APT_MAX_REMOVALS: nothing is blocked, but
+        # the confirm dialog must say so and ask "Remove anyway".
+        "over_cap": False,
         # S4: the plan binds the confirmed simulation to the execution.
         "plan": None,
     }
@@ -2112,25 +2125,18 @@ def prepare_apt_batch_preview(apps, purge=False):
 
         return preview
 
+    # One-shot override: a cascade over APT_MAX_REMOVALS — whether the
+    # user marked that many apps or the dependency graph grew — is no
+    # longer a dead end. The preview survives with a warning; only the
+    # confirm dialog's "Remove anyway" binds the consent, and the root
+    # side lifts its request ceiling to the plan cap for exactly that one
+    # transaction (see the request parsing in helper.py). Critical names
+    # were refused above and stay refused at execution.
     if len(removed_packages) > APT_MAX_REMOVALS:
-        preview["apt_ok"] = False
-
-        preview["preview"] = (
-            "Blocked by safety policy.\n\n"
-            f"APT simulation says {len(removed_packages)} packages would be removed.\n"
-            f"The current safety limit is {APT_MAX_REMOVALS} packages."
+        preview["over_cap"] = True
+        preview["warnings"].append(
+            over_cap_warning(len(removed_packages))
         )
-
-        for app in valid_apps:
-            preview["blocked"].append(
-                (
-                    getattr(app, "name", "Unknown"),
-                    "Too many packages would be removed.",
-                )
-            )
-            preview["blocked_keys"].add(app_key(app))
-
-        return preview
 
     # Only a simulation that survived every check may become a plan: a
     # blocked batch must not carry an executable plan it could run later.
@@ -2138,6 +2144,9 @@ def prepare_apt_batch_preview(apps, purge=False):
     # for a purge batch, "batch-remove" otherwise — so the root side can
     # bind the purge flag to the confirmed plan instead of trusting a
     # permissive set of removal-ish action names.
+    # An over-cap cascade is still a clean plan here: the confirm
+    # dialog's "Remove anyway" is what calls allow_over_cap, so consent
+    # is bound at the press, not at the preview.
     preview["plan"] = Plan(
         action="batch-purge" if purge else "batch-remove",
         package_ids=list(apt_ids),
@@ -2598,6 +2607,10 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
                 "remove/purge operation; preview the removal again.",
             )
         elif apt_ids:
+            _log_action(
+                f"APT_BATCH_REMOVE_START count={len(apt_ids)}"
+                + (" over_cap=1" if apt_plan.cap_override else "")
+            )
             try:
                 result = helper_client.remove_apt(
                     apt_ids,
@@ -2770,7 +2783,10 @@ def execute_apt_autoremove(output_callback=None, plan=None, cancel=None):
         _log_action("APT_AUTOREMOVE_BLOCKED reason=plan-mismatch")
         return False, plan_message
 
-    _log_action("APT_AUTOREMOVE_START helper=apt-autoremove")
+    _log_action(
+        "APT_AUTOREMOVE_START helper=apt-autoremove"
+        + (" over_cap=1" if plan is not None and plan.cap_override else "")
+    )
     try:
         result = helper_client.apt_autoremove(
             plan, output_callback=output_callback, cancel=cancel

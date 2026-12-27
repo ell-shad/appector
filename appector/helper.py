@@ -243,8 +243,22 @@ def validate_request(request):
                   "snap-update", "apt-install", "snap-install",
                   "install-flatpak-system", "clean-apt",
                   "clean-leftovers-system", "remove-snap-revision"}:
-        packages = _string_list(request.get("packages"), "packages",
-                                MAX_PACKAGES.get(action, 100))
+        # One-shot over-cap consent (Plan.cap_override): the two APT
+        # identity lists may exceed the ordinary request ceiling when the
+        # plan carries the explicit consent the confirm dialog obtained.
+        # The hint only lifts the ceiling to the plan cap — the flag
+        # itself is type-checked and hash-bound with the plan moments
+        # later — so an unsigned request still cannot name an unbounded
+        # list, and a forged consent cannot skip the plan validation.
+        limit = MAX_PACKAGES.get(action, 100)
+        plan_hint = request.get("plan")
+        if (
+            action in {"remove-apt", "purge-residual"}
+            and isinstance(plan_hint, dict)
+            and plan_hint.get("cap_override") is True
+        ):
+            limit = max(limit, 1000)
+        packages = _string_list(request.get("packages"), "packages", limit)
         _require(packages, "At least one package identity is required.")
         normalized["packages"] = packages
 
@@ -313,8 +327,16 @@ def validate_request(request):
         plan_keys = set(plan_payload)
         _require(
             plan_keys <= {"action", "package_ids", "removed_preview", "text",
-                          "plan_hash", "effects"},
+                          "plan_hash", "effects", "cap_override"},
             f"Unknown plan fields: {', '.join(sorted(plan_keys))}.",
+        )
+        # Coercion is not validation (same rule as the purge flag below):
+        # the over-cap consent must be a real JSON boolean before it may
+        # relax the APT_MAX_REMOVALS gate.
+        cap_override = plan_payload.get("cap_override", False)
+        _require(
+            type(cap_override) is bool,
+            "plan.cap_override must be a boolean.",
         )
         plan = Plan(
             action=_string(plan_payload.get("action", ""), "plan.action", 64),
@@ -328,6 +350,7 @@ def validate_request(request):
             effects=_string_list(
                 plan_payload.get("effects", []), "plan.effects", 5000
             ),
+            cap_override=cap_override,
         )
         normalized["plan"] = plan
         normalized["plan_hash"] = request.get("plan_hash")

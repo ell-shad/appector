@@ -429,7 +429,45 @@ class CleanupFlowsControllerTests(MainWindowHarness):
         reload_.assert_called_once()
         self.assertEqual(message.call_args.args[0], "Cleanup finished")
 
-    def test_flatpak_preview_without_runtimes_reports_clean(self):
+    def test_autoremove_over_the_limit_asks_to_remove_anyway(self):
+        packages = [f"pkg{index}" for index in range(101)]
+        plan = maintenance.Plan(action="autoremove", package_ids=[],
+                                removed_preview=list(packages))
+
+        with self._which("/usr/bin/apt-get"), patch.object(
+            maintenance, "get_apt_autoremove_preview",
+            return_value=(True, packages, "", "", plan),
+        ), patch.object(self.window, "_show_confirm_dialog") as confirm, \
+                patch.object(
+                    maintenance, "execute_apt_autoremove",
+                    return_value=(True, "Removed 101 packages"),
+                ) as execute, patch.object(
+                    self.window, "reload"
+                ) as reload_, patch.object(
+                    self.window, "show_message"
+                ) as message:
+            self.controller.on_autoremove_clicked()
+            self.assertTrue(
+                _wait_until(lambda: confirm.called), "no consent dialog"
+            )
+            title, body, label = confirm.call_args.args[:3]
+            self.assertEqual(label, "Remove anyway")
+            self.assertEqual(title, "Remove 101 orphaned packages?")
+            self.assertIn("safety limit", body)
+            self.assertFalse(plan.cap_override)
+
+            confirm.call_args.args[3]()
+            self.assertTrue(
+                _wait_until(lambda: message.called), "no result shown"
+            )
+
+        # The destructive press bound the consent; the very same plan —
+        # flag inside the hash — is what ran.
+        self.assertTrue(plan.cap_override)
+        execute.assert_called_once()
+        self.assertEqual(execute.call_args.kwargs.get("plan"), plan)
+        reload_.assert_called_once()
+        self.assertEqual(message.call_args.args[0], "Cleanup finished")
         with self._which("/usr/bin/flatpak"), patch.object(
             maintenance, "get_flatpak_unused_preview",
             return_value=(True, "", ""),
