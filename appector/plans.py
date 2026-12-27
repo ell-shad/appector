@@ -270,3 +270,49 @@ def check_apt_install_plan(actual_removed: list[str]) -> tuple[bool, str]:
             + "\n".join(f"• {name}" for name in actual_removed)
         )
     return True, ""
+
+
+def check_snap_revision_plan(
+    plan: Plan | None,
+    pairs: list[str],
+    still_disabled: set[str],
+) -> tuple[bool, str]:
+    """Plan gate for a disabled-revision removal (S4, §14 N-10).
+
+    The binding is the set: which superseded revisions the confirmation
+    showed. The root side has just re-listed them, so a pair that is no
+    longer disabled — a revert made it active, a refresh replaced it, a
+    removal already ran — refuses the whole request before the first
+    ``snap remove`` executes. Snapd would refuse an active revision too;
+    refusing here means the user sees one sentence instead of a
+    half-finished pass.
+    """
+    if plan is None:
+        return False, (
+            "A Snap revision plan from a preview is required. Preview "
+            "the cleanup again and confirm the plan before executing it."
+        )
+    if plan.action != "snap-revision":
+        return False, (
+            f"Plan action {plan.action!r} does not match a Snap "
+            "revision removal."
+        )
+    if set(plan.package_ids) != set(pairs):
+        return False, (
+            "The confirmed plan does not match the revisions being "
+            "removed; preview the cleanup again."
+        )
+    gone_or_active = sorted(set(pairs) - still_disabled)
+    if gone_or_active:
+        shown = ", ".join(gone_or_active[:5])
+        more = (
+            f" (+{len(gone_or_active) - 5} more)"
+            if len(gone_or_active) > 5
+            else ""
+        )
+        return False, (
+            "These revisions are no longer disabled — they were "
+            f"removed or are in use: {shown}{more}. Nothing was "
+            "removed; preview the cleanup again."
+        )
+    return True, ""

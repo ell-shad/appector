@@ -22,7 +22,14 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, GLib, Gtk
 
 from ..._proc import _log_action
-from ... import app_leftovers, cleanup, cleanup_rules, settings, system_leftovers
+from ... import (
+    app_leftovers,
+    cleanup,
+    cleanup_rules,
+    settings,
+    snap_revisions,
+    system_leftovers,
+)
 from ...actions import (
     app_key,
     execute_apt_autoremove,
@@ -37,6 +44,7 @@ from ...helper_client import (
     clean_leftovers_system,
     enable_apt_repo,
     list_leftovers_system,
+    remove_snap_revisions,
     restore_conffiles,
     undo_last_operation,
 )
@@ -1652,6 +1660,202 @@ class MaintenanceController:
         self.window._close_flow_dialog(dialog, "ok", flow=flow)
         self.window.show_message(
             "Leftover files removed",
+            result.message,
+            Gtk.MessageType.INFO,
+        )
+        return False
+
+    # ------------------------------------------------------------
+    # Disabled Snap revisions (roadmap §14 N-10)
+    # ------------------------------------------------------------
+
+    def on_snap_revisions_clicked(self, snap_name=None):
+        """Offer one snap's superseded revisions for removal (N-10).
+
+        The Tools page lists them read-only; this flow re-lists them
+        live, shows the revision IDs and their sizes first (§13.4:
+        "showing revision IDs first"), and deletes through the root
+        helper — snapd's own ``snap remove --revision``, bound to
+        exactly what the confirmation showed.
+        """
+        flow = self.window.begin_flow("snap revisions")
+        if flow is None:
+            return
+        dialog = TaskProgressDialog(
+            self.window, "Checking disabled Snap revisions"
+        )
+        self.window.coordinator.attach_dialog(dialog)
+        dialog.present(self.window)
+        dialog.set_status("Listing disabled revisions…")
+        run_async(
+            lambda: self._snap_revision_scan_worker(flow, dialog, snap_name),
+            on_error=lambda error: self.window._worker_failed(
+                "Snap revision check", error
+            ),
+            name="snap-revision-scan",
+        )
+
+    def _snap_revision_scan_worker(self, flow, dialog, snap_name):
+        # OSError (no snap, snapd stopped, a failed command) propagates
+        # to on_error: nothing is ever offered from a list that could
+        # not be read.
+        pairs = snap_revisions.list_disabled()
+        if snap_name:
+            pairs = [
+                item for item in pairs if item[0] == str(snap_name)
+            ]
+        GLib.idle_add(
+            self._on_snap_revision_scan_finished, flow, dialog, pairs
+        )
+
+    def _on_snap_revision_scan_finished(self, flow, dialog, pairs):
+        # Measuring done; the flow waits for consent, so the gate stays
+        # closed (release=False).
+        self.window._close_flow_dialog(dialog, "ok", release=False)
+
+        if not pairs:
+            self.window.show_message(
+                "No disabled revisions",
+                "Snap keeps no superseded revisions to remove — every "
+                "snap is on its active revision.",
+                Gtk.MessageType.INFO,
+            )
+            self.window._finish_flow(flow, "ok")
+            self.window._release_flow(flow)
+            return False
+
+        selected = [
+            f"{name} — revision {revision} "
+            f"({cleanup.format_bytes(snap_revisions.revision_bytes(name, revision))})"
+            for name, revision in pairs
+        ]
+        names = sorted({name for name, _revision in pairs})
+        if len(names) == 1:
+            title = (
+                f"Remove {len(pairs)} disabled revision(s) of "
+                f"{names[0]}?"
+            )
+        else:
+            title = f"Remove {len(pairs)} disabled Snap revisions?"
+
+        plan_dialog = ConfirmPlanDialog(
+            self.window,
+            title,
+            heading=(
+                "These are superseded revisions Snap keeps only for "
+                "rollback. Nothing has been removed yet."
+            ),
+            selected=selected,
+            notes=[
+                "Removing a disabled revision means `snap revert` can "
+                "no longer go back to it; the snap keeps running on "
+                "its active revision, untouched.",
+                "Appector runs Snap's own remove command as "
+                "administrator — Snap files are never deleted by hand.",
+                "You will be asked for your administrator password "
+                "once.",
+            ],
+            confirm_label="Remove",
+            destructive=True,
+            on_confirm=None,
+        )
+
+        on_confirm, connect_closed = confirm_flow(
+            self.window,
+            flow,
+            on_confirmed=lambda: self._start_snap_revision_removal(
+                flow, pairs
+            ),
+        )
+        plan_dialog._on_confirm = on_confirm
+        connect_closed(plan_dialog)
+        plan_dialog.present(self.window)
+        return False
+
+    def _start_snap_revision_removal(self, flow, pairs):
+        """Consent given: delete the confirmed revisions via the helper."""
+        if not pairs:
+            # The confirm button only ever opens with a list, so this
+            # guards a defensive call: a consent that already happened
+            # must never leave the flow waiting for another.
+            self.window._finish_flow(flow, "cancelled")
+            self.window._release_flow(flow)
+            return
+        flow.start_running()
+        # Built while the IDs are on screen: the helper re-lists the
+        # disabled set root-side and refuses any drift.
+        plan = snap_revisions.build_plan(pairs)
+
+        dialog = TaskProgressDialog(
+            self.window, "Removing disabled revisions"
+        )
+        self.window.coordinator.attach_dialog(dialog)
+        dialog.connect(
+            "closed", lambda *_args: self.window._release_flow(flow)
+        )
+        dialog.present(self.window)
+        dialog.set_status("Removing disabled revisions…")
+        run_async(
+            lambda: self._snap_revision_remove_worker(
+                flow, dialog, pairs, plan
+            ),
+            on_error=lambda error: self.window._worker_failed(
+                "Snap revision removal", error
+            ),
+            name="snap-revision-remove",
+        )
+
+    def _snap_revision_remove_worker(self, flow, dialog, pairs, plan):
+        def output_callback(line):
+            if dialog is not None:
+                GLib.idle_add(dialog.append_output, line)
+
+        error_message = ""
+        try:
+            result = remove_snap_revisions(
+                [
+                    snap_revisions.pair(name, revision)
+                    for name, revision in pairs
+                ],
+                plan,
+                output_callback=output_callback,
+            )
+        except (HelperUnavailable, HelperProtocolError) as error:
+            result = None
+            error_message = str(error)
+
+        GLib.idle_add(
+            self._on_snap_revision_remove_finished,
+            flow,
+            dialog,
+            result,
+            error_message,
+        )
+
+    def _on_snap_revision_remove_finished(
+        self, flow, dialog, result, error_message
+    ):
+        success = result is not None and result.ok
+        self.window._finish_flow(flow, "ok" if success else "failed")
+        _log_action(
+            f"REMOVE_SNAP_REVISION ok={success} "
+            f"message={(result.message if result else error_message)[:200]}"
+        )
+        if dialog is None:
+            self.window._release_flow(flow)
+            return False
+
+        if not success:
+            detail = error_message if result is None else result.message
+            # Kept open for review; the "closed" handler releases the gate.
+            dialog.finish_failure(
+                f"Removing disabled revisions failed:\n{detail}"
+            )
+            return False
+
+        self.window._close_flow_dialog(dialog, "ok", flow=flow)
+        self.window.show_message(
+            "Disabled revisions removed",
             result.message,
             Gtk.MessageType.INFO,
         )

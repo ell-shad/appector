@@ -206,7 +206,7 @@ class StorageHealthPageController:
             row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
             row.connect("activated", self._on_row_activated, health_row)
         else:
-            # Informational (the Snap section): measured, nothing to open.
+            # Informational: measured, nothing to open.
             row.set_activatable(False)
         return row
 
@@ -233,6 +233,12 @@ class StorageHealthPageController:
             self.window.maintenance.on_flatpak_cleanup_clicked()
         elif action == "autoremove":
             self.window.maintenance.on_autoremove_clicked()
+        elif action == "snap-disabled":
+            # N-10: the row opens the flow that can remove what this
+            # section only measures.
+            self.window.maintenance.on_snap_revisions_clicked(
+                health_row.target
+            )
         elif action == "duplicates":
             toggle = getattr(self.window, "duplicates_only_toggle", None)
             if toggle is not None:

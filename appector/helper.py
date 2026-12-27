@@ -38,6 +38,7 @@ from .plans import (
     check_apt_upgrade_plan,
     check_cleanup_plan,
     check_leftover_plan,
+    check_snap_revision_plan,
     removal_grew,
 )
 # ASYNC-1: the helper's `message` is what a dialog renders, so every
@@ -64,6 +65,10 @@ from . import cleanup, cleanup_rules
 # the roots, registries and caps the preview showed, and deletes with
 # the same per-folder pass the user scope uses.
 from . import app_leftovers, system_leftovers
+# Disabled Snap revisions (roadmap §14 N-10): pair parsing and the
+# live disabled list are shared with the GUI, so the root side accepts
+# exactly the shapes the preview offered and re-lists before deleting.
+from . import snap_revisions
 
 PROTOCOL_VERSION = 1
 
@@ -83,6 +88,8 @@ MAX_PACKAGES = {
     # A system-scope leftover deletion names the confirmed folder list;
     # the listing action takes none.
     "clean-leftovers-system": 100,
+    # A disabled-revision removal names the confirmed name:revision list.
+    "remove-snap-revision": 100,
 }
 
 # Per-action `options` surface (P1-A). An action absent from this map must
@@ -126,6 +133,10 @@ ALLOWED_ACTIONS = {
     # re-measures the confirmed set against its plan.
     "list-leftovers-system",
     "clean-leftovers-system",
+    # Disabled Snap revisions (roadmap §14 N-10): snapd's own
+    # `snap remove --revision`, bound to the revisions the confirmation
+    # showed and re-checked root-side against the live disabled list.
+    "remove-snap-revision",
 }
 
 NONCE_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -231,7 +242,7 @@ def validate_request(request):
                   "remove-flatpak-system", "apt-upgrade", "flatpak-update-system",
                   "snap-update", "apt-install", "snap-install",
                   "install-flatpak-system", "clean-apt",
-                  "clean-leftovers-system"}:
+                  "clean-leftovers-system", "remove-snap-revision"}:
         packages = _string_list(request.get("packages"), "packages",
                                 MAX_PACKAGES.get(action, 100))
         _require(packages, "At least one package identity is required.")
@@ -275,6 +286,16 @@ def validate_request(request):
                     f"Not a leftover folder this program may remove: "
                     f"{path!r}.",
                 )
+        elif action == "remove-snap-revision":
+            # Roadmap §14 N-10: one superseded revision per pair, in the
+            # snap name alphabet — the active revision never appears in
+            # this shape on either side, and the handler re-checks the
+            # live disabled list before running anything.
+            for token in packages:
+                _require(
+                    snap_revisions.valid_pair(token),
+                    f"Unsafe Snap revision pair: {token!r}.",
+                )
 
     if action in {"remove-apt", "purge-residual", "apt-autoremove",
                   "apt-upgrade", "install-deb", "apt-install",
@@ -285,7 +306,7 @@ def validate_request(request):
                   # raise KeyError instead of a clean RequestError.
                   "restore-conffiles", "undo-last-operation",
                   "enable-apt-repo", "clean-apt",
-                  "clean-leftovers-system"}:
+                  "clean-leftovers-system", "remove-snap-revision"}:
         # The plan binds execution to the previewed transaction (S4).
         plan_payload = request.get("plan")
         _require(isinstance(plan_payload, dict), "A confirmed plan is required.")
@@ -625,6 +646,26 @@ def validate_request(request):
         _require(
             not normalized["plan"].effects,
             "A leftover plan must not carry install effects.",
+        )
+
+    if action == "remove-snap-revision":
+        # Roadmap §14 N-10: the pairs were shape-checked above; what
+        # binds here is the *set* — execution may only ever name the
+        # revisions the confirmation showed. The handler then re-lists
+        # the live disabled set and re-checks both.
+        _require(
+            normalized["plan"].action == "snap-revision",
+            "Plan action does not match a Snap revision removal.",
+        )
+        _require(
+            set(normalized["plan"].package_ids)
+            == set(normalized["packages"]),
+            "The confirmed plan does not match the revisions being "
+            "removed.",
+        )
+        _require(
+            not normalized["plan"].effects,
+            "A Snap revision plan must not carry install effects.",
         )
 
     return normalized
@@ -1530,6 +1571,54 @@ def handle_remove_snap(request, stream):
     return {"ok": ok_all, "message": message}
 
 
+def handle_remove_snap_revision(request, stream):
+    """Delete the confirmed superseded revisions (roadmap §14 N-10).
+
+    ``snap remove --revision`` is snapd's own command for this — the
+    active revision is snapd's to protect, and no hand of ours ever
+    touches ``/var/lib/snapd``. Every pair was shape-checked and bound
+    into the confirmed plan on arrival; here the live disabled list is
+    re-read as root, so a revision that became active (or vanished)
+    since the preview refuses before the first removal runs.
+    """
+    snap = shutil.which("snap")
+    if not snap:
+        return {"ok": False, "message": "snap is not available."}
+    pairs = list(request["packages"])
+    try:
+        disabled = snap_revisions.list_disabled()
+    except OSError as error:
+        return {
+            "ok": False,
+            "message": f"Disabled Snap revisions could not be listed: {error}",
+        }
+    still_disabled = {
+        snap_revisions.pair(name, revision) for name, revision in disabled
+    }
+    ok, message = check_snap_revision_plan(
+        request["plan"], pairs, still_disabled
+    )
+    if not ok:
+        return {"ok": False, "message": message}
+
+    results = []
+    ok_all = True
+    for token in pairs:
+        name, revision = snap_revisions.split_pair(token)
+        result = _run_streaming(
+            stream,
+            [snap, "remove", f"--revision={revision}", "--", name],
+            uses_apt=False,
+        )
+        ok_all = ok_all and result.success
+        results.append((token, result.success))
+    message = "\n".join(
+        f"{'OK' if success else 'FAILED'} {token}"
+        for token, success in results
+    )
+    return {"ok": ok_all, "message": message}
+
+
 def handle_snap_update(request, stream):
     """Refresh snaps as root; `snap refresh` refuses a normal user (G-06)."""
     snap = shutil.which("snap")
@@ -2089,6 +2178,7 @@ HANDLERS = {
     "remove-apt": handle_remove_apt,
     "purge-residual": handle_purge_residual,
     "remove-snap": handle_remove_snap,
+    "remove-snap-revision": handle_remove_snap_revision,
     "remove-flatpak-system": handle_remove_flatpak_system,
     "apt-autoremove": handle_apt_autoremove,
     "apt-update": handle_apt_update,

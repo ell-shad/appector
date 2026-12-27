@@ -578,6 +578,24 @@ def remove_snap(packages, output_callback=None, cancel=None) -> HelperResult:
     )
 
 
+def remove_snap_revisions(pairs, plan, output_callback=None,
+                          cancel=None) -> HelperResult:
+    """Delete confirmed superseded Snap revisions (roadmap §14 N-10).
+
+    Only the confirmed ``name:revision`` pairs travel. The helper runs
+    snapd's own ``snap remove --revision``, but only after re-listing
+    the live disabled set root-side and refusing any pair that is no
+    longer disabled or no longer in the plan.
+    """
+    return run_helper(
+        "remove-snap-revision",
+        packages=list(pairs),
+        plan=plan,
+        output_callback=output_callback,
+        cancel=cancel,
+    )
+
+
 def remove_flatpak_system(packages, installation=None, output_callback=None,
                           cancel=None) -> HelperResult:
     return run_helper(

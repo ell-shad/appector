@@ -230,8 +230,10 @@ class SnapSectionTests(unittest.TestCase):
     def test_disabled_revisions_are_grouped_per_snap(self):
         with (
             patch("appector.storage_health.shutil.which", return_value="/usr/bin/snap"),
+            patch("appector.snap_revisions.shutil.which",
+                  return_value="/usr/bin/snap"),
             patch(
-                "appector.storage_health.subprocess.run",
+                "appector.snap_revisions.subprocess.run",
                 return_value=SimpleNamespace(
                     returncode=0, stdout=self._stdout(), stderr=""
                 ),
@@ -244,14 +246,18 @@ class SnapSectionTests(unittest.TestCase):
         self.assertEqual(section.rows[0].title, "core22")
         self.assertIn("99", section.rows[0].detail)
         self.assertIn("98", section.rows[0].detail)
-        self.assertEqual(section.rows[0].action, "")  # informational
+        # N-10: the row opens the removal flow, it is no longer a dead end.
+        self.assertEqual(section.rows[0].action, "snap-disabled")
+        self.assertEqual(section.rows[0].target, "core22")
         self.assertIn("2 revision(s) across 1 snap(s)", section.summary)
 
     def test_a_failed_snap_list_is_an_error(self):
         with (
             patch("appector.storage_health.shutil.which", return_value="/usr/bin/snap"),
+            patch("appector.snap_revisions.shutil.which",
+                  return_value="/usr/bin/snap"),
             patch(
-                "appector.storage_health.subprocess.run",
+                "appector.snap_revisions.subprocess.run",
                 return_value=SimpleNamespace(
                     returncode=1, stdout="", stderr="snapd is not running"
                 ),

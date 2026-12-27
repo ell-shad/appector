@@ -79,6 +79,20 @@
     </defaults>
   </action>
 
+  <action id="com.appector.appector.remove-snap-revision">
+    <description>Remove disabled snap revisions you confirmed</description>
+    <description xml:lang="de">Von Ihnen bestätigte deaktivierte Snap-Revisionen entfernen</description>
+    <message>Appector needs root rights to remove the disabled snap revisions you previewed and confirmed. The active revisions stay installed.</message>
+    <message xml:lang="de">Appector benötigt Root-Rechte, um die von Ihnen geprüften und bestätigten deaktivierte Snap-Revisionen zu entfernen. Die aktiven Revisionen bleiben installiert.</message>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">remove-snap-revision</annotate>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+
   <action id="com.appector.appector.remove-flatpak-system">
     <description>Remove system Flatpak apps</description>
     <description xml:lang="de">Systemweite Flatpak-Apps entfernen</description>
