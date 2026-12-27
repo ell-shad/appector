@@ -37,6 +37,7 @@ from .plans import (
     check_apt_removal_plan,
     check_apt_upgrade_plan,
     check_cleanup_plan,
+    check_leftover_plan,
     removal_grew,
 )
 # ASYNC-1: the helper's `message` is what a dialog renders, so every
@@ -58,6 +59,11 @@ from . import residual
 # descriptor-anchored walker are shared with the GUI, so the root side
 # re-computes a preview with exactly the rules the user confirmed.
 from . import cleanup, cleanup_rules
+# Phase 4 of the cleanup roadmap (§14 N-9): the system-scope leftover
+# scan is shared with the GUI, so the root side measures with exactly
+# the roots, registries and caps the preview showed, and deletes with
+# the same per-folder pass the user scope uses.
+from . import app_leftovers, system_leftovers
 
 PROTOCOL_VERSION = 1
 
@@ -74,6 +80,9 @@ MAX_PACKAGES = {
     "install-flatpak-system": 100,
     # A cleanup names exactly one rule from the built-in catalogue.
     "clean-apt": 1,
+    # A system-scope leftover deletion names the confirmed folder list;
+    # the listing action takes none.
+    "clean-leftovers-system": 100,
 }
 
 # Per-action `options` surface (P1-A). An action absent from this map must
@@ -112,6 +121,11 @@ ALLOWED_ACTIONS = {
     # Package-manager cleanup (roadmap §13.4): names one built-in rule,
     # never a path or a command line.
     "clean-apt",
+    # System-scope leftovers (roadmap §14 N-9): the listing measures
+    # root-side because other users' homes are unreadable; the deletion
+    # re-measures the confirmed set against its plan.
+    "list-leftovers-system",
+    "clean-leftovers-system",
 }
 
 NONCE_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -216,7 +230,8 @@ def validate_request(request):
     if action in {"remove-apt", "purge-residual", "remove-snap",
                   "remove-flatpak-system", "apt-upgrade", "flatpak-update-system",
                   "snap-update", "apt-install", "snap-install",
-                  "install-flatpak-system", "clean-apt"}:
+                  "install-flatpak-system", "clean-apt",
+                  "clean-leftovers-system"}:
         packages = _string_list(request.get("packages"), "packages",
                                 MAX_PACKAGES.get(action, 100))
         _require(packages, "At least one package identity is required.")
@@ -250,6 +265,16 @@ def validate_request(request):
                     FLATPAK_REF_RE.match(package_id),
                     f"Unsafe Flatpak ref: {package_id!r}",
                 )
+        elif action == "clean-leftovers-system":
+            # Roadmap §14 N-9: the request carries folders, so the
+            # catalogue shape is the whole allow-list — a direct child of
+            # a known parent, normalised, in the safe name alphabet.
+            for path in packages:
+                _require(
+                    system_leftovers.is_candidate_path(path),
+                    f"Not a leftover folder this program may remove: "
+                    f"{path!r}.",
+                )
 
     if action in {"remove-apt", "purge-residual", "apt-autoremove",
                   "apt-upgrade", "install-deb", "apt-install",
@@ -259,7 +284,8 @@ def validate_request(request):
                   # must be parsed here or the per-action plan checks below
                   # raise KeyError instead of a clean RequestError.
                   "restore-conffiles", "undo-last-operation",
-                  "enable-apt-repo", "clean-apt"}:
+                  "enable-apt-repo", "clean-apt",
+                  "clean-leftovers-system"}:
         # The plan binds execution to the previewed transaction (S4).
         plan_payload = request.get("plan")
         _require(isinstance(plan_payload, dict), "A confirmed plan is required.")
@@ -579,6 +605,26 @@ def validate_request(request):
         _require(
             normalized["plan"].package_ids == [rule_id],
             "Plan does not match the requested cleaner.",
+        )
+
+    if action == "clean-leftovers-system":
+        # Roadmap §14 N-9: the paths were shape-checked above; what has
+        # to bind here is the *set* — execution may only ever touch the
+        # exact folders the confirmation showed, with the amounts it
+        # showed. The handler then re-measures and re-checks both.
+        _require(
+            normalized["plan"].action == "cleanup-leftovers",
+            "Plan action does not match a leftover cleanup.",
+        )
+        _require(
+            set(normalized["plan"].package_ids)
+            == set(normalized["packages"]),
+            "The confirmed plan does not match the folders being "
+            "removed.",
+        )
+        _require(
+            not normalized["plan"].effects,
+            "A leftover plan must not carry install effects.",
         )
 
     return normalized
@@ -1691,6 +1737,103 @@ def handle_clean_apt(request, stream):
     return {"ok": True, "message": message}
 
 
+def handle_list_leftovers_system(request, stream):
+    """Measure the leftover folders outside every home (roadmap §14 N-9).
+
+    Read-only, but root: other users' homes are not readable by the
+    invoking user. Nothing arrives from the request — the roots, the
+    registries and the caps are this process's own catalogue, so the
+    preview and the later deletion measure with the same code.
+    """
+    leftovers, warnings = system_leftovers.scan()
+    stream.emit(
+        "leftovers",
+        rows=[
+            {
+                "path": item.path,
+                "kind": item.kind,
+                "name": item.name,
+                "files": item.files,
+                "bytes": item.bytes,
+            }
+            for item in leftovers
+        ],
+        warnings=list(warnings),
+    )
+    if leftovers:
+        message = f"{len(leftovers)} leftover folder(s) found."
+    else:
+        message = "No leftover folders were found outside your home."
+    return {"ok": True, "message": message}
+
+
+def handle_clean_leftovers_system(request, stream):
+    """Delete the confirmed system-scope leftovers (roadmap §14 N-9).
+
+    Every path was shape-checked on arrival and bound into the confirmed
+    plan; the scan is re-run here, so a folder whose application came
+    back — or that never was one — is refused before a single file goes,
+    and the amounts must not have grown since the preview.
+    """
+    paths = list(request["packages"])
+    leftovers, _warnings = system_leftovers.scan()
+    measured = {item.path: item for item in leftovers}
+    unofferable = [path for path in paths if path not in measured]
+    if unofferable:
+        shown = ", ".join(unofferable[:5])
+        more = f" (+{len(unofferable) - 5} more)" if len(unofferable) > 5 else ""
+        return {
+            "ok": False,
+            "message": (
+                "These folders are no longer leftovers of uninstalled "
+                f"applications: {shown}{more}. Nothing was removed; "
+                "preview the cleanup again."
+            ),
+        }
+
+    selected = [measured[path] for path in paths]
+    actual_files = sum(item.files for item in selected)
+    actual_bytes = sum(item.bytes for item in selected)
+    ok, message = check_leftover_plan(
+        request["plan"], paths, actual_files, actual_bytes
+    )
+    if not ok:
+        return {"ok": False, "message": message}
+
+    removed_files = 0
+    removed_bytes = 0
+    failed = []
+    caveats = []
+    for item in selected:
+        stream.emit("output", line=f"Removing {item.path}...")
+        deleted, files, size, note = app_leftovers.clean(item)
+        if not deleted:
+            failed.append(f"{item.path}: {note}")
+            continue
+        removed_files += files
+        removed_bytes += size
+        if note:
+            caveats.append(f"{item.path}: {note}")
+
+    summary = (
+        f"Removed {len(selected) - len(failed)} folder(s), "
+        f"{removed_files} file(s), {cleanup.format_bytes(removed_bytes)}."
+    )
+    if caveats:
+        summary += " Caveats: " + "; ".join(caveats[:3]) + "."
+    if failed:
+        return {
+            "ok": False,
+            "message": (
+                summary
+                + " Failed: "
+                + "; ".join(failed[:3])
+                + "."
+            ),
+        }
+    return {"ok": True, "message": summary}
+
+
 def handle_apt_update(request, stream):
     """F-03: refresh the APT package lists as root.
 
@@ -1959,6 +2102,8 @@ HANDLERS = {
     "undo-last-operation": handle_undo_last_operation,
     "enable-apt-repo": handle_enable_apt_repo,
     "clean-apt": handle_clean_apt,
+    "list-leftovers-system": handle_list_leftovers_system,
+    "clean-leftovers-system": handle_clean_leftovers_system,
 }
 
 

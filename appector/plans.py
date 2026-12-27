@@ -121,6 +121,47 @@ def check_cleanup_plan(
     return True, ""
 
 
+def check_leftover_plan(
+    plan: Plan | None,
+    paths: list[str] | tuple[str, ...],
+    actual_files: int,
+    actual_bytes: int,
+) -> tuple[bool, str]:
+    """Plan gate for a system-scope leftover deletion (S4, §14 N-9).
+
+    Here the *set* has to be bound, not only the amounts: a cleanup
+    catalogue rule fixes what may be deleted by its identity, while a
+    leftover deletion is an explicit list of folders the user ticked.
+    The root side re-measures and refuses when the confirmed set no
+    longer matches the request or the folders grew in either dimension.
+    """
+    if plan is None:
+        return False, (
+            "A leftover plan from a preview is required. Preview the "
+            "cleanup again and confirm the plan before executing it."
+        )
+    if plan.action != "cleanup-leftovers":
+        return False, (
+            f"Plan action {plan.action!r} does not match a leftover "
+            "cleanup."
+        )
+    if set(plan.package_ids) != set(paths):
+        return False, (
+            "The confirmed plan does not match the folders being "
+            "removed; preview the cleanup again."
+        )
+
+    planned_files, planned_bytes = plan_stats(plan)
+    if actual_files > planned_files or actual_bytes > planned_bytes:
+        return False, (
+            "The previewed data changed while you were confirming it — "
+            f"it now holds {actual_files} file(s) and {actual_bytes} bytes "
+            f"instead of {planned_files} file(s) and {planned_bytes} bytes. "
+            "Nothing was removed; preview the cleanup again."
+        )
+    return True, ""
+
+
 def removal_grew(planned: Iterable[str], actual: Iterable[str]) -> list[str]:
     """Packages in the re-simulation that the confirmed plan did not contain."""
     planned_set = set(planned or [])

@@ -716,3 +716,41 @@ def clean_apt(rule_id, plan, output_callback=None, cancel=None) -> HelperResult:
         output_callback=output_callback,
         cancel=cancel,
     )
+
+
+def list_leftovers_system(cancel=None):
+    """Measure the leftover folders outside every home (roadmap §14 N-9).
+
+    Root-side because other users' homes are unreadable from here.
+    Returns ``(rows, warnings)``: the rows are the helper's dicts
+    (path/kind/name/files/bytes) and the warnings are the scan's notes —
+    a registry that could not be read, a folder over the safety cap.
+    """
+    result = run_helper("list-leftovers-system", cancel=cancel)
+    for event in result.events:
+        if event.get("type") == "leftovers":
+            rows = event.get("rows")
+            if isinstance(rows, list):
+                return rows, list(event.get("warnings") or [])
+    raise HelperProtocolError(
+        "The Appector helper returned no leftover rows, so nothing was "
+        "offered for removal."
+    )
+
+
+def clean_leftovers_system(
+    paths, plan, output_callback=None, cancel=None
+) -> HelperResult:
+    """Delete the confirmed system-scope leftovers (roadmap §14 N-9).
+
+    Only the confirmed paths travel. The helper re-measures root-side,
+    checks the set and the amounts against the plan, and refuses on any
+    drift before a single file goes.
+    """
+    return run_helper(
+        "clean-leftovers-system",
+        packages=list(paths),
+        plan=plan,
+        output_callback=output_callback,
+        cancel=cancel,
+    )

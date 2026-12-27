@@ -27,7 +27,8 @@ from ...actions import (
     get_removal_size_estimate,
     prepare_apt_batch_preview,
 )
-from ... import app_leftovers
+from ... import app_leftovers, post_removal_report, settings
+from ..._proc import _log_action
 from ...policy import can_remove, removal_risk_rows
 from ..confirm_dialog import ConfirmPlanDialog
 from ..dialogs import confirm_flow
@@ -364,6 +365,24 @@ class RemovalController:
                 )
                 auto_clean_lines.extend(f"  {note}" for note in notes)
 
+        # N-8: one saved report per batch — what was removed, what the
+        # keep list protected, what residual configuration was left.
+        # Gathered and written here (worker thread: registry checks and
+        # dpkg queries are subprocesses), so the main loop only ever
+        # receives a path, and a report that cannot be written must not
+        # fail a removal that already happened.
+        report_path = None
+        try:
+            keep = tuple(settings.current()["cleanup_keep_paths"])
+            report_path = post_removal_report.save_for_batch(
+                results, keep=keep
+            )
+        except Exception as error:
+            _log_action(
+                f"REMOVAL_REPORT_FAILED "
+                f"error={type(error).__name__}: {error}"
+            )
+
         GLib.idle_add(
             self.on_batch_finished,
             flow,
@@ -371,9 +390,18 @@ class RemovalController:
             results,
             summary,
             auto_clean_lines,
+            report_path,
         )
 
-    def on_batch_finished(self, flow, dialog, results, summary, auto_clean_lines=None):
+    def on_batch_finished(
+        self,
+        flow,
+        dialog,
+        results,
+        summary,
+        auto_clean_lines=None,
+        report_path=None,
+    ):
         for app, success, _message in results:
             if success:
                 self.window.marked_keys.discard(app_key(app))
@@ -407,6 +435,13 @@ class RemovalController:
             for line in auto_clean_lines:
                 dialog.append_output(line)
 
+        # N-8: point at the saved report. The dialog is only still open
+        # for a partial/failed run (a full success closes it below), so
+        # the success path repeats the path in its message instead.
+        if report_path is not None and dialog is not None:
+            dialog.append_output("")
+            dialog.append_output(f"Post-removal report: {report_path}")
+
         stopped = self._batch_cancel.cancelled and any(
             (message or "").startswith((CANCELLED_MESSAGE, NOT_STARTED_MESSAGE))
             for _app, _success, message in results
@@ -436,9 +471,12 @@ class RemovalController:
                 flow=flow,
             )
 
+            body = summary if summary else "Removal completed successfully."
+            if report_path is not None:
+                body += f"\n\nPost-removal report:\n{report_path}"
             self.window.show_message(
                 "Removal finished",
-                summary if summary else "Removal completed successfully.",
+                body,
                 Gtk.MessageType.INFO,
             )
         else:
