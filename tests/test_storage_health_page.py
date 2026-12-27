@@ -284,6 +284,27 @@ class StorageHealthPageTests(unittest.TestCase):
             self.window.main_stack.get_visible_child_name(), "health"
         )
 
+    def test_a_snap_revision_row_returns_to_the_list_and_starts_n10(self):
+        # Roadmap §14 N-10: the row this section used to render as a
+        # dead end now opens the removal flow, with the snap's name as
+        # the routing data.
+        row = storage_health.HealthRow(
+            title="core22", detail="Revision 99 — disabled",
+            action="snap-disabled", target="core22",
+        )
+        self.page.render([self._section("snap-disabled", "ok", rows=[row])])
+        self.window.main_stack.set_visible_child_name("health")
+
+        with patch.object(
+            self.window.maintenance, "on_snap_revisions_clicked"
+        ) as flow:
+            _rows(self.page.page)[0].emit("activated")
+
+        flow.assert_called_once_with("core22")
+        self.assertNotEqual(
+            self.window.main_stack.get_visible_child_name(), "health"
+        )
+
     def test_a_details_row_stays_on_the_page_and_shows_the_window(self):
         target = AppEntry(
             name="Firefox", manager="APT", source="local",

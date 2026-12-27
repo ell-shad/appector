@@ -380,9 +380,11 @@ Fixes F-1 (§13.8) and F-2 (§13.9) are **implemented and tested**; phase 0
 (§13.6) are **implemented and tested**; the follow-up batch (§13.11) —
 failure-message curation, multi-launcher rows, auto-clean after
 uninstall, the single **Clean up…** chooser and the **Updates** column —
-is **implemented and tested**; Snap disabled revisions have no
-supported snap command and phase 4 stays deliberately deferred until a
-concrete need appears (§13.7), in the order given in §13.10.
+is **implemented and tested**; Snap disabled revisions shipped as the
+`remove-snap-revision` helper action (N-10, §13.4), and the rest of
+phase 4 (journald vacuuming, rotated-log cleanup) stays deliberately
+deferred until a concrete need appears (§13.7), in the order given in
+§13.10.
 
 ### 13.1 Scope and sources
 
@@ -438,7 +440,7 @@ Functional lessons from upstream issues:
 | APT `clean` / `autoclean` / list cleanup | `cleaners/apt.xml` | **Covered** — preview, simulation, plan binding, helper | Keep |
 | APT residual configurations | package cruft issues [#1130](https://github.com/bleachbit/bleachbit/issues/1130) | **Covered** — stronger than upstream: backup/restore/undo | Keep |
 | Flatpak unused runtimes | [#1416](https://github.com/bleachbit/bleachbit/issues/1416) | **Covered** | Keep |
-| Snap disabled revisions | `cleaners/snap.xml`, [#1052](https://github.com/bleachbit/bleachbit/issues/1052) | **Missing** — no supported snap command | Deferred |
+| Snap disabled revisions | `cleaners/snap.xml`, [#1052](https://github.com/bleachbit/bleachbit/issues/1052) | **Covered** — snapd's own `snap remove --revision`, root-side re-check (N-10) | Keep |
 | General trash cleanup | `bleachbit/Cleaner.py`, `Unix.py` | **Covered** — in-process, age threshold and keep list | Keep |
 | `/tmp` and `/var/tmp` | System cleaner | **Covered** — the invoking user's own stale files only | Keep |
 | Thumbnails / XDG caches | `cleaners/thumbnails.xml` | **Covered** | Keep |
@@ -499,9 +501,9 @@ add `appector/ui/controllers/cleanup.py` for the workflow.
 
 ### 13.4 Phase 1 — package-manager cleanup
 
-**Status: APT implemented** (December 2026); **Snap disabled revisions
-still open**. Shipped as the `clean-apt` helper action plus its polkit
-action, `helper_client.clean_apt()`, and **Tools → Clean package cache…**
+**Status: implemented** (December 2026). APT shipped as the `clean-apt`
+helper action plus its polkit action, `helper_client.clean_apt()`, and
+**Tools → Clean package cache…**
 in the main menu (chooser → measured preview → confirm → progress →
 result). The three APT rules are catalogue entries (`apt-cache`,
 `apt-autoclean`, `apt-lists`): the first two run their fixed argv through
@@ -512,11 +514,14 @@ cached versions no source offers, falling back to the full cache size
 when apt cannot answer. Tests: `tests/test_cleanup.py` (validation,
 handler, measurement) plus the packaging parity tests.
 
-Snap disabled revisions are **deferred**: `snap` exposes no supported
-command for deleting a disabled revision, and removing `.snap` files plus
-snapd's state by hand is exactly the kind of unvalidated root deletion
-this roadmap refuses to build. Revisit only if upstream ships a supported
-command.
+Snap disabled revisions shipped as §14 **N-10**: `snap remove <name>
+--revision <n>` is snapd's own supported command for deleting one
+superseded revision, so the flow offers exactly that — revision IDs and
+payload sizes first, a plan-bound confirmation, and a root-side re-list
+of the live disabled set before anything runs (a revision that became
+active since the preview refuses the whole request). Hand-deleting
+`.snap` files plus snapd's state remains exactly the kind of
+unvalidated root deletion this roadmap refuses to build.
 
 Implement through package-manager commands and the existing helper, not
 filesystem walks.
@@ -799,7 +804,8 @@ Appector's app list.
 3. ~~**Phase 0 cleanup foundation**~~ **done** — walker, catalogue, keep list,
    plan binding, tests.
 4. **Phase 1**: APT `clean`/`autoclean`/lists **done**; Snap disabled
-   revisions deferred (no supported command). **Phase 2 user
+   revisions **done** (N-10 — snapd's own `snap remove --revision`).
+   **Phase 2 user
    trash/temp/caches done** — in-process walker, Settings age threshold
    and keep list. **Phase 3 app leftovers done** — exact-identity
    detection (§13.6), re-verify before delete, emptied roots removed;
@@ -886,7 +892,7 @@ column layout), N-5's read-only verbs, N-6 (storage-health Tools page),
 N-7 (install by drop, MIME and CLI) and the day-sized polish N-2…N-4
 have shipped — waves 1–4 and the between-waves polish are done — and
 N-8 (the post-removal report) and N-9 (Phase 4 system-scope leftovers)
-have shipped from the need-driven tail; N-10…N-12 wait for a concrete
+have shipped from the need-driven tail; N-11…N-12 wait for a concrete
 need. Every item keeps
 the Phase 0 safety model (root helper, per-action polkit, plan binding,
 no root GUI; user-scope work in-process) and learns from BleachBit
@@ -963,7 +969,8 @@ entering the *existing* flows, no new removal paths.
   and minimum age; unused Flatpak runtimes from the declined
   `uninstall --unused` preview, refs parsed by the shared
   `find_unused_refs()`; disabled Snap revisions from `snap list
-  --all`, one row per snap; duplicate groups merged across both sides
+  --all`, one row per snap — since N-10 the row opens the removal
+  flow; duplicate groups merged across both sides
   of each collision; the simulated `apt autoremove` set with its
   freed-space figure. Rows are capped per section (`limit`) while
   summaries count the full set. Every section fails independently — a
@@ -1085,9 +1092,16 @@ throughout; no new install path bypasses review.
   preview would not offer, or one that grew since the confirm, refuses
   before a single file goes. The invoking user's own home is skipped
   (the user-scope scan owns it) and the keep list stays client-side.
-* **N-10 Snap disabled revisions:** cleanup for what N-6 now lists
-  read-only — offer removal via supported snapd commands (roadmap §8
-  deferral; low urgency on modern snapd).
+* **N-10 Snap disabled revisions (shipped):** cleanup for what N-6 now
+  lists — a `snap-disabled` row per snap opens the flow, which
+  re-lists the disabled set live, shows the revision IDs and payload
+  sizes first, and deletes through the new `remove-snap-revision`
+  helper action (own polkit action, plan-bound to the exact
+  `name:revision` set, root-side re-check that every pair is still
+  disabled before snapd's own `snap remove --revision` runs). The
+  shared parser lives in `appector/snap_revisions.py`, so the Tools
+  page, the flow and the helper read one definition of "disabled"
+  (roadmap §8 deferral lifted — upstream ships the command).
 * **N-11 Disk-usage visualization:** size bars/treemap per app using
   an offscreen GSK render (the §13.11 screenshot probe proved the
   technique); memorable answer to "what eats my 40 GB".

@@ -1522,5 +1522,135 @@ class SystemLeftoverFlowTests(MainWindowHarness):
             dialog.close()
 
 
+class SnapRevisionFlowTests(MainWindowHarness):
+    """Roadmap §14 N-10: live list → revision IDs first → plan-bound run."""
+
+    _PAIRS = (("core22", "99"),)
+
+    @staticmethod
+    def _plan_dialog():
+        """The plan is a widget: patch it and read back its calls."""
+        return patch.object(maintenance, "ConfirmPlanDialog")
+
+    def test_no_disabled_revisions_reports_and_frees_the_gate(self):
+        with patch.object(
+            maintenance.snap_revisions,
+            "list_disabled",
+            return_value=[],
+        ) as lister, patch.object(self.window, "show_message") as message:
+            self.controller.on_snap_revisions_clicked("core22")
+            self.assertTrue(_wait_until(lambda: message.called), "no report")
+
+        lister.assert_called_once()
+        self.assertEqual(message.call_args.args[0], "No disabled revisions")
+        self.assertEqual(
+            self.async_mock.call_args.kwargs.get("name"),
+            "snap-revision-scan",
+        )
+        self.assertFalse(self.window.coordinator.busy)
+
+    def test_revisions_are_confirmed_and_removed(self):
+        listed = [("core22", "99"), ("core22", "101"), ("firefox", "7766")]
+        with patch.object(
+            maintenance.snap_revisions,
+            "list_disabled",
+            return_value=listed,
+        ), self._plan_dialog() as plan_cls, patch.object(
+            maintenance, "remove_snap_revisions"
+        ) as remove, patch.object(
+            self.window, "show_message"
+        ) as message:
+            self.controller.on_snap_revisions_clicked("core22")
+            self.assertTrue(
+                _wait_until(lambda: plan_cls.called), "no plan dialog"
+            )
+
+            # The confirmation names only this snap's revisions, each
+            # with the size of its payload file.
+            plan = plan_cls.return_value
+            self.assertIn("2 disabled revision(s) of core22?",
+                          plan_cls.call_args.args[1])
+            self.assertEqual(
+                plan_cls.call_args.kwargs["selected"],
+                [
+                    f"core22 — revision {revision} "
+                    f"({maintenance.cleanup.format_bytes(maintenance.snap_revisions.revision_bytes('core22', revision))})"
+                    for revision in ("99", "101")
+                ],
+            )
+
+            remove.return_value = SimpleNamespace(
+                ok=True, message="OK core22:99\nOK core22:101"
+            )
+            plan._on_confirm()  # consent
+            self.assertTrue(
+                _wait_until(lambda: message.called), "no result shown"
+            )
+
+        # The helper gets the confirmed pairs plus the plan bound to
+        # exactly what the confirmation listed.
+        pairs, plan = remove.call_args.args
+        self.assertEqual(pairs, ["core22:99", "core22:101"])
+        self.assertEqual(plan.action, "snap-revision")
+        self.assertEqual(plan.package_ids, ["core22:99", "core22:101"])
+        self.assertEqual(message.call_args.args[0], "Disabled revisions removed")
+        self.assertEqual(
+            self.async_mock.call_args.kwargs.get("name"),
+            "snap-revision-remove",
+        )
+        self.assertFalse(self.window.coordinator.busy)
+
+    def test_an_unreadable_list_is_reported_not_raised(self):
+        with patch.object(
+            maintenance.snap_revisions,
+            "list_disabled",
+            side_effect=OSError("snapd is not running"),
+        ), patch.object(self.window, "show_message") as message:
+            self.controller.on_snap_revisions_clicked("core22")
+            self.assertTrue(_wait_until(lambda: message.called), "no report")
+
+        self.assertEqual(message.call_args.args[0], "Operation failed")
+        self.assertIn("snapd is not running", message.call_args.args[1])
+        self.assertFalse(self.window.coordinator.busy)
+        dialog = self.window.coordinator.dialog
+        if dialog is not None:
+            dialog.close()
+
+    def test_a_refused_removal_stays_open_for_review(self):
+        with patch.object(
+            maintenance.snap_revisions,
+            "list_disabled",
+            return_value=list(self._PAIRS),
+        ), self._plan_dialog() as plan_cls, patch.object(
+            maintenance, "TaskProgressDialog"
+        ) as progress, patch.object(
+            maintenance,
+            "remove_snap_revisions",
+            return_value=SimpleNamespace(
+                ok=False,
+                message="These revisions are no longer disabled.",
+            ),
+        ):
+            self.controller.on_snap_revisions_clicked("core22")
+            self.assertTrue(
+                _wait_until(lambda: plan_cls.called), "no plan dialog"
+            )
+            plan_cls.return_value._on_confirm()
+            self.assertTrue(
+                _wait_until(
+                    lambda: progress.return_value.finish_failure.called
+                ),
+                "the failure must reach the dialog",
+            )
+
+        failure = progress.return_value.finish_failure.call_args.args[0]
+        self.assertIn("no longer disabled", failure)
+        # The gate stays held while the failure is on screen; only the
+        # dialog's own close releases the flow.
+        self.assertTrue(self.window.coordinator.busy)
+        progress.return_value.connect.call_args.args[1]()
+        self.assertFalse(self.window.coordinator.busy)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -28,14 +28,8 @@ from .actions import _parse_human_size, app_key, get_apt_autoremove_preview
 from .app_leftovers import find_leftovers
 from .cleanup import format_bytes
 from .managers.flatpak import find_unused_refs, get_flatpak_unused_preview
-
-# Snap stores its payloads here; the section stats these files instead
-# of asking snapd — no daemon round-trip, and the file size is exactly
-# what a removal would reclaim.
-SNAP_DIR = Path("/var/lib/snapd/snaps")
-
-# The Snap notes column marks a superseded, kept revision this way.
-SNAP_DISABLED_NOTE = "disabled"
+from . import snap_revisions
+from .snap_revisions import SNAP_DIR  # one path, shared with the N-10 flow
 
 
 @dataclass(frozen=True)
@@ -374,38 +368,16 @@ def _snap_section(limit):
         )
 
     try:
-        result = subprocess.run(
-            ["snap", "list", "--all"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            env={**os.environ, "LC_ALL": "C"},
-        )
-    except (OSError, subprocess.TimeoutExpired) as error:
+        # One lister with the N-10 removal flow: what this section shows
+        # and what the helper re-checks root-side is the same parser.
+        disabled = snap_revisions.list_disabled()
+    except OSError as error:
         return HealthSection(
             key="snap-disabled",
             title="Disabled Snap revisions",
             state="error",
-            message=f"The Snap check failed: {error}",
+            message=str(error),
         )
-
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout or "").strip()
-        return HealthSection(
-            key="snap-disabled",
-            title="Disabled Snap revisions",
-            state="error",
-            message=detail or "snap list --all failed.",
-        )
-
-    disabled = []
-    for line in result.stdout.splitlines():
-        fields = line.split()
-        # Name Version Rev Tracking Publisher Notes — a disabled
-        # revision is an extra row for the same snap, marked in Notes.
-        if len(fields) >= 6 and SNAP_DISABLED_NOTE in fields[5:]:
-            disabled.append((fields[0], fields[2]))
 
     if not disabled:
         return HealthSection(
@@ -428,7 +400,8 @@ def _snap_section(limit):
                 f"Revision {', '.join(revisions)} — disabled, "
                 "kept for rollback"
             ),
-            action="",
+            # N-10: the row now opens the flow that can remove them.
+            action="snap-disabled",
             target=name,
         )
         for name, revisions in list(by_snap.items())[:limit]
