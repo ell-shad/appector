@@ -14,6 +14,11 @@ broke since the last look shows up as its own error block instead of
 taking the page down. Sections arrive fully formed, so rendering is
 a dumb fold over them — states, summaries and capped rows are the
 policy layer's business (``storage_health``).
+
+Since N-11 the block whose rows carry measured bytes (Biggest
+applications) also draws a size treemap between its header and its
+rows — ``ui.treemap``: one rectangle per app, area proportional to
+size, so the page answers "what eats my 40 GB" at a glance.
 """
 
 import gi
@@ -26,6 +31,7 @@ from gi.repository import Adw, Gtk
 from ... import storage_health
 from ..details_window import DetailsWindow
 from ..tasks import run_async
+from ..treemap import Treemap
 
 
 class StorageHealthPageController:
@@ -166,15 +172,39 @@ class StorageHealthPageController:
 
     def _section_widget(self, section):
         """One block: title plus rows, or title plus the state's line."""
+        if section.state == "ok":
+            # N-11: a block whose rows carry measured bytes gets the
+            # size chart between its header and its rows (today:
+            # Biggest applications). PreferencesGroup keeps rows in an
+            # internal list box that always precedes appended widgets,
+            # so the charted block splits into a header group and a
+            # rows group with the chart in between; an uncharted block
+            # stays the single group it always was.
+            chart = self._chart_widget(section)
+            if chart is None:
+                group = Adw.PreferencesGroup()
+                group.set_title(section.title)
+                if section.summary:
+                    group.set_description(section.summary)
+                for health_row in section.rows:
+                    group.add(self._row_widget(health_row))
+                return group
+
+            wrapper = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9)
+            header = Adw.PreferencesGroup()
+            header.set_title(section.title)
+            if section.summary:
+                header.set_description(section.summary)
+            rows_group = Adw.PreferencesGroup()
+            for health_row in section.rows:
+                rows_group.add(self._row_widget(health_row))
+            wrapper.append(header)
+            wrapper.append(chart)
+            wrapper.append(rows_group)
+            return wrapper
+
         group = Adw.PreferencesGroup()
         group.set_title(section.title)
-
-        if section.state == "ok":
-            if section.summary:
-                group.set_description(section.summary)
-            for health_row in section.rows:
-                group.add(self._row_widget(health_row))
-            return group
 
         if section.state == "error":
             # Errors get their own line in the error colour; burying
@@ -190,6 +220,26 @@ class StorageHealthPageController:
         # empty / unavailable: one dim line, no rows.
         group.set_description(section.message)
         return group
+
+    def _chart_widget(self, section):
+        """The size treemap between a block's header and its rows
+        (roadmap §14 N-11).
+
+        Data-driven: any block whose rows carry measured bytes gets
+        the chart (today: Biggest applications), and one whose sizes
+        never came back renders exactly as it did before — the chart
+        is decoration on top of the rows, never a second source of
+        truth.
+        """
+        items = [
+            (row.title, row.size)
+            for row in section.rows
+            if getattr(row, "size", 0) > 0
+        ]
+        if not items:
+            return None
+        treemap = Treemap(items)
+        return treemap
 
     def _row_widget(self, health_row):
         row = Adw.ActionRow()

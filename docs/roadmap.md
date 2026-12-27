@@ -892,8 +892,9 @@ column layout), N-5's read-only verbs, N-6 (storage-health Tools page),
 N-7 (install by drop, MIME and CLI) and the day-sized polish N-2…N-4
 have shipped — waves 1–4 and the between-waves polish are done — and
 N-8 (the post-removal report) and N-9 (Phase 4 system-scope leftovers)
-have shipped from the need-driven tail; N-11…N-12 wait for a concrete
-need. Every item keeps
+have shipped from the need-driven tail, as have N-10 (disabled Snap
+revisions) and N-11 (the disk-usage treemap); N-12 waits for a
+concrete need. Every item keeps
 the Phase 0 safety model (root helper, per-action polkit, plan binding,
 no root GUI; user-scope work in-process) and learns from BleachBit
 without copying GPL code.
@@ -1102,9 +1103,12 @@ throughout; no new install path bypasses review.
   shared parser lives in `appector/snap_revisions.py`, so the Tools
   page, the flow and the helper read one definition of "disabled"
   (roadmap §8 deferral lifted — upstream ships the command).
-* **N-11 Disk-usage visualization:** size bars/treemap per app using
-  an offscreen GSK render (the §13.11 screenshot probe proved the
-  technique); memorable answer to "what eats my 40 GB".
+* **N-11 Disk-usage visualization (shipped):** a squarified treemap
+  above the Biggest-applications rows — one rectangle per app, area
+  proportional to its measured bytes, drawn straight in
+  `do_snapshot` with Gsk nodes (the §13.11 screenshot probe proved
+  the technique), pure-geometry `layout()` kept unit-testable on its
+  own; the memorable answer to "what eats my 40 GB".
 * **N-12 Changelog pane per update:** `apt changelog` / Flatpak commit
   messages behind the "Update available" flag, turning it into a
   decision.

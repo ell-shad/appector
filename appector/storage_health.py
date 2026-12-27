@@ -47,6 +47,9 @@ class HealthRow:
     meta: str = ""
     action: str = ""
     target: object = None
+    # Measured bytes behind ``meta`` (0 when the source carries no
+    # number): the storage-health chart reads this, never the string.
+    size: int = 0
 
 
 @dataclass(frozen=True)
@@ -251,6 +254,7 @@ def _biggest_section(apps, limit):
             meta=format_bytes(size),
             action="details",
             target=app,
+            size=size,
         )
         for size, app in measured[:limit]
     )

@@ -41,6 +41,8 @@ class BiggestTests(unittest.TestCase):
         self.assertEqual(section.state, "ok")
         self.assertEqual([row.title for row in section.rows], ["Alpha", "Gamma"])
         self.assertEqual(section.rows[0].meta, storage_health.format_bytes(3000))
+        # N-11: the chart reads the number, not the formatted string.
+        self.assertEqual(section.rows[0].size, 3000)
         self.assertEqual(section.rows[0].action, "details")
         self.assertIs(section.rows[0].target, apps[0])
         self.assertIn("3 app(s)", section.summary)
