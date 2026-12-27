@@ -16,7 +16,7 @@ The default scenario is the storage-health Tools page (§14 N-6), with
 `storage_health.collect()` stubbed so the page renders every section
 state without scanning the machine. To screenshot another surface,
 swap the scenario after `MainWindow(app)` — the snapshot machinery
-below is generic (it is also the planned basis for N-11's treemap).
+below is generic (it was also the basis for N-11's treemap).
 
 Gotchas baked in from real use:
 * `Gtk.Widget.do_snapshot(window, snapshot)` is an unbound 2-arg call;
@@ -75,14 +75,17 @@ def _sections():
         title="ONLYOFFICE", detail="APT · onlyoffice-desktopeditors",
         meta="1.0 GB", action="details", target=_app(
             "ONLYOFFICE", "APT", "onlyoffice-desktopeditors"),
+        size=1_000_000_000,
     )
     left = storage_health.HealthRow(
         title="/home/user/.config/OldEditor", detail="config · 42 file(s)",
         meta="204.5 MB", action="leftovers", target="/x",
+        size=204_500_000,
     )
     flat = storage_health.HealthRow(
         title="org.gnome.Platform/x86_64/46", detail="Unused runtime",
         action="flatpak-unused", target="org.gnome.Platform/x86_64/46",
+        size=742_000_000,
     )
     snap = storage_health.HealthRow(
         title="core22", detail="Revision 99, 98 — disabled, kept for rollback",

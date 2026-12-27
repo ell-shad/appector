@@ -28,6 +28,7 @@ try:
     from gi.repository import Adw, GLib, Gtk
 
     from appector.ui.controllers import storage_health_page
+    from appector.ui.treemap import Treemap
     from appector.window import MainWindow
 
     GTK_AVAILABLE = Gtk.init_check()
@@ -253,6 +254,52 @@ class StorageHealthPageTests(unittest.TestCase):
         rendered = _rows(self.page.page)
         self.assertEqual(len(rendered), 1)
         self.assertFalse(rendered[0].get_activatable())
+
+    def test_a_block_with_measured_sizes_draws_the_size_treemap(self):
+        # Roadmap §14 N-11: the block whose rows carry bytes (Biggest
+        # applications) gets the chart above them; a block without
+        # numbers renders exactly as it did before.
+        sized = storage_health.HealthRow(
+            title="Firefox", detail="Flatpak · org.mozilla.firefox",
+            meta="3.0 GB", action="details", target=object(),
+            size=3_000_000_000,
+        )
+        unsized = storage_health.HealthRow(
+            title="core22", detail="Revision 99 — disabled", action="",
+        )
+        self.page.render(
+            [
+                self._section(
+                    "biggest", "ok", rows=[sized], summary="3.0 GB total",
+                    title="Biggest applications",
+                ),
+                self._section("snap-disabled", "ok", rows=[unsized]),
+            ]
+        )
+
+        charts = [
+            widget
+            for widget in _walk(self.page.page)
+            if isinstance(widget, Treemap)
+        ]
+        self.assertEqual(len(charts), 1)
+        self.assertEqual(charts[0].get_items(), (("Firefox", 3_000_000_000),))
+
+        # The charted block splits into header group → chart → rows
+        # group (PreferencesGroup's internal list box would otherwise
+        # put the rows first), and the rows themselves are untouched.
+        wrapper = charts[0].get_parent()
+        self.assertIsInstance(wrapper, Gtk.Box)
+        header = wrapper.get_first_child()
+        rows_group = charts[0].get_next_sibling()
+        self.assertIsInstance(header, Adw.PreferencesGroup)
+        self.assertEqual(header.get_title(), "Biggest applications")
+        self.assertIsInstance(rows_group, Adw.PreferencesGroup)
+        self.assertEqual(len(_rows(rows_group)), 1)
+        walked = list(_walk(self.page.page))
+        self.assertLess(
+            walked.index(charts[0]), walked.index(_rows(rows_group)[0])
+        )
 
     def test_a_failed_collect_renders_one_error_line(self):
         self.page._render_failed(RuntimeError("boom"))
