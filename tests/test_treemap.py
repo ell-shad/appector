@@ -30,10 +30,10 @@ except Exception:
 
 
 ITEMS = [
-    ("Firefox", 3_000_000_000),
-    ("LibreOffice", 1_200_000_000),
-    ("ONLYOFFICE", 900_000_000),
-    ("GIMP", 450_000_000),
+    ("Browser", 3_000_000_000),
+    ("Office", 1_200_000_000),
+    ("DocSuite", 900_000_000),
+    ("GraphicsEditor", 450_000_000),
     ("vim", 12_000_000),
 ]
 TOTAL = sum(size for _label, size in ITEMS)

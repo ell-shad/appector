@@ -267,10 +267,10 @@ FLATPAK_REF_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9._-]+)*$")
 # components. A request may legitimately name a branch-qualified ref, so the
 # helper keeps FLATPAK_REF_RE; stored inventory entries are app ids, so the
 # backup loader demands the dotted shape and refuses anything snap-shaped
-# ("firefox") or single-segment.
+# ("browser") or single-segment.
 FLATPAK_APP_ID_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+)+$")
 
-# A version-pinned APT install spec ("firefox=1:141.0-1") — accepted only
+# A version-pinned APT install spec ("browser=1:141.0-1") — accepted only
 # for the plan-bound ``apt-install`` restore action (roadmap §6.3). The
 # name half must already be a safe package id and the version half a
 # Debian version (epoch, tilde, plus), so a spec can never read as an

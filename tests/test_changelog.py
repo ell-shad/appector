@@ -149,18 +149,18 @@ class FlatpakFetchTests(unittest.TestCase):
         ), patch(
             "appector.changelog.subprocess.run",
             side_effect=[
-                _result(stdout="org.mozilla.firefox/x86_64/stable\n"),
-                _result(stdout="Subject: Ship Firefox 148\n"),
+                _result(stdout="org.example.browser/x86_64/stable\n"),
+                _result(stdout="Subject: Ship Browser 148\n"),
             ],
         ) as run:
             text = changelog.fetch(
                 "Flatpak",
-                "org.mozilla.firefox",
+                "org.example.browser",
                 scope="system",
                 remote="flathub",
             )
 
-        self.assertIn("Ship Firefox 148", text)
+        self.assertIn("Ship Browser 148", text)
         commands = [call.args[0] for call in run.call_args_list]
         # The id alone can name several branches: resolve it to the
         # installed ref first, then ask the remote for its log.
@@ -171,7 +171,7 @@ class FlatpakFetchTests(unittest.TestCase):
                 "info",
                 "--show-ref",
                 "--system",
-                "org.mozilla.firefox",
+                "org.example.browser",
             ],
         )
         self.assertEqual(
@@ -182,7 +182,7 @@ class FlatpakFetchTests(unittest.TestCase):
                 "--log",
                 "--system",
                 "flathub",
-                "org.mozilla.firefox/x86_64/stable",
+                "org.example.browser/x86_64/stable",
             ],
         )
 

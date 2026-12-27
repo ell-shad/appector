@@ -67,7 +67,7 @@ def build_install_dialog(
     # App ID entry
     dialog.id_entry = Gtk.Entry()
     dialog.id_entry.set_placeholder_text(
-        "org.gimp.GIMP or https://flathub.org/en/apps/org.gimp.GIMP"
+        "org.example.GraphicsEditor or https://flathub.org/en/apps/org.example.GraphicsEditor"
     )
     dialog.id_entry.set_hexpand(True)
 

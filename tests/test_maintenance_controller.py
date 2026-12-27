@@ -1203,20 +1203,20 @@ class AppLeftoverFlowTests(MainWindowHarness):
     def test_incremental_merge_keeps_same_key_rows_with_different_details(self):
         from appector.models import AppEntry
         first = AppEntry(
-            name="PlanMaker 2024",
+            name="Sheet 2024",
             manager="APT",
             source="APT / Debian",
-            package_id="softmaker-freeoffice-2024",
-            details="/usr/share/applications/planmaker-2024.desktop",
-            exec_name="planmaker24free",
+            package_id="office-suite-2024",
+            details="/usr/share/applications/sheet-2024.desktop",
+            exec_name="sheet24free",
         )
         second = AppEntry(
-            name="TextMaker 2024",
+            name="Doc 2024",
             manager="APT",
             source="APT / Debian",
-            package_id="softmaker-freeoffice-2024",
-            details="/usr/share/applications/textmaker-2024.desktop",
-            exec_name="textmaker24free",
+            package_id="office-suite-2024",
+            details="/usr/share/applications/doc-2024.desktop",
+            exec_name="doc24free",
         )
         with patch.object(self.window, "show_message"):
             self.window.populate_apps([first, second])
@@ -1242,20 +1242,20 @@ class AppLeftoverFlowTests(MainWindowHarness):
     def test_get_marked_entries_dedups_by_key_for_multi_launcher_packages(self):
         from appector.models import AppEntry
         first = AppEntry(
-            name="PlanMaker 2024",
+            name="Sheet 2024",
             manager="APT",
             source="APT / Debian",
-            package_id="softmaker-freeoffice-2024",
-            details="/usr/share/applications/planmaker-2024.desktop",
-            exec_name="planmaker24free",
+            package_id="office-suite-2024",
+            details="/usr/share/applications/sheet-2024.desktop",
+            exec_name="sheet24free",
         )
         second = AppEntry(
-            name="TextMaker 2024",
+            name="Doc 2024",
             manager="APT",
             source="APT / Debian",
-            package_id="softmaker-freeoffice-2024",
-            details="/usr/share/applications/textmaker-2024.desktop",
-            exec_name="textmaker24free",
+            package_id="office-suite-2024",
+            details="/usr/share/applications/doc-2024.desktop",
+            exec_name="doc24free",
         )
         with patch.object(self.window, "show_message"):
             self.window.populate_apps([first, second])
@@ -1265,7 +1265,7 @@ class AppLeftoverFlowTests(MainWindowHarness):
                 ),
                 "both rows must be present",
             )
-            self.window.marked_keys.add("APT::softmaker-freeoffice-2024")
+            self.window.marked_keys.add("APT::office-suite-2024")
             marked = self.window.marks.get_marked_entries()
             self.assertEqual(
                 len(marked), 1, "dedup by key for multi-launcher packages"
@@ -1274,20 +1274,20 @@ class AppLeftoverFlowTests(MainWindowHarness):
     def test_toggling_one_row_marks_the_shared_key(self):
         from appector.models import AppEntry
         first = AppEntry(
-            name="PlanMaker 2024",
+            name="Sheet 2024",
             manager="APT",
             source="APT / Debian",
-            package_id="softmaker-freeoffice-2024",
-            details="/usr/share/applications/planmaker-2024.desktop",
-            exec_name="planmaker24free",
+            package_id="office-suite-2024",
+            details="/usr/share/applications/sheet-2024.desktop",
+            exec_name="sheet24free",
         )
         second = AppEntry(
-            name="TextMaker 2024",
+            name="Doc 2024",
             manager="APT",
             source="APT / Debian",
-            package_id="softmaker-freeoffice-2024",
-            details="/usr/share/applications/textmaker-2024.desktop",
-            exec_name="textmaker24free",
+            package_id="office-suite-2024",
+            details="/usr/share/applications/doc-2024.desktop",
+            exec_name="doc24free",
         )
         with patch.object(self.window, "show_message"):
             self.window.populate_apps([first, second])
@@ -1302,7 +1302,7 @@ class AppLeftoverFlowTests(MainWindowHarness):
                 Mock(get_active=lambda: True), first
             )
             self.assertIn(
-                "APT::softmaker-freeoffice-2024", self.window.marked_keys
+                "APT::office-suite-2024", self.window.marked_keys
             )
             # Both rows show as marked (same key).
             for pos in range(self.window.list_store.get_n_items()):
@@ -1313,7 +1313,7 @@ class AppLeftoverFlowTests(MainWindowHarness):
                 Mock(get_active=lambda: False), second
             )
             self.assertNotIn(
-                "APT::softmaker-freeoffice-2024", self.window.marked_keys
+                "APT::office-suite-2024", self.window.marked_keys
             )
 
     def test_a_failed_folder_ends_the_flow_failed_for_review(self):
@@ -1550,7 +1550,7 @@ class SnapRevisionFlowTests(MainWindowHarness):
         self.assertFalse(self.window.coordinator.busy)
 
     def test_revisions_are_confirmed_and_removed(self):
-        listed = [("core22", "99"), ("core22", "101"), ("firefox", "7766")]
+        listed = [("core22", "99"), ("core22", "101"), ("browser", "7766")]
         with patch.object(
             maintenance.snap_revisions,
             "list_disabled",

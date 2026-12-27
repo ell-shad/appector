@@ -302,7 +302,7 @@ class ResidualValidationTests(unittest.TestCase):
     def test_flatpak_size_estimate_uses_the_installation_field(self):
         fake_app = type("A", (), {
             "manager": "Flatpak",
-            "package_id": "org.gimp.GIMP",
+            "package_id": "org.example.GraphicsEditor",
             "installation": "fedora",
             "details": "Installation: user",
         })()
@@ -318,7 +318,7 @@ class ResidualValidationTests(unittest.TestCase):
     def test_flatpak_size_estimate_falls_back_to_details(self):
         fake_app = type("A", (), {
             "manager": "Flatpak",
-            "package_id": "org.gimp.GIMP",
+            "package_id": "org.example.GraphicsEditor",
             "details": "Installation: user",
         })()
         with patch("appector.actions.subprocess.run") as run:
@@ -542,7 +542,7 @@ class MarkPersistenceTests(unittest.TestCase):
         from appector.window import MainWindow
 
         stub = SimpleNamespace()
-        stub.marked_keys = {"APT::vim", "Snap::firefox"}
+        stub.marked_keys = {"APT::vim", "Snap::browser"}
         # A-01: persistence moved to its controller; the stub plays the
         # controller's window, so window-owned state reads still work.
         marks = MarksController(stub)
@@ -566,7 +566,7 @@ class MarkPersistenceTests(unittest.TestCase):
                 stub = self._stub()
                 stub.save_marked_keys()
                 keys = stub.load_marked_keys()
-                self.assertEqual(keys, {"APT::vim", "Snap::firefox"})
+                self.assertEqual(keys, {"APT::vim", "Snap::browser"})
                 mark_file = self._mark_file()
                 self.assertEqual(
                     stat.S_IMODE(mark_file.stat().st_mode),

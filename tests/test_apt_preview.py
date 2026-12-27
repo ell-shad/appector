@@ -33,7 +33,7 @@ def _apt(name, package_id=None, version="1.0"):
 class NoAptAppsTests(unittest.TestCase):
     def test_a_batch_without_apt_is_passed_through_untouched(self):
         snap = AppEntry(
-            name="Firefox", manager="Snap", source="Snap Store", package_id="firefox"
+            name="Browser", manager="Snap", source="Snap Store", package_id="browser"
         )
 
         with patch("appector.actions.simulate_apt_remove_multiple") as simulate:

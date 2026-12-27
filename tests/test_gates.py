@@ -544,12 +544,12 @@ class FlatpakInstallCommandTests(unittest.TestCase):
     def test_app_id_install_uses_explicit_remote_and_terminator(self):
         with patch("appector.actions.shutil.which", return_value="/usr/bin/flatpak"):
             cmd, error = actions._flatpak_install_command(
-                "org.gimp.GIMP", True, remote="flathub"
+                "org.example.GraphicsEditor", True, remote="flathub"
             )
         self.assertIsNone(error)
         self.assertIn("flathub", cmd)
         self.assertIn("--", cmd)
-        self.assertEqual(cmd[-1], "org.gimp.GIMP")
+        self.assertEqual(cmd[-1], "org.example.GraphicsEditor")
 
     def test_relative_file_target_becomes_absolute(self):
         """S3: local file targets reach flatpak as absolute paths."""

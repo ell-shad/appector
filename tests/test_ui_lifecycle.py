@@ -82,17 +82,17 @@ def _sample_apps():
     """Three removable apps, one per manager the window treats differently."""
     return [
         AppEntry(
-            name="Gimp",
+            name="GraphicsEditor",
             manager="Flatpak",
             source="Flathub",
-            package_id="org.gimp.GIMP",
+            package_id="org.example.GraphicsEditor",
             version="2.10.36",
         ),
         AppEntry(
-            name="Firefox",
+            name="Browser",
             manager="Snap",
             source="Snap Store",
-            package_id="firefox",
+            package_id="browser",
             version="121.0",
         ),
         AppEntry(
@@ -748,7 +748,7 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             self.assertEqual(flow.plans["title"], "Remove 2 marked apps?")
             self.assertEqual(
                 sorted(flow.plans["selected"]),
-                ["Firefox (Snap)", "Gimp (Flatpak)"],
+                ["Browser (Snap)", "GraphicsEditor (Flatpak)"],
             )
             self.assertEqual(flow.plans["confirm_label"], "Remove")
             self.assertTrue(flow.plans["destructive"])
@@ -758,7 +758,7 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
                 sorted(
                     name for name, _risk, _reason in flow.plans["risk_rows"]
                 ),
-                ["Firefox", "Gimp"],
+                ["Browser", "GraphicsEditor"],
             )
 
             dialog = flow.confirm_dialogs[0]
@@ -805,14 +805,14 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
         self.assertEqual("Cancelled.", CANCELLED_MESSAGE)
 
         apps = [
-            *_sample_apps()[:2],  # Gimp (Flatpak), Firefox (Snap)
+            *_sample_apps()[:2],  # GraphicsEditor (Flatpak), Browser (Snap)
             AppEntry(
-                name="Krita",
+                name="Sketcher",
                 manager="Manual",
                 source="manual",
-                package_id="manual:krita",
+                package_id="manual:sketcher",
                 version="5.2.2",
-                removal_paths=["/opt/krita"],
+                removal_paths=["/opt/sketcher"],
             ),
         ]
         by_id = {app.package_id: app for app in apps}
@@ -820,9 +820,9 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
         self.assertEqual(len(self.window.marked_keys), 3)
 
         results = [
-            (by_id["firefox"], True, "Removed snap firefox"),
-            (by_id["org.gimp.GIMP"], False, "removal failed: permission denied"),
-            (by_id["manual:krita"], False, "Cancelled."),
+            (by_id["browser"], True, "Removed snap browser"),
+            (by_id["org.example.GraphicsEditor"], False, "removal failed: permission denied"),
+            (by_id["manual:sketcher"], False, "Cancelled."),
         ]
         summary = "Stopped: 1 removed, 1 failed, 1 cancelled."
 
@@ -841,13 +841,13 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             self.assertEqual(len(flow.confirm_dialogs), 1, "no preview")
             self.assertEqual(flow.plans["title"], "Remove 3 marked apps?")
             self.assertEqual(len(flow.plans["selected"]), 3)
-            self.assertEqual(flow.plans["files_to_delete"], ["/opt/krita"])
+            self.assertEqual(flow.plans["files_to_delete"], ["/opt/sketcher"])
             self.assertIsNone(flow.plans["also_removed"])
             self.assertEqual(
                 sorted(
                     name for name, _risk, _reason in flow.plans["risk_rows"]
                 ),
-                ["Firefox", "Gimp", "Krita"],
+                ["Browser", "GraphicsEditor", "Sketcher"],
             )
 
             flow.confirm_dialogs[0]._on_confirm_clicked(
@@ -873,8 +873,8 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             self.assertEqual(
                 self.window.marked_keys,
                 {
-                    app_key(by_id["org.gimp.GIMP"]),
-                    app_key(by_id["manual:krita"]),
+                    app_key(by_id["org.example.GraphicsEditor"]),
+                    app_key(by_id["manual:sketcher"]),
                 },
             )
             self.assertEqual(
@@ -883,9 +883,9 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             )
 
             report = self._report(progress)
-            self.assertIn("[OK] Firefox: Removed snap firefox", report)
-            self.assertIn("[FAIL] Gimp: removal failed: permission denied", report)
-            self.assertIn("[FAIL] Krita: Cancelled.", report)
+            self.assertIn("[OK] Browser: Removed snap browser", report)
+            self.assertIn("[FAIL] GraphicsEditor: removal failed: permission denied", report)
+            self.assertIn("[FAIL] Sketcher: Cancelled.", report)
             self.assertIn(summary, report)
 
             self.assertEqual(flow.requests[-1], "scan")
@@ -897,17 +897,17 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
     def test_an_all_failed_batch_keeps_every_item_marked_and_says_failed(self):
         apps = [
             AppEntry(
-                name="Firefox",
+                name="Browser",
                 manager="Snap",
                 source="Snap Store",
-                package_id="firefox",
+                package_id="browser",
                 version="121.0",
             ),
             AppEntry(
-                name="Gimp",
+                name="GraphicsEditor",
                 manager="Flatpak",
                 source="Flathub",
-                package_id="org.gimp.GIMP",
+                package_id="org.example.GraphicsEditor",
                 version="2.10.36",
             ),
         ]
@@ -915,8 +915,8 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
         self._select_and_mark(apps)
 
         results = [
-            (by_id["firefox"], False, "snapd is not running"),
-            (by_id["org.gimp.GIMP"], False, "flatpak exited 1"),
+            (by_id["browser"], False, "snapd is not running"),
+            (by_id["org.example.GraphicsEditor"], False, "flatpak exited 1"),
         ]
         summary = "Both removals failed."
         execution = Mock(return_value=(results, summary))
@@ -952,8 +952,8 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             )
 
             report = self._report(progress)
-            self.assertIn("[FAIL] Firefox: snapd is not running", report)
-            self.assertIn("[FAIL] Gimp: flatpak exited 1", report)
+            self.assertIn("[FAIL] Browser: snapd is not running", report)
+            self.assertIn("[FAIL] GraphicsEditor: flatpak exited 1", report)
             self.assertIn(summary, report)
 
             self.assertEqual(flow.requests[-1], "scan")
@@ -1260,14 +1260,14 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             package_id="vim",
             version="2:9.1.0",
         )
-        firefox = AppEntry(
-            name="Firefox",
+        browser = AppEntry(
+            name="Browser",
             manager="Snap",
             source="Snap Store",
-            package_id="firefox",
+            package_id="browser",
             version="121.0",
         )
-        self._select_and_mark([vim, firefox])
+        self._select_and_mark([vim, browser])
 
         reason = "Simulation would remove critical packages."
         apt_preview = {
@@ -1281,7 +1281,7 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             "plan": None,
         }
         prepare = Mock(return_value=apt_preview)
-        execution = Mock(return_value=([(firefox, True, "removed")], "Removed 1 app."))
+        execution = Mock(return_value=([(browser, True, "removed")], "Removed 1 app."))
 
         with self._removal_workflow(execution, prepare=prepare) as flow:
             self.window.on_remove_marked_clicked()
@@ -1291,14 +1291,14 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             self.assertEqual(prepare.call_count, 1)
             self.assertEqual(
                 [app.package_id for app in prepare.call_args.args[0]],
-                ["vim", "firefox"],
+                ["vim", "browser"],
             )
 
             self.assertTrue(
                 _wait_until(lambda: len(flow.confirm_dialogs) == 1),
                 "dropping the APT item also dropped the Snap one",
             )
-            self.assertEqual(flow.plans["selected"], ["Firefox (Snap)"])
+            self.assertEqual(flow.plans["selected"], ["Browser (Snap)"])
             self.assertIsNone(
                 flow.plans["also_removed"],
                 "a blocked APT batch must not contribute a cascade",
@@ -1318,7 +1318,7 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
 
             self.assertEqual(
                 [app.package_id for app in execution.call_args.args[0]],
-                ["firefox"],
+                ["browser"],
             )
             self.assertTrue(
                 _wait_until(lambda: self.window.marked_keys == {app_key(vim)})
@@ -1613,7 +1613,7 @@ class UpdateResultsDialogTests(_MainWindowHarness, unittest.TestCase):
         # for managers that have a changelog to open (Snap: none).
         message = {
             "updates": [
-                {"manager": "APT", "id": "firefox",
+                {"manager": "APT", "id": "browser",
                  "detail": "1.0 → 2.0", "scope": None},
                 {"manager": "Flatpak", "id": "org.foo.Bar",
                  "detail": "1.0 → 2.0", "scope": "system",
@@ -1653,7 +1653,7 @@ class UpdateResultsDialogTests(_MainWindowHarness, unittest.TestCase):
         # Flatpak scope/origin/ref fields (None for APT).
         self.assertEqual(show.call_count, 2)
         self.assertEqual(
-            first.args, (doors[0], "APT", "firefox", None, None, None)
+            first.args, (doors[0], "APT", "browser", None, None, None)
         )
         self.assertEqual(
             second.args,
@@ -3355,7 +3355,7 @@ class DiffByKeyRebuildTests(_MainWindowHarness, unittest.TestCase):
             package_id="nano",
             version="7.2",
         )
-        removed = apps[1]  # Firefox leaves the store
+        removed = apps[1]  # Browser leaves the store
 
         with patch(
             "appector.ui.controllers.scanning.AppItem", wraps=AppItem
@@ -3710,8 +3710,8 @@ class FlowGateAndContextMenuTests(_MainWindowHarness, unittest.TestCase):
         menu_controller = self.window.context_menu
         item = AppItem(
             AppEntry(
-                name="Firefox", manager="APT", source="stable",
-                package_id="firefox",
+                name="Browser", manager="APT", source="stable",
+                package_id="browser",
             )
         )
         self.window.context_item = item
@@ -3745,8 +3745,8 @@ class FlowGateAndContextMenuTests(_MainWindowHarness, unittest.TestCase):
         menu_controller = self.window.context_menu
         item = AppItem(
             AppEntry(
-                name="Firefox", manager="APT", source="stable",
-                package_id="firefox",
+                name="Browser", manager="APT", source="stable",
+                package_id="browser",
             )
         )
         item.has_update = True
@@ -3760,7 +3760,7 @@ class FlowGateAndContextMenuTests(_MainWindowHarness, unittest.TestCase):
         # The pane gets the flag's routing data: manager, id, and the
         # Flatpak scope/origin fields (empty for APT).
         show.assert_called_once_with(
-            self.window, "APT", "firefox", "", "stable"
+            self.window, "APT", "browser", "", "stable"
         )
 
     def test_show_message_is_an_adw_alert(self):

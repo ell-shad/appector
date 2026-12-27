@@ -93,7 +93,7 @@ the privileged helper, even though it never does:
 2. every `apps[]` entry is re-validated field by field, and each
    `manager`/`package_id` pair must satisfy the *same* regexes the helper
    enforces (`SAFE_PACKAGE_ID_RE`, the snap/flatpak rules) — a package id
-   such as `firefox; rm -rf /` or one containing a newline refuses the
+   such as `browser; rm -rf /` or one containing a newline refuses the
    whole file;
 3. the manifest contains no secrets (Appector keeps none), no binaries and no
    credentials — only inventory rows, preferences the user chose, and

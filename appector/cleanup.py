@@ -11,7 +11,7 @@ the root is opened once with ``O_DIRECTORY|O_NOFOLLOW`` and pinned by
 its ``(st_dev, st_ino)``, every descent re-opens a child and compares
 the descriptor's identity with the ``lstat`` taken a moment earlier, and
 unlinks happen relative to the verified parent descriptor. This is the
-shape the BleachBit advisories (GHSA-hgg9, GHSA-vcjw, GHSA-xmf4) call
+shape the upstream advisories (GHSA-hgg9, GHSA-vcjw, GHSA-xmf4) call
 for: identity is checked at the only two moments that matter, and no
 path string is ever re-resolved after the walk begins.
 

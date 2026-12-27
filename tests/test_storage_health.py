@@ -57,23 +57,23 @@ class BiggestTests(unittest.TestCase):
         self.assertEqual(section.state, "unavailable")
 
     def test_the_apt_sizes_come_from_one_dpkg_query(self):
-        apps = [_app("Firefox", package_id="firefox"), _app("Foo", package_id="libfoo")]
+        apps = [_app("Browser", package_id="browser"), _app("Foo", package_id="libfoo")]
         run = patch(
             "appector.storage_health.subprocess.run",
             return_value=SimpleNamespace(
                 returncode=0,
-                stdout="firefox\t1024\nlibfoo\t2048\n",
+                stdout="browser\t1024\nlibfoo\t2048\n",
                 stderr="",
             ),
         )
         with run as subprocess_run:
             sizes = storage_health.measure_sizes(apps)
 
-        self.assertEqual(sizes["APT::firefox"], 1024 * 1024)
+        self.assertEqual(sizes["APT::browser"], 1024 * 1024)
         self.assertEqual(sizes["APT::libfoo"], 2048 * 1024)
         command = subprocess_run.call_args.args[0]
         self.assertEqual(command[:3], ["dpkg-query", "-W", "-f=${binary:Package}\t${Installed-Size}\n"])
-        self.assertIn("firefox", command)
+        self.assertIn("browser", command)
         self.assertIn("libfoo", command)
         self.assertEqual(subprocess_run.call_args.kwargs["env"]["LC_ALL"], "C")
 
@@ -273,14 +273,14 @@ class SnapSectionTests(unittest.TestCase):
 
 class DuplicatesTests(unittest.TestCase):
     def test_groups_merge_both_sides_of_the_collision(self):
-        first = _app("Firefox", package_id="firefox")
+        first = _app("Browser", package_id="browser")
         first.is_duplicate = True
-        first.duplicate_with = ["Flatpak::org.mozilla.firefox"]
+        first.duplicate_with = ["Flatpak::org.example.browser"]
         second = _app(
-            "Firefox", manager="Flatpak", package_id="org.mozilla.firefox"
+            "Browser", manager="Flatpak", package_id="org.example.browser"
         )
         second.is_duplicate = True
-        second.duplicate_with = ["APT::firefox"]
+        second.duplicate_with = ["APT::browser"]
 
         section = storage_health._duplicates_section(
             [first, second], limit=5
@@ -290,8 +290,8 @@ class DuplicatesTests(unittest.TestCase):
         self.assertEqual(len(section.rows), 1)  # both sides, one group
         self.assertEqual(section.rows[0].meta, "2 installs")
         detail = section.rows[0].detail
-        self.assertIn("APT::firefox", detail)
-        self.assertIn("Flatpak::org.mozilla.firefox", detail)
+        self.assertIn("APT::browser", detail)
+        self.assertIn("Flatpak::org.example.browser", detail)
         self.assertEqual(section.rows[0].action, "duplicates")
 
     def test_no_duplicates_is_empty(self):

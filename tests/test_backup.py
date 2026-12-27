@@ -2,7 +2,7 @@
 
 Covers the roadmap's test list that does not need a display: round-trip
 (build → write → load → classify), malformed schema, hostile entries
-(``firefox; rm -rf``, a newline in a package id, a manager/id-shape
+(``browser; rm -rf``, a newline in a package id, a manager/id-shape
 mismatch), version drift, duplicate collapse, and classification against
 faked scan results.
 
@@ -47,12 +47,12 @@ NOW = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)
 def _app(**overrides):
     values = {
         "manager": "APT",
-        "package_id": "firefox",
-        "name": "Firefox",
+        "package_id": "browser",
+        "name": "Browser",
         "version": "1:141.0-1",
         "source": "ubuntu-noble",
         "installation": "",
-        "exec_name": "firefox",
+        "exec_name": "browser",
         "is_gui_app": True,
         "category": "Internet",
         "installed_at": "2026-11-02",
@@ -66,7 +66,7 @@ def _payload(**overrides):
     payload = build_backup(
         [_app()],
         settings_values={"auto_check_app_updates": True},
-        marks=["APT::firefox"],
+        marks=["APT::browser"],
         now=NOW,
     )
     payload.update(overrides)
@@ -90,7 +90,7 @@ class BuildTests(BackupTestCase):
         payload = build_backup(
             [_app()],
             settings_values=settings.DEFAULTS,
-            marks=["APT::firefox"],
+            marks=["APT::browser"],
             now=NOW,
         )
 
@@ -101,8 +101,8 @@ class BuildTests(BackupTestCase):
         self.assertEqual(
             set(payload["host"]), {"os_release_id", "arch"}
         )
-        self.assertEqual(payload["marks"], ["APT::firefox"])
-        self.assertEqual(payload["apps"][0]["package_id"], "firefox")
+        self.assertEqual(payload["marks"], ["APT::browser"])
+        self.assertEqual(payload["apps"][0]["package_id"], "browser")
         self.assertEqual(
             set(payload["apps"][0]),
             {field for field, _ in backup.APP_FIELDS},
@@ -216,7 +216,7 @@ class WriteReadTests(BackupTestCase):
             decoded = json.loads(handle.read().decode("utf-8"))
 
         self.assertEqual(decoded["kind"], BACKUP_KIND)
-        self.assertEqual(load_backup(path)["apps"][0]["package_id"], "firefox")
+        self.assertEqual(load_backup(path)["apps"][0]["package_id"], "browser")
 
     def test_an_oversized_file_is_refused_before_it_is_parsed(self):
         path = self.root / "huge.json"
@@ -255,21 +255,21 @@ class HostileInputTests(BackupTestCase):
         entry = {field: "" for field, _ in backup.APP_FIELDS}
         entry.update(
             manager="APT",
-            package_id="firefox",
-            name="Firefox",
+            package_id="browser",
+            name="Browser",
             is_gui_app=True,
         )
         entry.update(overrides)
         return entry
 
     def test_a_shell_metacharacter_package_id_is_refused(self):
-        payload = _payload(apps=[self._entry(package_id="firefox; rm -rf /")])
+        payload = _payload(apps=[self._entry(package_id="browser; rm -rf /")])
 
         with self.assertRaisesRegex(BackupError, "unusable package id"):
             validate_backup(payload)
 
     def test_a_newline_in_a_package_id_is_refused(self):
-        payload = _payload(apps=[self._entry(package_id="firefox\ncurl evil")])
+        payload = _payload(apps=[self._entry(package_id="browser\ncurl evil")])
 
         with self.assertRaises(BackupError):
             validate_backup(payload)
@@ -304,10 +304,10 @@ class HostileInputTests(BackupTestCase):
 
     def test_marks_must_be_a_list_of_strings(self):
         with self.assertRaisesRegex(BackupError, "marks"):
-            validate_backup(_payload(marks=["APT::firefox", 42]))
+            validate_backup(_payload(marks=["APT::browser", 42]))
 
         with self.assertRaisesRegex(BackupError, "marks"):
-            validate_backup(_payload(marks={"APT::firefox": True}))
+            validate_backup(_payload(marks={"APT::browser": True}))
 
     def test_the_settings_block_must_be_an_object(self):
         with self.assertRaisesRegex(BackupError, "settings"):
@@ -341,7 +341,7 @@ class SchemaGateTests(BackupTestCase):
 
         self.assertNotIn("future_field", loaded)
         self.assertNotIn("future_column", loaded["apps"][0])
-        self.assertEqual(loaded["apps"][0]["package_id"], "firefox")
+        self.assertEqual(loaded["apps"][0]["package_id"], "browser")
 
     def test_duplicate_rows_collapse_to_the_first(self):
         payload = _payload(
@@ -352,7 +352,7 @@ class SchemaGateTests(BackupTestCase):
         )
         for entry in payload["apps"]:
             entry.update(
-                manager="APT", package_id="firefox", is_gui_app=True
+                manager="APT", package_id="browser", is_gui_app=True
             )
         payload["apps"][0]["name"] = "First"
         payload["apps"][1]["name"] = "Second"
@@ -376,24 +376,24 @@ class SchemaGateTests(BackupTestCase):
 class ClassificationTests(BackupTestCase):
     def test_installed_missing_and_unavailable_are_separated(self):
         entries = [
-            {"manager": "APT", "package_id": "firefox", "name": "Firefox"},
-            {"manager": "APT", "package_id": "gimp", "name": "GIMP"},
-            {"manager": "Snap", "package_id": "spotify", "name": "Spotify"},
+            {"manager": "APT", "package_id": "browser", "name": "Browser"},
+            {"manager": "APT", "package_id": "graphicseditor", "name": "GraphicsEditor"},
+            {"manager": "Snap", "package_id": "musicplayer", "name": "MusicPlayer"},
         ]
-        live = [_app(package_id="firefox")]
+        live = [_app(package_id="browser")]
 
         buckets = classify_against_live(
             entries, live, source_status=[("Snap", "tool-missing", "snap is not installed.")]
         )
 
         self.assertEqual(
-            [entry["package_id"] for entry in buckets["installed"]], ["firefox"]
+            [entry["package_id"] for entry in buckets["installed"]], ["browser"]
         )
         self.assertEqual(
-            [entry["package_id"] for entry in buckets["missing"]], ["gimp"]
+            [entry["package_id"] for entry in buckets["missing"]], ["graphicseditor"]
         )
         self.assertEqual(
-            [entry["package_id"] for entry in buckets["unavailable"]], ["spotify"]
+            [entry["package_id"] for entry in buckets["unavailable"]], ["musicplayer"]
         )
         self.assertIn("not available", buckets["unavailable"][0]["reason"])
 
@@ -605,7 +605,7 @@ class BackupWiringTests(unittest.TestCase):
     def test_creating_a_backup_writes_it_and_records_the_time(self):
         target = Path(self.state_home) / "backups" / "appector-backup.json"
         self.window.current_apps = [_app()]
-        self.window.marked_keys = {"APT::firefox"}
+        self.window.marked_keys = {"APT::browser"}
         self.window.show_toast = Mock()
 
         with patch(
@@ -616,8 +616,8 @@ class BackupWiringTests(unittest.TestCase):
 
         self.assertTrue(target.is_file())
         written = load_backup(target)
-        self.assertEqual(written["apps"][0]["package_id"], "firefox")
-        self.assertEqual(written["marks"], ["APT::firefox"])
+        self.assertEqual(written["apps"][0]["package_id"], "browser")
+        self.assertEqual(written["marks"], ["APT::browser"])
         self.assertGreater(settings.current()["last_backup"], 0)
         self.window.show_toast.assert_called_once()
 
@@ -703,18 +703,18 @@ class BackupWiringTests(unittest.TestCase):
             "appector_version": "0.4.2",
             "host": {"os_release_id": "ubuntu", "arch": "amd64"},
             "settings": {"auto_check_app_updates": True},
-            "marks": ["APT::gimp"],
+            "marks": ["APT::graphicseditor"],
             "apps": [],
             "appimage_launchers": [],
         }
         buckets = {
             "installed": [
-                {"manager": "APT", "package_id": "firefox", "name": "Firefox"}
+                {"manager": "APT", "package_id": "browser", "name": "Browser"}
             ],
             "missing": [
-                {"manager": "APT", "package_id": "gimp", "name": "GIMP",
+                {"manager": "APT", "package_id": "graphicseditor", "name": "GraphicsEditor",
                  "version": "2.10"},
-                {"manager": "Snap", "package_id": "spotify", "name": "Spotify",
+                {"manager": "Snap", "package_id": "musicplayer", "name": "MusicPlayer",
                  "version": ""},
             ],
             "unavailable": [
@@ -761,7 +761,7 @@ class BackupWiringTests(unittest.TestCase):
         start.assert_called_once()
         selected, selected_backup, selected_path = start.call_args.args
         self.assertEqual(
-            [entry["package_id"] for entry in selected], ["gimp", "spotify"]
+            [entry["package_id"] for entry in selected], ["graphicseditor", "musicplayer"]
         )
         self.assertIs(selected_backup, backup_data)
         self.assertEqual(selected_path, "/tmp/b.json")
@@ -771,8 +771,8 @@ class BackupWiringTests(unittest.TestCase):
                        "marks": [], "appimage_launchers": []}
         buckets = {
             "installed": [],
-            "missing": [{"manager": "APT", "package_id": "gimp",
-                         "name": "GIMP", "version": ""}],
+            "missing": [{"manager": "APT", "package_id": "graphicseditor",
+                         "name": "GraphicsEditor", "version": ""}],
             "unavailable": [],
         }
 

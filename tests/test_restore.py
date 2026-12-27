@@ -18,7 +18,7 @@ from appector import helper, helper_client, restore
 from appector.backup import appimage_sources, classify_against_live
 from appector.plans import Plan
 
-APT_SPEC = "firefox=1:141.0-1"
+APT_SPEC = "browser=1:141.0-1"
 
 
 def _nonce():
@@ -89,12 +89,12 @@ class HelperValidationTests(unittest.TestCase):
 
     def test_a_hostile_name_is_refused_even_pinned(self):
         for hostile in (
-            "firefox; rm -rf /",
-            "firefox\ncurl evil",
+            "browser; rm -rf /",
+            "browser\ncurl evil",
             "-oAPT::Get::Assume-Yes=true",
             "$(reboot)=1.0",
-            "firefox=$(id)=1.0",
-            "firefox=1.0;id",
+            "browser=$(id)=1.0",
+            "browser=1.0;id",
         ):
             with self.subTest(package=hostile):
                 request = _plan_request("apt-install", [hostile])

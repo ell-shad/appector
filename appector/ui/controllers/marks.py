@@ -87,7 +87,7 @@ class MarksController:
         """Marked apps, one row per removal unit.
 
         APT/Flatpak/Snap rows share a key by design when one package
-        carries several launchers (FreeOffice): marking any of them
+        carries several launchers (an office suite): marking any of them
         marks the package, so the batch must plan and run the removal
         once instead of three times.
         """

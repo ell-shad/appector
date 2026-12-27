@@ -172,7 +172,7 @@ class ScanningController:
 
         if incremental:
             # Key alone is not identity here: one package can carry several
-            # launcher rows (FreeOffice), and the merge must keep each of
+            # launcher rows (an office suite), and the merge must keep each of
             # them instead of collapsing to the first. Identity is the tuple
             # (key, details, exec_name) — the same key but different rows
             # (e.g. different desktop files) are distinct.

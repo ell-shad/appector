@@ -75,7 +75,7 @@ class FlatpakRemoteUpdateTests(unittest.TestCase):
             ("remotes", "--user"): _result(stdout="flathub\nflatpark\n"),
             ("remote-ls", "--user", "flathub"): _result(
                 stdout=(
-                    "org.mozilla.firefox\t128.0\tstable\tflathub\n"
+                    "org.example.browser\t128.0\tstable\tflathub\n"
                 )
             ),
             ("remote-ls", "--user", "flatpark"): _result(
@@ -97,7 +97,7 @@ class FlatpakRemoteUpdateTests(unittest.TestCase):
                 {
                     "manager": "Flatpak",
                     "scope": "user",
-                    "id": "org.mozilla.firefox",
+                    "id": "org.example.browser",
                     "detail": "128.0 · stable · flathub",
                     # N-12: the origin and the exact ref travel for the
                     # changelog pane (this mock answered with the four
@@ -174,13 +174,13 @@ class FlatpakRemoteUpdateTests(unittest.TestCase):
             ("remotes", "--user"): _result(stdout="flathub\nflatpark\n"),
             ("remotes", "--system"): _result(stdout="friendlyhub\n"),
             ("remote-ls", "--user", "flathub"): _result(
-                stdout="org.mozilla.firefox\t128.0\tstable\tflathub\n"
+                stdout="org.example.browser\t128.0\tstable\tflathub\n"
             ),
             ("remote-ls", "--user", "flatpark"): _result(
-                stdout="org.gimp.GIMP\t2.10.38\tstable\tflatpark\n"
+                stdout="org.example.GraphicsEditor\t2.10.38\tstable\tflatpark\n"
             ),
             ("remote-ls", "--system", "friendlyhub"): _result(
-                stdout="org.gnome.Calculator\t46.0\tstable\tfriendlyhub\n"
+                stdout="org.example.Calculator\t46.0\tstable\tfriendlyhub\n"
             ),
         }
 
@@ -195,9 +195,9 @@ class FlatpakRemoteUpdateTests(unittest.TestCase):
                 if u["manager"] == "Flatpak"
             ),
             [
-                ("system", "org.gnome.Calculator", "46.0 · stable · friendlyhub"),
-                ("user", "org.gimp.GIMP", "2.10.38 · stable · flatpark"),
-                ("user", "org.mozilla.firefox", "128.0 · stable · flathub"),
+                ("system", "org.example.Calculator", "46.0 · stable · friendlyhub"),
+                ("user", "org.example.GraphicsEditor", "2.10.38 · stable · flatpark"),
+                ("user", "org.example.browser", "128.0 · stable · flathub"),
             ],
         )
         self.assertIn(("Flatpak (user)", 2), result["checks"])
@@ -221,7 +221,7 @@ class FlatpakRemoteUpdateTests(unittest.TestCase):
             ("list", "--user"): _result(stdout="flathub\nflatpark\n"),
             ("remotes", "--user"): _result(stdout="flathub\nflatpark\n"),
             ("remote-ls", "--user", "flathub"): _result(
-                stdout="org.mozilla.firefox\t128.0\tstable\tflathub\n"
+                stdout="org.example.browser\t128.0\tstable\tflathub\n"
             ),
             ("remote-ls", "--user", "flatpark"): subprocess.TimeoutExpired(
                 cmd=["flatpak", "remote-ls"], timeout=120
@@ -299,7 +299,7 @@ class FlatpakRemoteUpdateTests(unittest.TestCase):
             ("remote-ls", "--user", "flathub"): _result(
                 stdout=(
                     "application\tversion\tbranch\torigin\n"
-                    "org.mozilla.firefox\t128.0\tstable\tflathub\n"
+                    "org.example.browser\t128.0\tstable\tflathub\n"
                 )
             ),
         }
@@ -309,7 +309,7 @@ class FlatpakRemoteUpdateTests(unittest.TestCase):
         self.assertTrue(success)
         self.assertEqual(
             [u["id"] for u in result["updates"]],
-            ["org.mozilla.firefox"],
+            ["org.example.browser"],
         )
         self.assertIn(("Flatpak (user)", 1), result["checks"])
 
@@ -320,7 +320,7 @@ class FlatpakRemoteUpdateTests(unittest.TestCase):
             ),
             ("remotes", "--user"): _result(stdout="flathub\n"),
             ("remote-ls", "--user", "flathub"): _result(
-                stdout="org.mozilla.firefox\t128.0\tstable\tflathub\n"
+                stdout="org.example.browser\t128.0\tstable\tflathub\n"
             ),
         }
 

@@ -41,12 +41,12 @@ except Exception:
 def _app():
     return SimpleNamespace(
         manager="APT",
-        package_id="firefox",
-        name="Firefox",
+        package_id="browser",
+        name="Browser",
         version="1:141.0-1",
         source="ubuntu-noble",
         installation="",
-        exec_name="firefox",
+        exec_name="browser",
         is_gui_app=True,
         category="Internet",
         installed_at="2026-11-02",

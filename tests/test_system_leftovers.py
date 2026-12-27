@@ -28,12 +28,12 @@ class CandidatePathTests(unittest.TestCase):
 
     def test_catalogue_shapes_are_accepted(self):
         accepted = [
-            "/var/lib/flatpak/app/org.mozilla.firefox",
-            "/var/snap/firefox",
-            "/home/u/.config/firefox",
-            "/home/u/.cache/firefox",
-            "/home/u/snap/firefox",
-            "/home/u/.var/app/org.mozilla.firefox",
+            "/var/lib/flatpak/app/org.example.browser",
+            "/var/snap/browser",
+            "/home/u/.config/browser",
+            "/home/u/.cache/browser",
+            "/home/u/snap/browser",
+            "/home/u/.var/app/org.example.browser",
             "/home/u/.local/share/flatpak",
         ]
         for path in accepted:
@@ -45,13 +45,13 @@ class CandidatePathTests(unittest.TestCase):
             "/etc/passwd",
             "/var/lib/flatpak",
             "/var/lib/flatpak/app/a/b",  # deeper than one child
-            "/var/snap/firefox/current",  # depth
+            "/var/snap/browser/current",  # depth
             "/home/u/.config/../x",  # traversal
-            "/home/u/.config/firefox/sub",  # depth inside a home
+            "/home/u/.config/browser/sub",  # depth inside a home
             "/home/u/.local/x",  # only the two known deep parents
-            "/root/.config/firefox",  # not /home
-            "home/u/.config/firefox",  # relative
-            "/home/u/.config/firefox/",  # not normalised
+            "/root/.config/browser",  # not /home
+            "home/u/.config/browser",  # relative
+            "/home/u/.config/browser/",  # not normalised
             "",
             None,
         ]
@@ -155,12 +155,12 @@ class ScanTests(unittest.TestCase):
         return path
 
     def test_uninstalled_app_folders_outside_homes_are_measured(self):
-        self.flatpak_ids.return_value = {"org.mozilla.firefox"}
-        self.snap_names.return_value = {"firefox"}
+        self.flatpak_ids.return_value = {"org.example.browser"}
+        self.snap_names.return_value = {"browser"}
         self._folder(self.flatpak_root, "org.gone.App", files=2)
-        self._folder(self.flatpak_root, "org.mozilla.firefox")  # installed
+        self._folder(self.flatpak_root, "org.example.browser")  # installed
         self._folder(self.snap_root, "gone-snap", files=3)
-        self._folder(self.snap_root, "firefox")  # installed
+        self._folder(self.snap_root, "browser")  # installed
 
         leftovers, warnings = system_leftovers.scan()
 
@@ -172,24 +172,24 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(by_path[str(self.snap_root / "gone-snap")].files, 3)
 
     def test_other_users_folders_are_scanned_and_this_home_is_skipped(self):
-        self.dpkg_states.return_value = (set(), {"firefox"})
-        self.flatpak_ids.return_value = {"org.mozilla.firefox"}
-        self.snap_names.return_value = {"firefox"}
+        self.dpkg_states.return_value = (set(), {"browser"})
+        self.flatpak_ids.return_value = {"org.example.browser"}
+        self.snap_names.return_value = {"browser"}
         me = self.home_root / "me"
         other = self.home_root / "other"
-        self._folder(me / ".config" / "firefox")  # this user's own home
+        self._folder(me / ".config" / "browser")  # this user's own home
         self._folder(other / ".var" / "app" / "org.gone.App", files=2)
         self._folder(other / "snap" / "gone-snap")
-        self._folder(other / ".config" / "firefox")  # removed package
+        self._folder(other / ".config" / "browser")  # removed package
         self._folder(other / ".config" / "keepsake")  # not in any registry
 
         leftovers, _warnings = system_leftovers.scan()
 
         paths = {item.path for item in leftovers}
-        self.assertNotIn(str(me / ".config" / "firefox"), paths)
+        self.assertNotIn(str(me / ".config" / "browser"), paths)
         self.assertIn(str(other / ".var" / "app" / "org.gone.App"), paths)
         self.assertIn(str(other / "snap" / "gone-snap"), paths)
-        self.assertIn(str(other / ".config" / "firefox"), paths)
+        self.assertIn(str(other / ".config" / "browser"), paths)
         # A folder whose name matches no removed record is never offered.
         self.assertNotIn(str(other / ".config" / "keepsake"), paths)
 

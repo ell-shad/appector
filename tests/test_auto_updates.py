@@ -377,10 +377,10 @@ class AutoUpdateControllerTests(unittest.TestCase):
         settings.update(auto_check_app_updates=True)
         report = _fake_report(
             updates=[
-                {"manager": "APT", "scope": None, "id": "firefox",
+                {"manager": "APT", "scope": None, "id": "browser",
                  "detail": "1.0 → 2.0"},
                 {"manager": "Flatpak", "scope": "user",
-                 "id": "org.gimp.GIMP", "detail": "2.10 → 2.12"},
+                 "id": "org.example.GraphicsEditor", "detail": "2.10 → 2.12"},
             ],
             sources=[
                 {"source": "APT", "count": 1, "status": "ok"},
@@ -560,7 +560,7 @@ class AutoUpdateControllerTests(unittest.TestCase):
         settings.update(
             pending_app_updates=3,
             app_update_status="updates_available",
-            app_update_ids=["APT:firefox"],
+            app_update_ids=["APT:browser"],
             app_update_sources=[
                 {"source": "APT", "count": 3, "status": "ok"}
             ],
@@ -570,7 +570,7 @@ class AutoUpdateControllerTests(unittest.TestCase):
 
         self.assertTrue(self.window.updates_banner.get_revealed())
         self.assertIn("3 updates", self.window.updates_banner.get_title())
-        self.assertEqual(self.window.update_ids, {"APT:firefox"})
+        self.assertEqual(self.window.update_ids, {"APT:browser"})
 
     def test_restore_turns_a_dead_check_into_failed(self):
         settings.update(app_update_status="checking")
@@ -614,7 +614,7 @@ class AutoUpdateControllerTests(unittest.TestCase):
             pending_app_updates=2,
             app_update_status="updates_available",
             app_update_ids=[
-                "APT:firefox",
+                "APT:browser",
                 "AppImage:/home/user/Downloads/Tool.AppImage",
             ],
             app_update_sources=[
@@ -627,14 +627,14 @@ class AutoUpdateControllerTests(unittest.TestCase):
 
         values = settings.current()
         self.assertEqual(values["pending_app_updates"], 1)
-        self.assertEqual(values["app_update_ids"], ["APT:firefox"])
+        self.assertEqual(values["app_update_ids"], ["APT:browser"])
         self.assertEqual(
             values["app_update_sources"],
             [{"source": "APT", "count": 1, "status": "ok"}],
         )
         self.assertTrue(self.window.updates_banner.get_revealed())
         self.assertIn("1 update", self.window.updates_banner.get_title())
-        self.assertEqual(self.window.update_ids, {"APT:firefox"})
+        self.assertEqual(self.window.update_ids, {"APT:browser"})
 
     # -- never prompts polkit ----------------------------------------------
 
@@ -1597,15 +1597,15 @@ class UpdateBadgeTests(unittest.TestCase):
         if dangling is not None:
             self.window._release_flow(dangling)
 
-        self.firefox = AppItem(
-            AppEntry(name="Firefox", manager="APT", source="stable",
-                     package_id="firefox")
+        self.browser = AppItem(
+            AppEntry(name="Browser", manager="APT", source="stable",
+                     package_id="browser")
         )
         self.appimage = AppItem(
             AppEntry(name="Tool", manager="AppImage", source="manual",
                      package_id="tool.AppImage")
         )
-        self.window.list_store.append(self.firefox)
+        self.window.list_store.append(self.browser)
         self.window.list_store.append(self.appimage)
 
     def _destroy_window(self):
@@ -1646,29 +1646,29 @@ class UpdateBadgeTests(unittest.TestCase):
         self.assertFalse(self.window.updates_only_toggle.get_sensitive())
 
     def test_a_report_flags_only_the_matching_rows(self):
-        self._apply(["APT:firefox"])
+        self._apply(["APT:browser"])
 
-        self.assertTrue(self.firefox.has_update)
+        self.assertTrue(self.browser.has_update)
         # Honesty by construction: AppImage/manual never join the id set.
         self.assertFalse(self.appimage.has_update)
         self.assertTrue(self.window.updates_only_toggle.get_sensitive())
-        self.assertEqual(self.window.update_ids, {"APT:firefox"})
+        self.assertEqual(self.window.update_ids, {"APT:browser"})
 
     def test_a_new_report_unflags_rows_the_update_went_away_for(self):
-        self._apply(["APT:firefox"])
-        self.assertTrue(self.firefox.has_update)
+        self._apply(["APT:browser"])
+        self.assertTrue(self.browser.has_update)
 
         self._apply([])
 
-        self.assertFalse(self.firefox.has_update)
+        self.assertFalse(self.browser.has_update)
 
     def test_the_has_updates_chip_filters_the_list(self):
-        self._apply(["APT:firefox"])
+        self._apply(["APT:browser"])
         toggle = self.window.updates_only_toggle
         toggle.set_active(True)
 
         self.assertTrue(self.window.updates_only)
-        self.assertTrue(self.window.filtering.filter_func(self.firefox))
+        self.assertTrue(self.window.filtering.filter_func(self.browser))
         self.assertFalse(self.window.filtering.filter_func(self.appimage))
 
         toggle.set_active(False)
@@ -1725,7 +1725,7 @@ class UpdateBadgeTests(unittest.TestCase):
 
     def test_the_updates_cell_follows_the_flag_live(self):
         columns, factory, row, widgets = self._bind_updates_cell(
-            self.window, self.firefox
+            self.window, self.browser
         )
         button, flag, dash = widgets
 
@@ -1734,7 +1734,7 @@ class UpdateBadgeTests(unittest.TestCase):
         self.assertFalse(button.get_visible())
         self.assertFalse(flag.get_visible())
 
-        self._apply(["APT:firefox"])
+        self._apply(["APT:browser"])
         # APT has a changelog, so the flag itself becomes the button
         # that opens the pane (N-12).
         self.assertTrue(button.get_visible())
@@ -1749,10 +1749,10 @@ class UpdateBadgeTests(unittest.TestCase):
 
     def test_clicking_the_flag_opens_the_changelog_pane(self):
         columns, factory, row, widgets = self._bind_updates_cell(
-            self.window, self.firefox
+            self.window, self.browser
         )
         button = widgets[0]
-        self._apply(["APT:firefox"])
+        self._apply(["APT:browser"])
 
         with patch(
             "appector.ui.controllers.columns.show_changelog"
@@ -1761,7 +1761,7 @@ class UpdateBadgeTests(unittest.TestCase):
 
         # The pane gets the flag's own routing data: manager, id, and
         # the Flatpak scope/origin fields (empty for APT).
-        show.assert_called_once_with(button, "APT", "firefox", "", "stable")
+        show.assert_called_once_with(button, "APT", "browser", "", "stable")
 
         columns.on_unbind_updates_cell(factory, row)
 
@@ -1788,7 +1788,7 @@ class UpdateBadgeTests(unittest.TestCase):
         columns.on_unbind_updates_cell(factory, row)
 
     def test_clear_filters_resets_the_chip(self):
-        self._apply(["APT:firefox"])
+        self._apply(["APT:browser"])
         self.window.updates_only_toggle.set_active(True)
 
         self.window.empty_state.on_clear_filters_clicked()
@@ -1854,7 +1854,7 @@ class UpdateCheckCostControlTests(unittest.TestCase):
         # needrestart -b can take 90 s and its hints are only ever read
         # in the interactive dialog (R2 Gap 3, R1 PERF-1).
         _success, _result, run = self._run(
-            output="firefox/now 128.0 amd64 [upgradable from: 127.0]",
+            output="browser/now 128.0 amd64 [upgradable from: 127.0]",
             interactive=False,
             include_restart_hints=False,
         )
@@ -1867,7 +1867,7 @@ class UpdateCheckCostControlTests(unittest.TestCase):
 
     def test_needrestart_runs_only_when_there_is_something_to_upgrade(self):
         _success, _result, run = self._run(
-            output="firefox/now 128.0 amd64 [upgradable from: 127.0]",
+            output="browser/now 128.0 amd64 [upgradable from: 127.0]",
             interactive=True,
         )
         self.assertTrue(

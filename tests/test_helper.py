@@ -351,22 +351,22 @@ class ValidationTests(unittest.TestCase):
 
     def test_snap_names_use_their_own_grammar(self):
         request = _request(action="remove-snap")
-        request["packages"] = ["firefox"]
+        request["packages"] = ["browser"]
         del request["plan"]
         del request["plan_hash"]
         normalized = validate_request(request)
-        self.assertEqual(normalized["packages"], ["firefox"])
+        self.assertEqual(normalized["packages"], ["browser"])
         request["packages"] = ["--dangerous"]
         with self.assertRaises(RequestError):
             validate_request(request)
 
     def test_flatpak_refs_use_their_own_grammar(self):
         request = _request(action="remove-flatpak-system")
-        request["packages"] = ["org.gimp.GIMP"]
+        request["packages"] = ["org.example.GraphicsEditor"]
         del request["plan"]
         del request["plan_hash"]
         normalized = validate_request(request)
-        self.assertEqual(normalized["packages"], ["org.gimp.GIMP"])
+        self.assertEqual(normalized["packages"], ["org.example.GraphicsEditor"])
         request["packages"] = ["-x"]
         with self.assertRaises(RequestError):
             validate_request(request)
@@ -1060,7 +1060,7 @@ class SnapUpdateHandlerTests(unittest.TestCase):
     """G-06: a snap update runs as root in the helper, not as the user."""
 
     def test_snap_update_refreshes_the_requested_packages(self):
-        request = {"packages": ["firefox", "code"]}
+        request = {"packages": ["browser", "code"]}
         with (
             patch("appector.helper.shutil.which", return_value="/usr/bin/snap"),
             patch("appector.helper._run_streaming") as run,
@@ -1073,11 +1073,11 @@ class SnapUpdateHandlerTests(unittest.TestCase):
         self.assertEqual(result["message"], "Updated.")
         self.assertEqual(
             run.call_args.args[1],
-            ["/usr/bin/snap", "refresh", "--", "firefox", "code"],
+            ["/usr/bin/snap", "refresh", "--", "browser", "code"],
         )
 
     def test_snap_update_failure_is_a_mapped_sentence(self):
-        request = {"packages": ["firefox"]}
+        request = {"packages": ["browser"]}
         with (
             patch("appector.helper.shutil.which", return_value="/usr/bin/snap"),
             patch("appector.helper._run_streaming") as run,
@@ -1227,7 +1227,7 @@ class HelperClientTests(unittest.TestCase):
                            return_value="/usr/bin/pkexec"):
                     with self.assertRaises(helper_client.HelperProtocolError) as caught:
                         helper_client.run_helper("remove-snap",
-                                                 packages=["firefox"])
+                                                 packages=["browser"])
         self.assertIn("nonce", str(caught.exception))
 
     def test_sequence_gap_ends_the_session(self):
@@ -1246,7 +1246,7 @@ class HelperClientTests(unittest.TestCase):
             patch("appector.helper_client.shutil.which", return_value="/usr/bin/pkexec"),
         ):
             with self.assertRaises(helper_client.HelperProtocolError) as caught:
-                helper_client.run_helper("remove-snap", packages=["firefox"])
+                helper_client.run_helper("remove-snap", packages=["browser"])
         self.assertIn("sequence broke", str(caught.exception))
 
     def test_unsequenced_events_point_at_an_old_package(self):
@@ -1263,7 +1263,7 @@ class HelperClientTests(unittest.TestCase):
             patch("appector.helper_client.shutil.which", return_value="/usr/bin/pkexec"),
         ):
             with self.assertRaises(helper_client.HelperProtocolError) as caught:
-                helper_client.run_helper("remove-snap", packages=["firefox"])
+                helper_client.run_helper("remove-snap", packages=["browser"])
         self.assertIn("older than this version", str(caught.exception))
 
     @staticmethod
@@ -1391,7 +1391,7 @@ class HelperClientTests(unittest.TestCase):
                 with patch("appector.helper_client.shutil.which",
                            return_value="/usr/bin/pkexec"):
                     result = helper_client.run_helper(
-                        "remove-snap", packages=["firefox"]
+                        "remove-snap", packages=["browser"]
                     )
         self.assertTrue(result.ok)
         self.assertEqual(
