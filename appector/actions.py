@@ -781,7 +781,7 @@ def check_available_updates(
                     "remote-ls",
                     "--updates",
                     scope,
-                    "--columns=application,version,branch,origin",
+                    "--columns=application,version,branch,origin,ref",
                     "--",
                     remote,
                 ],
@@ -801,7 +801,12 @@ def check_available_updates(
                     "manager": "Flatpak",
                     "scope": scope_name,
                     "id": columns[0],
-                    "detail": " · ".join(columns[1:]),
+                    "detail": " · ".join(columns[1:4]),
+                    # N-12: the origin remote and the exact ref travel
+                    # with the item so the changelog pane can query the
+                    # remote directly, with no id→ref guesswork.
+                    "remote": columns[3],
+                    "ref": columns[4] if len(columns) > 4 else "",
                 })
                 total_count += 1
 

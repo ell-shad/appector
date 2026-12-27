@@ -1548,7 +1548,7 @@ class UpdateResultsDialogTests(_MainWindowHarness, unittest.TestCase):
             "notes": [],
         }
 
-    def _open_results(self, count=3):
+    def _open_results(self, count=3, message=None):
         flow = self.window.begin_flow("update check")
         self.assertIsNotNone(flow)
         captured = []
@@ -1560,7 +1560,7 @@ class UpdateResultsDialogTests(_MainWindowHarness, unittest.TestCase):
 
         with patch.object(Gtk.Dialog, "present", record):
             self.window.updates.on_check_updates_finished(
-                flow, Mock(), True, self._message(count)
+                flow, Mock(), True, message or self._message(count)
             )
 
         self.assertTrue(captured, "the results dialog was never presented")
@@ -1607,6 +1607,59 @@ class UpdateResultsDialogTests(_MainWindowHarness, unittest.TestCase):
         self.assertIsNotNone(self._button(dialog, "Select all"))
         self.assertIsNotNone(self._button(dialog, "Select none"))
         self.assertIsNotNone(dialog.get_widget_for_response(Gtk.ResponseType.CLOSE))
+
+    def test_rows_carry_a_changelog_door_only_where_one_exists(self):
+        # N-12: the consent rows open the changelog pane — but only
+        # for managers that have a changelog to open (Snap: none).
+        message = {
+            "updates": [
+                {"manager": "APT", "id": "firefox",
+                 "detail": "1.0 → 2.0", "scope": None},
+                {"manager": "Flatpak", "id": "org.foo.Bar",
+                 "detail": "1.0 → 2.0", "scope": "system",
+                 "remote": "flathub",
+                 "ref": "app/org.foo.Bar/x86_64/stable"},
+                {"manager": "Snap", "id": "snapapp",
+                 "detail": "1.0 → 2.0", "scope": None},
+            ],
+            "checks": [("APT", 1), ("Flatpak (system)", 1), ("Snap", 1)],
+            "errors": [],
+            "notes": [],
+        }
+        dialog = self._open_results(message=message)
+
+        rows = [
+            widget for widget in _descendants(dialog)
+            if isinstance(widget, Gtk.CheckButton)
+        ]
+        self.assertEqual(len(rows), 3)  # every row is still a consent
+
+        doors = [
+            widget for widget in _descendants(dialog)
+            if isinstance(widget, Gtk.Button)
+            and widget.get_label() == "Changelog"
+        ]
+        self.assertEqual(len(doors), 2)  # APT and Flatpak, not Snap
+
+        with patch(
+            "appector.ui.controllers.updates.show_changelog"
+        ) as show:
+            doors[0].emit("clicked")
+            first = show.call_args
+            doors[1].emit("clicked")
+            second = show.call_args
+
+        # Each door opens its own row's update: manager, id, and the
+        # Flatpak scope/origin/ref fields (None for APT).
+        self.assertEqual(show.call_count, 2)
+        self.assertEqual(
+            first.args, (doors[0], "APT", "firefox", None, None, None)
+        )
+        self.assertEqual(
+            second.args,
+            (doors[1], "Flatpak", "org.foo.Bar", "system", "flathub",
+             "app/org.foo.Bar/x86_64/stable"),
+        )
 
 
 class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
@@ -3638,6 +3691,77 @@ class FlowGateAndContextMenuTests(_MainWindowHarness, unittest.TestCase):
         menu = self.window.grid_context_popover.get_menu_model()
         self.assertIsNotNone(menu)
         self.assertGreater(menu.get_n_items(), 0)
+
+    @staticmethod
+    def _menu_labels(model):
+        """The labels of a flat Gio.Menu (no sections or submenus)."""
+        return [
+            model.get_item_attribute_value(
+                index, "label", GLib.VariantType.new("s")
+            ).get_string()
+            for index in range(model.get_n_items())
+        ]
+
+    def test_view_changelog_is_offered_only_behind_a_readable_flag(self):
+        # N-12: the context menu carries the pane's door, but only
+        # where there is a changelog to open — flag up, manager able.
+        from appector.app_item import AppItem
+
+        menu_controller = self.window.context_menu
+        item = AppItem(
+            AppEntry(
+                name="Firefox", manager="APT", source="stable",
+                package_id="firefox",
+            )
+        )
+        self.window.context_item = item
+
+        # Flag down: measured, nothing to read.
+        self.assertIsNone(menu_controller._changelog_item())
+
+        item.has_update = True
+        self.assertIs(menu_controller._changelog_item(), item)
+        labels = self._menu_labels(menu_controller.build_context_menu_model())
+        self.assertIn("View Changelog", labels)
+        self.assertIn("Details", labels)
+
+        # Flag up but no changelog behind it (Snap): the door goes.
+        item.manager = "Snap"
+        self.assertIsNone(menu_controller._changelog_item())
+        labels = self._menu_labels(menu_controller.build_context_menu_model())
+        self.assertNotIn("View Changelog", labels)
+
+        # The action follows the same gate when the state is refreshed.
+        item.manager = "APT"
+        menu_controller.update_context_menu_state()
+        self.assertTrue(self.window.action_view_changelog.get_enabled())
+        item.manager = "Snap"
+        menu_controller.update_context_menu_state()
+        self.assertFalse(self.window.action_view_changelog.get_enabled())
+
+    def test_the_changelog_action_opens_the_pane_for_the_context_item(self):
+        from appector.app_item import AppItem
+
+        menu_controller = self.window.context_menu
+        item = AppItem(
+            AppEntry(
+                name="Firefox", manager="APT", source="stable",
+                package_id="firefox",
+            )
+        )
+        item.has_update = True
+        self.window.context_item = item
+
+        with patch(
+            "appector.ui.controllers.context_menu.show_changelog"
+        ) as show:
+            menu_controller.on_action_view_changelog(None, None)
+
+        # The pane gets the flag's routing data: manager, id, and the
+        # Flatpak scope/origin fields (empty for APT).
+        show.assert_called_once_with(
+            self.window, "APT", "firefox", "", "stable"
+        )
 
     def test_show_message_is_an_adw_alert(self):
         # G-09: one message-dialog species across the app.

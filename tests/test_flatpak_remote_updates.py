@@ -99,6 +99,11 @@ class FlatpakRemoteUpdateTests(unittest.TestCase):
                     "scope": "user",
                     "id": "org.mozilla.firefox",
                     "detail": "128.0 · stable · flathub",
+                    # N-12: the origin and the exact ref travel for the
+                    # changelog pane (this mock answered with the four
+                    # columns of an older flatpak, so no ref came back).
+                    "remote": "flathub",
+                    "ref": "",
                 }
             ],
         )
@@ -132,6 +137,12 @@ class FlatpakRemoteUpdateTests(unittest.TestCase):
         self.assertEqual(
             sorted(c[-1] for c in remote_calls), ["flathub", "flatpark"]
         )
+        # N-12: the query also reads the exact ref, so the changelog
+        # pane never has to guess a branch from an id.
+        for call in remote_calls:
+            self.assertIn(
+                "--columns=application,version,branch,origin,ref", call
+            )
 
     def test_no_installed_refs_does_not_query_configured_remotes(self):
         # The host may have a configured remote with a broken keyring; with

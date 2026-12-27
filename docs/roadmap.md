@@ -893,8 +893,9 @@ N-7 (install by drop, MIME and CLI) and the day-sized polish N-2…N-4
 have shipped — waves 1–4 and the between-waves polish are done — and
 N-8 (the post-removal report) and N-9 (Phase 4 system-scope leftovers)
 have shipped from the need-driven tail, as have N-10 (disabled Snap
-revisions) and N-11 (the disk-usage treemap); N-12 waits for a
-concrete need. Every item keeps
+revisions), N-11 (the disk-usage treemap) and N-12 (the changelog
+pane behind each update flag); the §14 list is now fully shipped.
+Every item keeps
 the Phase 0 safety model (root helper, per-action polkit, plan binding,
 no root GUI; user-scope work in-process) and learns from BleachBit
 without copying GPL code.
@@ -1109,6 +1110,14 @@ throughout; no new install path bypasses review.
   `do_snapshot` with Gsk nodes (the §13.11 screenshot probe proved
   the technique), pure-geometry `layout()` kept unit-testable on its
   own; the memorable answer to "what eats my 40 GB".
-* **N-12 Changelog pane per update:** `apt changelog` / Flatpak commit
-  messages behind the "Update available" flag, turning it into a
-  decision.
+* **N-12 Changelog pane per update (shipped):** `apt changelog` /
+  Flatpak commit messages behind the "Update available" flag, turning
+  it into a decision. Three doors onto one `Adw.Dialog` pane — a
+  "Changelog" button on each results-dialog row, the flag itself in
+  the Updates column, and the grid's "View Changelog" context entry —
+  all gated on the manager actually having a changelog (Snap has
+  none). The fetch runs user-scope in-process: `apt -qq changelog`
+  with `PAGER=cat` (no spawned pager, no acquire progress in the
+  text), `flatpak remote-info --log` with the origin remote and the
+  exact ref the check read off `remote-ls` (id→ref probe only for the
+  grid path), every refusal a sentence the pane can show.

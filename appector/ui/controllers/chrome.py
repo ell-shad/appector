@@ -116,6 +116,7 @@ class ChromeController:
             setattr(self.window, f"action_{action_name.replace('-', '_')}", action)
 
         add_context_action("details", "on_action_details", False)
+        add_context_action("view-changelog", "on_action_view_changelog", False)
         add_context_action("mark-selected", "on_action_mark_selected", False)
         add_context_action("unmark-selected", "on_action_unmark_selected", False)
         add_context_action("remove-marked", "on_action_remove_marked", False)

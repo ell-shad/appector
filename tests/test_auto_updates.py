@@ -1684,10 +1684,13 @@ class UpdateBadgeTests(unittest.TestCase):
             "Updates sits between Version and Installed",
         )
 
-    def test_the_updates_cell_follows_the_flag_live(self):
-        column = self.window.column_widgets["updates"]
-        factory = column.get_factory()
+    @staticmethod
+    def _bind_updates_cell(window, item):
+        """Bind one Updates cell; return (columns, factory, row, widgets).
 
+        The cell has three states in one slot — clickable flag, plain
+        flag, dash — in that order.
+        """
         class _Row:
             def __init__(self):
                 self.child = None
@@ -1705,20 +1708,82 @@ class UpdateBadgeTests(unittest.TestCase):
             def get_item(self):
                 return self.item
 
+        column = window.column_widgets["updates"]
+        factory = column.get_factory()
         row = _Row()
-        columns = self.window.columns
+        columns = window.columns
         columns.on_setup_updates_cell(factory, row)
-        row.set_item(self.firefox)
+        row.set_item(item)
         columns.on_bind_updates_cell(factory, row)
 
-        label = row.get_child()
-        self.assertEqual(label.get_label(), "—")
+        widgets = []
+        child = row.get_child().get_first_child()
+        while child is not None:
+            widgets.append(child)
+            child = child.get_next_sibling()
+        return columns, factory, row, widgets
+
+    def test_the_updates_cell_follows_the_flag_live(self):
+        columns, factory, row, widgets = self._bind_updates_cell(
+            self.window, self.firefox
+        )
+        button, flag, dash = widgets
+
+        # No update: the dash, exactly as the cell always read.
+        self.assertTrue(dash.get_visible())
+        self.assertFalse(button.get_visible())
+        self.assertFalse(flag.get_visible())
 
         self._apply(["APT:firefox"])
-        self.assertEqual(label.get_label(), "Update available")
+        # APT has a changelog, so the flag itself becomes the button
+        # that opens the pane (N-12).
+        self.assertTrue(button.get_visible())
+        self.assertFalse(dash.get_visible())
+        self.assertFalse(flag.get_visible())
 
         self._apply([])
-        self.assertEqual(label.get_label(), "—")
+        self.assertTrue(dash.get_visible())
+        self.assertFalse(button.get_visible())
+
+        columns.on_unbind_updates_cell(factory, row)
+
+    def test_clicking_the_flag_opens_the_changelog_pane(self):
+        columns, factory, row, widgets = self._bind_updates_cell(
+            self.window, self.firefox
+        )
+        button = widgets[0]
+        self._apply(["APT:firefox"])
+
+        with patch(
+            "appector.ui.controllers.columns.show_changelog"
+        ) as show:
+            button.emit("clicked")
+
+        # The pane gets the flag's own routing data: manager, id, and
+        # the Flatpak scope/origin fields (empty for APT).
+        show.assert_called_once_with(button, "APT", "firefox", "", "stable")
+
+        columns.on_unbind_updates_cell(factory, row)
+
+    def test_an_update_without_a_changelog_keeps_the_plain_flag(self):
+        # Snap updates exist but snapd publishes no changelog: the
+        # flag stays a label — a door to nothing would only disappoint.
+        snap = AppItem(
+            AppEntry(
+                name="SnapApp", manager="Snap", source="stable",
+                package_id="snapapp",
+            )
+        )
+        columns, factory, row, widgets = self._bind_updates_cell(
+            self.window, snap
+        )
+        button, flag, dash = widgets
+
+        snap.has_update = True
+
+        self.assertTrue(flag.get_visible())
+        self.assertFalse(button.get_visible())
+        self.assertFalse(dash.get_visible())
 
         columns.on_unbind_updates_cell(factory, row)
 
