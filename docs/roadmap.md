@@ -648,7 +648,8 @@ Documented gaps (accepted for v1, recorded here so they are not rediscovered):
 
 - **Later, system-scope only:** leftovers of uninstalled apps outside the
   invoking user's home (`/var/lib/flatpak/app`, `/var/snap`, other users)
-  as narrow root-helper actions; journald vacuuming and rotated-log
+  as narrow root-helper actions (shipped as N-9 in §14); journald
+  vacuuming and rotated-log
   cleanup as
   narrow helper actions with configurable retention, open-log checks, and
   descriptor-anchored deletion of only conservatively recognised rotated
@@ -884,8 +885,9 @@ post-§13.11 brainstorm, sequenced by effort/impact. N-1 (persisted
 column layout), N-5's read-only verbs, N-6 (storage-health Tools page),
 N-7 (install by drop, MIME and CLI) and the day-sized polish N-2…N-4
 have shipped — waves 1–4 and the between-waves polish are done — and
-N-8 (the post-removal report) has shipped from the need-driven tail;
-N-9…N-12 wait for a concrete need. Every item keeps
+N-8 (the post-removal report) and N-9 (Phase 4 system-scope leftovers)
+have shipped from the need-driven tail; N-10…N-12 wait for a concrete
+need. Every item keeps
 the Phase 0 safety model (root helper, per-action polkit, plan binding,
 no root GUI; user-scope work in-process) and learns from BleachBit
 without copying GPL code.
@@ -1068,9 +1070,21 @@ throughout; no new install path bypasses review.
   — never a failed removal. A full success shows the path in the
   "Removal finished" message; a partial or failed run leaves it in the
   still-open dialog.
-* **N-9 Phase 4 system-scope leftovers** (§13.7 deferral): new helper
-  action re-measuring root-side, plan-bound, per-action polkit — the
-  last piece of the cleanup story.
+* **N-9 Phase 4 system-scope leftovers (shipped):** the last piece of
+  the cleanup story (§13.7 deferral) — folders uninstalled apps left
+  outside the invoking user's home (`/var/lib/flatpak/app`, `/var/snap`,
+  other users' XDG folders) behind a new "System leftovers
+  (administrator)" chooser row. Two narrow helper actions carry it,
+  `list-leftovers-system` (read-only, root-side re-measure — other
+  users' homes are unreadable from the GUI) and `clean-leftovers-system`
+  (delete), each with its own polkit action. The catalogue shape
+  (`is_candidate_path`: a direct child of a known parent, normalised,
+  safe name component) is the only allow-list a request can carry, the
+  helper re-runs the shared scan before deleting, and the plan binds
+  both the exact path set and the previewed amounts — a folder the
+  preview would not offer, or one that grew since the confirm, refuses
+  before a single file goes. The invoking user's own home is skipped
+  (the user-scope scan owns it) and the keep list stays client-side.
 * **N-10 Snap disabled revisions:** cleanup for what N-6 now lists
   read-only — offer removal via supported snapd commands (roadmap §8
   deferral; low urgency on modern snapd).

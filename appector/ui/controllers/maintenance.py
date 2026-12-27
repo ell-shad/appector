@@ -22,7 +22,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, GLib, Gtk
 
 from ..._proc import _log_action
-from ... import app_leftovers, cleanup, cleanup_rules, settings
+from ... import app_leftovers, cleanup, cleanup_rules, settings, system_leftovers
 from ...actions import (
     app_key,
     execute_apt_autoremove,
@@ -31,9 +31,12 @@ from ...actions import (
 )
 from ...flow import FlowState
 from ...helper_client import (
+    HelperProtocolError,
     HelperUnavailable,
     clean_apt,
+    clean_leftovers_system,
     enable_apt_repo,
+    list_leftovers_system,
     restore_conffiles,
     undo_last_operation,
 )
@@ -906,6 +909,12 @@ class MaintenanceController:
                     "Folders left by uninstalled apps",
                 ),
                 (
+                    "system-leftovers",
+                    "System leftovers",
+                    "Folders left by uninstalled apps outside your home "
+                    "(administrator)",
+                ),
+                (
                     "cleanup-residuals",
                     "Residual configurations",
                     "APT leftover config files",
@@ -961,6 +970,9 @@ class MaintenanceController:
     def _on_package_cleanup_chosen(self, response):
         if response == "app-leftovers":
             self.on_app_leftovers_clicked()
+            return
+        if response == "system-leftovers":
+            self.on_system_leftovers_clicked()
             return
         if response == "cleanup-residuals":
             self.on_cleanup_residuals_clicked()
@@ -1409,6 +1421,240 @@ class MaintenanceController:
         if notes:
             body += "\n\n" + "\n".join(notes)
         self.window.show_message(title, body, Gtk.MessageType.INFO)
+        return False
+
+    # ------------------------------------------------------------
+    # System-scope leftovers (roadmap §14 N-9)
+    # ------------------------------------------------------------
+
+    def on_system_leftovers_clicked(self, button=None):
+        """Find folders uninstalled apps left *outside* this user's home.
+
+        System Flatpak and snap data and other users' folders are not
+        readable from here, so the preview itself runs through the root
+        helper — one polkit prompt to measure, another to delete the
+        confirmed set — and both sides measure with the same shared
+        code, bound to the plan the user confirmed.
+        """
+        flow = self.window.begin_flow("system leftovers")
+        if flow is None:
+            return
+        dialog = TaskProgressDialog(
+            self.window, "Looking for system leftover files"
+        )
+        self.window.coordinator.attach_dialog(dialog)
+        dialog.present(self.window)
+        dialog.set_status(
+            "Checking for folders left by applications that are no "
+            "longer installed…"
+        )
+        keep = tuple(settings.current()["cleanup_keep_paths"])
+        run_async(
+            lambda: self._system_leftover_scan_worker(flow, dialog, keep),
+            on_error=lambda error: self.window._worker_failed(
+                "system leftover check", error
+            ),
+            name="system-leftover-scan",
+        )
+
+    def _system_leftover_scan_worker(self, flow, dialog, keep):
+        # A missing helper or a dismissed authentication propagates to
+        # run_async's on_error, which finishes the dialog and the flow
+        # the same way every other helper-backed worker does.
+        rows, warnings = list_leftovers_system()
+        leftovers = [
+            app_leftovers.Leftover(
+                path=str(row.get("path") or ""),
+                kind=str(row.get("kind") or ""),
+                name=str(row.get("name") or ""),
+                files=int(row.get("files") or 0),
+                bytes=int(row.get("bytes") or 0),
+            )
+            for row in rows
+            if row.get("path")
+        ]
+        # The keep list is this user's, so it applies here and never
+        # travels: the root side only ever deletes confirmed paths.
+        leftovers = system_leftovers.filter_kept(leftovers, keep)
+        GLib.idle_add(
+            self._on_system_leftover_scan_finished,
+            flow,
+            dialog,
+            leftovers,
+            warnings,
+        )
+
+    def _on_system_leftover_scan_finished(
+        self, flow, dialog, leftovers, warnings
+    ):
+        # The measuring dialog is done; the flow waits for consent, so
+        # the gate stays closed (release=False).
+        self.window._close_flow_dialog(dialog, "ok", release=False)
+
+        if not leftovers:
+            body = (
+                "No folders left by uninstalled applications were found "
+                "outside your home."
+            )
+            if warnings:
+                body += "\n\n" + "\n".join(warnings)
+            self.window.show_message(
+                "No leftover files",
+                body,
+                Gtk.MessageType.WARNING
+                if warnings
+                else Gtk.MessageType.INFO,
+            )
+            self.window._finish_flow(flow, "ok")
+            self.window._release_flow(flow)
+            return False
+
+        notes = [
+            "These folders live outside your home, so Appector measured "
+            "them as root: the same records decide — a removed package "
+            "with the exact same name, or an uninstalled Flatpak or Snap "
+            "app.",
+            "You will be asked for your administrator password twice: "
+            "once to measure, once to delete the confirmed folders.",
+            "Removal is permanent: these files are not moved to the "
+            "Trash and cannot be undone.",
+            "Folders in your Settings keep list are never offered, and "
+            "the minimum file age applies.",
+        ]
+
+        selection = LeftoverSelection(leftovers)
+        plan_dialog = ConfirmPlanDialog(
+            self.window,
+            f"Remove leftover files from {len(leftovers)} app(s)?",
+            heading=(
+                "These folders belong to applications that are no "
+                "longer installed. Nothing has been deleted yet — "
+                "select the folders to remove."
+            ),
+            warnings=warnings or None,
+            notes=notes,
+            extra_widget=selection,
+            confirm_label="Remove",
+            destructive=True,
+            on_confirm=None,
+        )
+
+        def space_estimate():
+            total = sum(item.bytes for item in selection.selected())
+            return (
+                "Estimated space to be freed: "
+                f"{cleanup.format_bytes(total)}"
+            )
+
+        plan_dialog.set_disk_estimate(space_estimate())
+
+        def on_selection_changed():
+            plan_dialog.set_disk_estimate(space_estimate())
+            plan_dialog.set_blocked(
+                None
+                if selection.selected()
+                else "Select at least one folder."
+            )
+
+        selection.on_changed = on_selection_changed
+
+        on_confirm, connect_closed = confirm_flow(
+            self.window,
+            flow,
+            on_confirmed=lambda: self._start_system_leftover_removal(
+                flow, selection
+            ),
+        )
+        plan_dialog._on_confirm = on_confirm
+        connect_closed(plan_dialog)
+        plan_dialog.present(self.window)
+        return False
+
+    def _start_system_leftover_removal(self, flow, selection):
+        """Consent given: delete the confirmed set through the helper."""
+        selected = selection.selected()
+        if not selected:
+            # The confirm button is blocked with nothing checked, so this
+            # only guards a defensive call: a consent that already
+            # happened must never leave the flow waiting for another.
+            self.window._finish_flow(flow, "cancelled")
+            self.window._release_flow(flow)
+            return
+        flow.start_running()
+        # Built while the numbers are on screen: the helper re-measures
+        # root-side and refuses when the set or the amounts drifted.
+        plan = system_leftovers.build_plan(selected)
+
+        dialog = TaskProgressDialog(
+            self.window, "Removing leftover files"
+        )
+        self.window.coordinator.attach_dialog(dialog)
+        dialog.connect(
+            "closed", lambda *_args: self.window._release_flow(flow)
+        )
+        dialog.present(self.window)
+        dialog.set_status("Removing leftover files…")
+        run_async(
+            lambda: self._system_leftover_remove_worker(
+                flow, dialog, selected, plan
+            ),
+            on_error=lambda error: self.window._worker_failed(
+                "system leftover removal", error
+            ),
+            name="system-leftover-remove",
+        )
+
+    def _system_leftover_remove_worker(self, flow, dialog, selected, plan):
+        def output_callback(line):
+            if dialog is not None:
+                GLib.idle_add(dialog.append_output, line)
+
+        error_message = ""
+        try:
+            result = clean_leftovers_system(
+                [item.path for item in selected],
+                plan,
+                output_callback=output_callback,
+            )
+        except (HelperUnavailable, HelperProtocolError) as error:
+            result = None
+            error_message = str(error)
+
+        GLib.idle_add(
+            self._on_system_leftover_remove_finished,
+            flow,
+            dialog,
+            result,
+            error_message,
+        )
+
+    def _on_system_leftover_remove_finished(
+        self, flow, dialog, result, error_message
+    ):
+        success = result is not None and result.ok
+        self.window._finish_flow(flow, "ok" if success else "failed")
+        _log_action(
+            f"CLEAN_LEFTOVERS_SYSTEM ok={success} "
+            f"message={(result.message if result else error_message)[:200]}"
+        )
+        if dialog is None:
+            self.window._release_flow(flow)
+            return False
+
+        if not success:
+            detail = error_message if result is None else result.message
+            # Kept open for review; the "closed" handler releases the gate.
+            dialog.finish_failure(
+                f"Removing leftover files failed:\n{detail}"
+            )
+            return False
+
+        self.window._close_flow_dialog(dialog, "ok", flow=flow)
+        self.window.show_message(
+            "Leftover files removed",
+            result.message,
+            Gtk.MessageType.INFO,
+        )
         return False
 
     def _start_system_cleanup(self, rule):

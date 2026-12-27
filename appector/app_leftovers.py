@@ -98,6 +98,11 @@ _LEFTOVER_RULE = CleanerRule(
     ),
 )
 
+# Public face of the rule above: the system-scope scan (§14 N-9) measures
+# its candidates with the same catalogue entry, so both scopes share one
+# set of caps, ages and accepted entry kinds.
+LEFTOVER_RULE = _LEFTOVER_RULE
+
 
 @dataclass(frozen=True)
 class Leftover:

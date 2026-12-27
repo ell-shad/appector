@@ -29,7 +29,8 @@ REPORT_KEEP = 10
 REMOVED_HINT = (
     "Clean now: Appector \u2192 Clean up\u2026 \u2192 App leftovers reclaims what "
     "these left behind; `appector leftovers` runs the same scan in a "
-    "terminal."
+    "terminal. Folders outside your home are offered under Clean up\u2026 "
+    "\u2192 System leftovers (administrator)."
 )
 PROTECTED_HINT = (
     "These stay on purpose: remove the entry under Settings \u2192 Cleanup \u2192 "

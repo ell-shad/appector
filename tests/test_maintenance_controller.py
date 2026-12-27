@@ -944,6 +944,24 @@ class UserCleanupFlowTests(MainWindowHarness):
         close.assert_called_once()
         leftovers.assert_called_once()
 
+    def test_the_chooser_offers_system_leftovers(self):
+        # Roadmap §14 N-9: the root-side scan is a first-class choice,
+        # announced as administrator work before it is ever picked.
+        dialog = self._open_chooser(None)
+        rows = self._chooser_rows(dialog)
+
+        self.assertIn("system-leftovers", rows)
+        self.assertIn("outside your home", rows["system-leftovers"].get_subtitle())
+        self.assertIn("administrator", rows["system-leftovers"].get_subtitle())
+
+        with patch.object(
+            self.controller, "on_system_leftovers_clicked"
+        ) as handler, patch.object(dialog, "close") as close:
+            rows["system-leftovers"].emit("activated")
+
+        close.assert_called_once()
+        handler.assert_called_once()
+
     def test_dismissing_the_chooser_dispatches_nothing(self):
         flow_patcher = patch.object(self.window, "begin_flow")
         with flow_patcher as begin:
@@ -1371,6 +1389,137 @@ class AppLeftoverFlowTests(MainWindowHarness):
             find.call_args.kwargs["keep"], ("/tmp/appector-kept",)
         )
         self.assertEqual(find.call_args.kwargs["min_age_hours"], 24)
+
+
+class SystemLeftoverFlowTests(MainWindowHarness):
+    """Roadmap §14 N-9: the root-side scan → picker → plan-bound delete."""
+
+    _PATH = "/var/snap/gone-snap"
+
+    @staticmethod
+    def _row(path=None):
+        return {
+            "path": path or SystemLeftoverFlowTests._PATH,
+            "kind": "snap",
+            "name": "gone-snap",
+            "files": 1,
+            "bytes": 16,
+        }
+
+    @staticmethod
+    def _plan_dialog():
+        """The plan is a widget: patch it and read back its calls."""
+        return patch.object(maintenance, "ConfirmPlanDialog")
+
+    def test_no_system_leftovers_reports_and_frees_the_gate(self):
+        with patch.object(
+            maintenance, "list_leftovers_system", return_value=([], [])
+        ) as lister, patch.object(self.window, "show_message") as message:
+            self.controller.on_system_leftovers_clicked()
+            self.assertTrue(_wait_until(lambda: message.called), "no report")
+
+        lister.assert_called_once()
+        self.assertEqual(message.call_args.args[0], "No leftover files")
+        self.assertEqual(
+            self.async_mock.call_args.kwargs.get("name"),
+            "system-leftover-scan",
+        )
+        self.assertFalse(self.window.coordinator.busy)
+
+    def test_system_leftovers_are_picked_confirmed_and_removed(self):
+        with patch.object(
+            maintenance,
+            "list_leftovers_system",
+            return_value=([self._row()], []),
+        ), self._plan_dialog() as plan_cls, patch.object(
+            maintenance, "clean_leftovers_system"
+        ) as clean, patch.object(
+            self.window, "show_message"
+        ) as message:
+            self.controller.on_system_leftovers_clicked()
+            self.assertTrue(
+                _wait_until(lambda: plan_cls.called), "no plan dialog"
+            )
+
+            plan = plan_cls.return_value
+            selection = plan_cls.call_args.kwargs["extra_widget"]
+            self.assertEqual(selection.__class__.__name__, "LeftoverSelection")
+            self.assertEqual(
+                [item.path for item in selection.selected()], [self._PATH]
+            )
+
+            clean.return_value = SimpleNamespace(
+                ok=True, message="Removed 1 folder(s), 1 file(s), 16 B."
+            )
+            plan._on_confirm()  # consent
+            self.assertTrue(
+                _wait_until(lambda: message.called), "no result shown"
+            )
+
+        # The helper gets the confirmed paths plus the plan bound to the
+        # amounts the picker showed — never a bare "delete this".
+        paths, plan = clean.call_args.args
+        self.assertEqual(paths, [self._PATH])
+        self.assertEqual(plan.action, "cleanup-leftovers")
+        self.assertEqual(plan.package_ids, [self._PATH])
+        self.assertEqual(plan.removed_preview, ["files:1", "bytes:16"])
+        self.assertEqual(message.call_args.args[0], "Leftover files removed")
+        self.assertEqual(
+            self.async_mock.call_args.kwargs.get("name"),
+            "system-leftover-remove",
+        )
+        self.assertFalse(self.window.coordinator.busy)
+
+    def test_a_refused_removal_stays_open_for_review(self):
+        with patch.object(
+            maintenance,
+            "list_leftovers_system",
+            return_value=([self._row()], []),
+        ), self._plan_dialog() as plan_cls, patch.object(
+            maintenance, "TaskProgressDialog"
+        ) as progress, patch.object(
+            maintenance,
+            "clean_leftovers_system",
+            return_value=SimpleNamespace(
+                ok=False,
+                message="Nothing was removed; preview the cleanup again.",
+            ),
+        ):
+            self.controller.on_system_leftovers_clicked()
+            self.assertTrue(
+                _wait_until(lambda: plan_cls.called), "no plan dialog"
+            )
+            plan_cls.return_value._on_confirm()
+            self.assertTrue(
+                _wait_until(
+                    lambda: progress.return_value.finish_failure.called
+                ),
+                "the failure must reach the dialog",
+            )
+
+        failure = progress.return_value.finish_failure.call_args.args[0]
+        self.assertIn("preview the cleanup again", failure)
+        # The gate stays held while the failure is on screen; only the
+        # dialog's own close releases the flow.
+        self.assertTrue(self.window.coordinator.busy)
+        progress.return_value.connect.call_args.args[1]()
+        self.assertFalse(self.window.coordinator.busy)
+
+    def test_a_missing_helper_is_reported_not_raised(self):
+        with patch.object(
+            maintenance,
+            "list_leftovers_system",
+            side_effect=maintenance.HelperUnavailable("pkexec is missing"),
+        ), patch.object(self.window, "show_message") as message:
+            self.controller.on_system_leftovers_clicked()
+            self.assertTrue(_wait_until(lambda: message.called), "no report")
+
+        self.assertEqual(message.call_args.args[0], "Operation failed")
+        self.assertIn("pkexec", message.call_args.args[1])
+        self.assertFalse(self.window.coordinator.busy)
+        dialog = self.window.coordinator.dialog
+        if dialog is not None:
+            dialog.close()
 
 
 if __name__ == "__main__":

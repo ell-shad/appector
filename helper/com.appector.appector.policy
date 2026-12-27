@@ -275,4 +275,32 @@
     </defaults>
   </action>
 
+  <action id="com.appector.appector.list-leftovers-system">
+    <description>List leftover folders outside your home</description>
+    <description xml:lang="de">Verwaiste Ordner außerhalb Ihres Heimverzeichnisses auflisten</description>
+    <message>Appector needs root rights to list the folders uninstalled applications left outside your home. Nothing is deleted.</message>
+    <message xml:lang="de">Appector benötigt Root-Rechte, um die Ordner aufzulisten, die deinstallierte Anwendungen außerhalb Ihres Heimverzeichnisses hinterlassen haben. Es wird nichts gelöscht.</message>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">list-leftovers-system</annotate>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+
+  <action id="com.appector.appector.clean-leftovers-system">
+    <description>Delete confirmed leftover folders outside your home</description>
+    <description xml:lang="de">Bestätigte verwaiste Ordner außerhalb Ihres Heimverzeichnisses löschen</description>
+    <message>Appector needs root rights to delete the leftover folders you previewed and confirmed outside your home.</message>
+    <message xml:lang="de">Appector benötigt Root-Rechte, um die von Ihnen geprüften und bestätigten verwaisten Ordner außerhalb Ihres Heimverzeichnisses zu löschen.</message>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/appector/appector-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">clean-leftovers-system</annotate>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+
 </policyconfig>
