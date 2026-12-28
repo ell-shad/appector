@@ -167,6 +167,40 @@ jobs:
           fi
           exit "$status"
 
+  # ui-smoke proves widget construction and the window lifecycle, but the
+  # rest of the GTK suite only ever ran in the release workflow, on the
+  # tag: a test that misbehaves on the runner's stack could reach a
+  # release tag without CI having executed it (v0.6.0's flow-gate test
+  # passed every PR check and failed only on the tagged run). This job
+  # runs the whole suite under Xvfb with the test-relevant tools the
+  # release checks install — dpkg-deb and gpg gate the real-package
+  # tiers, which otherwise skip — so the tagged run is a formality, not
+  # a first execution.
+  full-suite:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Install the release test environment
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes \
+            dpkg-dev gir1.2-adw-1 gir1.2-gdkpixbuf-2.0 \
+            gir1.2-gtk-4.0 gnupg python3-gi xvfb
+
+      - name: Run the full suite under Xvfb
+        run: |
+          set +e
+          xvfb-run -a python3 -m unittest discover -s tests -v \
+            >/tmp/full-suite.log 2>&1
+          status=$?
+          cat /tmp/full-suite.log
+          if [ "$status" -ne 0 ]; then
+            echo "::error::full-suite exited $status: $(grep -E '^(FAIL|ERROR):|Error:|^Ran |^FAILED' /tmp/full-suite.log | tail -n 8 | tr '\n' '|')"
+          fi
+          exit "$status"
+
   # TEST-1: a disposable Ubuntu machine, thrown away after the run. This is
   # the only tier that installs the built .deb, talks to the installed helper
   # as root, and cancels a real apt transaction. It needs no display: the
