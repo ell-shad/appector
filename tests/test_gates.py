@@ -370,6 +370,66 @@ class BatchAptPlanTests(unittest.TestCase):
         self.assertEqual(summary, "1 removed, 1 failed.")
 
 
+class BatchOutputStreamingTests(unittest.TestCase):
+    """The batch dialog streams the privileged runs live.
+
+    Every other long-running flow passes an output_callback; batch used to
+    pass None, so the dialog sat silent for a whole apt transaction.
+    """
+
+    def test_output_callback_reaches_every_privileged_helper_call(self):
+        from appector.helper_client import HelperResult
+
+        lines = []
+        plan = Plan(
+            action="batch-remove", package_ids=["demo-pkg"],
+            removed_preview=["demo-pkg"],
+        )
+        apps = [
+            _app(package_id="demo-pkg"),
+            _app(manager="Snap", package_id="demo-snap"),
+            _app(
+                manager="Flatpak",
+                package_id="org.example.App",
+                installation="system",
+            ),
+        ]
+        fake = HelperResult(ok=True, message="Removed.")
+        with (
+            patch("appector.actions.simulate_apt_remove_multiple") as simulate,
+            patch("appector.actions.helper_client.remove_apt",
+                  return_value=fake) as remove_apt,
+            patch("appector.actions.helper_client.remove_snap",
+                  return_value=fake) as remove_snap,
+            patch("appector.actions.helper_client.remove_flatpak_system",
+                  return_value=fake) as remove_flatpak,
+            patch("appector.actions.running_package_manager",
+                  return_value=None),
+            patch("appector.actions._log_action"),
+            patch(
+                "appector.actions.shutil.which",
+                side_effect=lambda name: {
+                    "snap": "/usr/bin/snap",
+                    "flatpak": "/usr/bin/flatpak",
+                    "apt-get": "/usr/bin/apt-get",
+                }.get(name),
+            ),
+        ):
+            simulate.return_value = (True, "Remv demo-pkg", ["demo-pkg"])
+            results, _summary = actions.execute_batch_removal(
+                apps, apt_plan=plan, output_callback=lines.append
+            )
+
+        self.assertTrue(all(success for _app_obj, success, _m in results))
+        for helper_call in (remove_apt, remove_snap, remove_flatpak):
+            with self.subTest(helper=helper_call):
+                helper_call.assert_called_once()
+                streamed = helper_call.call_args.kwargs.get("output_callback")
+                self.assertIsNotNone(streamed)
+                streamed("Removing demo…")
+        self.assertEqual(lines, ["Removing demo…"] * 3)
+
+
 class UserFlatpakSafetyGateTests(unittest.TestCase):
     """F-01: the user-scope Flatpak batch branch enforces is_blocked."""
 

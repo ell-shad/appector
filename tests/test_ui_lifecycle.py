@@ -802,6 +802,46 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
                 self.window.window_title.get_subtitle(), "Scanning…"
             )
 
+    def test_the_batch_dialog_streams_the_privileged_run_live(self):
+        removable = [app for app in _sample_apps() if app.manager != "APT"]
+        self._select_and_mark(removable)
+        # One failure keeps the dialog open after the run, so the stream
+        # the worker captured can still be replayed at its real widgets.
+        results = [
+            (removable[0], True, "removed"),
+            (removable[1], False, "boom"),
+        ]
+        execution = Mock(return_value=(results, "Stopped: 1 removed, 1 failed."))
+
+        with self._removal_workflow(execution) as flow:
+            self.window.on_remove_marked_clicked()
+            flow.confirm_dialogs[0]._on_confirm_clicked(
+                flow.confirm_dialogs[0]._confirm_button
+            )
+
+            self.assertEqual(execution.call_count, 1)
+            streamed = execution.call_args.kwargs.get("output_callback")
+            self.assertIsNotNone(
+                streamed, "the batch worker passed no live output feed"
+            )
+
+            progress = flow.progress_dialogs[-1]
+            streamed("Removing demo-pkg (1.0)…")
+            self.assertTrue(
+                _wait_until(
+                    lambda: progress._status_label.get_label()
+                    == "Removing demo-pkg (1.0)…"
+                ),
+                "the streamed run never reached the status label",
+            )
+            progress.flush_output()
+            text = progress._buffer.get_text(
+                progress._buffer.get_start_iter(),
+                progress._buffer.get_end_iter(),
+                True,
+            )
+            self.assertIn("Removing demo-pkg (1.0)…", text)
+
     def test_a_mixed_result_keeps_failures_marked_and_says_stopped(self):
         self.assertEqual("Cancelled.", CANCELLED_MESSAGE)
 
@@ -828,7 +868,7 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
         summary = "Stopped: 1 removed, 1 failed, 1 cancelled."
 
         def _execute(apps_to_remove, progress_callback=None, purge=False,
-                     apt_plan=None, cancel=None):
+                     apt_plan=None, cancel=None, output_callback=None):
             if cancel is not None:
                 # What the Cancel button does while the worker is running.
                 cancel.set()

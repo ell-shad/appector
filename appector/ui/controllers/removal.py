@@ -359,9 +359,23 @@ class RemovalController:
                     message,
                 )
 
+        def output_callback(line):
+            # The privileged transaction is a single report() step, so the
+            # streamed run is the only live feed during it: mirror it into
+            # the status label (the always-visible surface) and queue the
+            # full line for the Details pane, which expands when the dialog
+            # finishes. Curated result messages are untouched — ASYNC-1
+            # governs those, not the live output every other flow shows.
+            if dialog is None or not str(line or "").strip():
+                return
+            text = str(line)
+            GLib.idle_add(dialog.append_output, text)
+            GLib.idle_add(dialog.set_status, text.strip()[:100])
+
         results, summary = execute_batch_removal(
             apps,
             progress_callback=progress_callback,
+            output_callback=output_callback,
             purge=purge,
             apt_plan=apt_plan,
             cancel=self._batch_cancel.event,
