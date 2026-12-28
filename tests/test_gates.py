@@ -118,15 +118,17 @@ class AptRemovalPlanBindingTests(unittest.TestCase):
         self.assertTrue(run.call_args.kwargs.get("plan").cap_override)
 
     def test_the_consent_never_lifts_the_critical_rule(self):
-        removed = ["sudo"] + [
+        removed = ["demo-pkg", "sudo"] + [
             f"pkg{index}" for index in range(policy.APT_MAX_REMOVALS)
         ]
-        plan = Plan(action="remove", package_ids=["sudo"],
+        plan = Plan(action="remove", package_ids=["demo-pkg"],
                     removed_preview=list(removed))
         plan.allow_over_cap()
 
         success, message, run = self._run(plan, removed)
         self.assertFalse(success)
+        # The critical rule is checked before the count cap, so the
+        # refusal is the critical one — consent lifts neither.
         self.assertIn("critical", message.lower())
         run.assert_not_called()
 

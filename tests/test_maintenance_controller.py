@@ -468,6 +468,8 @@ class CleanupFlowsControllerTests(MainWindowHarness):
         self.assertEqual(execute.call_args.kwargs.get("plan"), plan)
         reload_.assert_called_once()
         self.assertEqual(message.call_args.args[0], "Cleanup finished")
+
+    def test_flatpak_preview_without_runtimes_reports_clean(self):
         with self._which("/usr/bin/flatpak"), patch.object(
             maintenance, "get_flatpak_unused_preview",
             return_value=(True, "", ""),
@@ -635,6 +637,72 @@ class Phase6ActionGuiTests(MainWindowHarness):
         kwargs = dialog_cls.call_args.kwargs
         self.assertEqual(kwargs["confirm_label"], "Undo purge")
         self.assertEqual(kwargs["selected"], summary["packages"])
+        self.window._release_flow(flow)
+
+    def test_the_residual_purge_plan_warns_over_the_cap(self):
+        flow = self.window.begin_flow("residual purge")
+        self.assertIsNotNone(flow)
+        packages = [f"pkg{index}" for index in range(101)]
+        details = {package_id: [] for package_id in packages}
+
+        with patch.object(
+            maintenance, "ConfirmPlanDialog"
+        ) as dialog_cls, patch.object(
+            maintenance, "list_purge_backups", return_value=[]
+        ):
+            dialog_cls.return_value._on_confirm = None
+            self.controller._show_leftover_purge_plan(
+                [], packages, details, True, "simulated", "",
+                sim_purged=list(packages), flow=flow,
+            )
+
+            kwargs = dialog_cls.call_args.kwargs
+            self.assertEqual(kwargs["confirm_label"], "Purge anyway")
+            self.assertTrue(
+                any("safety limit" in text for text in kwargs["warnings"]),
+                "the safety-limit sentence must travel in the warnings",
+            )
+        self.window._release_flow(flow)
+
+    def test_the_residual_purge_plan_keeps_its_plain_label_below_the_cap(self):
+        flow = self.window.begin_flow("residual purge")
+        self.assertIsNotNone(flow)
+
+        with patch.object(
+            maintenance, "ConfirmPlanDialog"
+        ) as dialog_cls, patch.object(
+            maintenance, "list_purge_backups", return_value=[]
+        ):
+            dialog_cls.return_value._on_confirm = None
+            self.controller._show_leftover_purge_plan(
+                [], ["pkg-a"], {"pkg-a": []}, True, "simulated", "",
+                sim_purged=["pkg-a"], flow=flow,
+            )
+
+            self.assertEqual(
+                dialog_cls.call_args.kwargs["confirm_label"], "Purge"
+            )
+        self.window._release_flow(flow)
+
+    def test_the_residual_purge_worker_forwards_the_over_cap_consent(self):
+        flow = self.window.begin_flow("residual purge")
+        self.assertIsNotNone(flow)
+        flow.ask_confirmation()
+        flow.start_running()
+        dialog = Mock()
+
+        with patch.object(
+            maintenance, "purge_leftover_configs",
+            return_value=(True, "Residual configuration purged."),
+        ) as purge:
+            self._run_worker(
+                self.controller.purge_leftover_worker, dialog,
+                flow, dialog, ["pkg-a"], True,
+            )
+
+        self.assertEqual(purge.call_args.args[0], ["pkg-a"])
+        self.assertIs(purge.call_args.kwargs.get("cap_override"), True)
+        dialog.finish_results.assert_called_once()
         self.window._release_flow(flow)
 
     def test_the_repo_preview_shows_the_source_line_it_will_write(self):
