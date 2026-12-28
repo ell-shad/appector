@@ -1679,6 +1679,68 @@ class DetailsOverCapConsentTests(unittest.TestCase):
 
 
 @unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
+class DetailsRemoveButtonTests(unittest.TestCase):
+    """The details card's Remove button must actually start a removal.
+
+    ``on_remove_clicked`` used to set ``_removal_in_progress`` around
+    the dispatch, which tripped ``start_removal``'s own guard on its
+    first line: every click — from any details window, Storage Health's
+    included — returned without reaching a flow.
+    """
+
+    def setUp(self):
+        if not GTK_AVAILABLE:
+            self.skipTest("GTK 4 + a display are not available")
+        from appector.ui.details_window import DetailsWindow
+
+        self.parent = Gtk.Window()
+        self.addCleanup(self.parent.destroy)
+        app = SimpleNamespace(
+            name="Hero", manager="APT", version="1.0", source="apt",
+            package_id="hero", installed_at="", category="Apps", details="",
+        )
+        self.dialog = DetailsWindow(self.parent, app)
+        self.addCleanup(self.dialog.force_close)
+
+    def test_clicking_remove_starts_the_apt_preview(self):
+        with patch("appector.ui.details_window.run_async") as run_async:
+            self.assertIsNotNone(self.dialog.remove_button)
+
+            self.dialog.remove_button.emit("clicked")
+
+            # The APT branch took the flag and scheduled the preview —
+            # the click reached the flow instead of dying on the guard.
+            self.assertTrue(self.dialog._removal_in_progress)
+            self.assertFalse(self.dialog.remove_button.get_sensitive())
+            run_async.assert_called_once()
+            self.assertEqual(
+                run_async.call_args.kwargs.get("name"),
+                "details-apt-preview",
+            )
+
+            # The flag now belongs to the flow: a second click while the
+            # preview runs must not schedule a second worker.
+            self.dialog.remove_button.emit("clicked")
+            run_async.assert_called_once()
+
+    def test_the_button_reaches_the_non_apt_flow_too(self):
+        from appector.ui.details_window import DetailsWindow
+
+        app = SimpleNamespace(
+            name="Snapful", manager="Snap", version="1.0", source="snap",
+            package_id="snapful", installed_at="", category="Apps",
+            details="",
+        )
+        dialog = DetailsWindow(self.parent, app)
+        self.addCleanup(dialog.force_close)
+
+        with patch.object(dialog, "show_non_apt_confirm") as confirm:
+            dialog.remove_button.emit("clicked")
+
+        confirm.assert_called_once()
+
+
+@unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
 class UpdateResultsDialogTests(_MainWindowHarness, unittest.TestCase):
     """N-3: one-click "Update all" in the existing results dialog.
 
@@ -3266,6 +3328,42 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
 @unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
 class AboutDialogAndMenuTests(_MainWindowHarness, unittest.TestCase):
     """The Appector self-update check lives in About, not the menu."""
+
+    def test_the_header_offers_storage_health_and_clean_up(self):
+        # Quick access: both Tools destinations get a header button,
+        # action-linked so they share the menu items' behaviour and
+        # the shortcuts bound to the same actions.
+        health = self.window.storage_health_button
+        cleanup = self.window.cleanup_button
+
+        self.assertEqual(health.get_action_name(), "win.storage-health")
+        self.assertEqual(
+            cleanup.get_action_name(), "win.clean-package-cache"
+        )
+        # Packed into the header's end cluster — the same box as the
+        # main menu, not just constructed somewhere.
+        self.assertIsNotNone(health.get_parent())
+        self.assertIsNotNone(cleanup.get_parent())
+        self.assertIs(
+            health.get_parent(), self.window.primary_menu_btn.get_parent()
+        )
+        self.assertIs(
+            cleanup.get_parent(), self.window.primary_menu_btn.get_parent()
+        )
+        self.assertTrue(health.get_visible())
+        self.assertTrue(cleanup.get_visible())
+
+        with patch.object(
+            self.window.storage_health_page, "open"
+        ) as health_open:
+            self.window.activate_action("win.storage-health", None)
+        health_open.assert_called_once()
+
+        with patch.object(
+            self.window.maintenance, "on_package_cleanup_clicked"
+        ) as cleanup_open:
+            self.window.activate_action("win.clean-package-cache", None)
+        cleanup_open.assert_called_once()
 
     @classmethod
     def _menu_labels(cls, menu):
