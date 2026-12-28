@@ -50,6 +50,19 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.6.0" date="2026-12-28">
+      <description>
+        <p>Cleanup, storage-health and headless-commands release.</p>
+        <ul>
+          <li>Headless verbs: appector list/updates/leftovers for reports and appector install for plan-bound installs, with man pages.</li>
+          <li>Storage-health Tools page with a disk-usage treemap, plus system-scope leftovers and disabled Snap revisions cleanup.</li>
+          <li>Clean up… chooser: type-ahead filter, update-all controls, a post-removal report, and folders left by uninstalled apps with opt-in auto-remove.</li>
+          <li>Changelog pane behind every "Update available" flag, Ctrl+Shift+C for Clean up…, and a main table that remembers its layout.</li>
+          <li>The APT safety limit became a one-shot, logged "Remove anyway" override bound into the confirmed plan; critical packages remain protected.</li>
+          <li>Background update checks are on by default and can be turned off in Settings…</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.5.0" date="2026-12-21">
       <description>
         <p>Update, backup/restore and privileged-helper safety release.</p>
