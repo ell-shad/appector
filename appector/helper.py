@@ -766,6 +766,17 @@ class EventStream:
         return payload
 
 
+def _emit_package_result(stream, package, ok, message):
+    """Report one package's outcome to the caller as its own event.
+
+    A stream without ``emit`` (a defensive call path) skips silently;
+    the group outcome still travels in the result event.
+    """
+    emit = getattr(stream, "emit", None)
+    if emit is not None:
+        emit("package", package=package, ok=ok, message=message)
+
+
 def _run_streaming(stream, cmd, uses_apt):
     """Run one command as root, streaming output as JSON events."""
     from ._proc import run as run_command
@@ -1203,21 +1214,73 @@ def handle_remove_apt(request, stream):
 
     command = _apt_command(apt_get, [action], packages)
     result = _run_streaming(stream, command, uses_apt=True)
-    # ASYNC-1: the dialog gets a sentence — the streamed run itself is
-    # already shown line by line in the output pane. The backup note is
-    # curated text this handler wrote, so it stays.
-    message = (
-        "Removed."
-        if result.success
-        else describe_exit(result.returncode, result.output, "APT removal")
-    )
+    if result.success:
+        ok, message = True, "Removed."
+    elif getattr(stream, "cancelled", False):
+        # ASYNC-1: the dialog gets a sentence — the streamed run itself is
+        # already shown line by line in the output pane. The backup note is
+        # curated text this handler wrote, so it stays.
+        ok, message = False, describe_exit(
+            result.returncode, result.output, "APT removal"
+        )
+    else:
+        # Isolation: one package apt refuses must not cancel the rest of
+        # the confirmed batch. Each retry removes a subset of the
+        # confirmed plan, so the S4 binding still holds; every outcome
+        # travels back as its own event, so the caller labels each app
+        # with its own result.
+        ok, message = _remove_apt_isolated(
+            stream, apt_get, action, packages, result
+        )
     if backup_note:
         message = f"{message}\n\n{backup_note}"
     return {
-        "ok": result.success,
+        "ok": ok,
         "message": message,
         "returncode": result.returncode,
     }
+
+
+def _remove_apt_isolated(stream, apt_get, action, packages, batch_result):
+    """Retry a refused batch one package at a time; report each outcome.
+
+    Returns ``(ok, message)``: ok only once every package is removed, and
+    a sentence that names what is still in the way — with the first
+    failure's mapped reason attached, so a caller that never saw the
+    per-package events still learns why, never apt's raw output. A run
+    the user cancelled emits nothing, so the caller can still call that
+    package cancelled rather than failed.
+    """
+    failed = []
+    for package in packages:
+        if getattr(stream, "cancelled", False):
+            break
+        single = _run_streaming(
+            stream, _apt_command(apt_get, [action], [package]), uses_apt=True
+        )
+        reason = (
+            "Removed."
+            if single.success
+            else describe_exit(single.returncode, single.output, "APT removal")
+        )
+        if not getattr(single, "cancelled", False):
+            _emit_package_result(stream, package, single.success, reason)
+        if not single.success:
+            failed.append((package, reason))
+    if getattr(stream, "cancelled", False):
+        return False, describe_exit(
+            batch_result.returncode, batch_result.output, "APT removal"
+        )
+    if not failed:
+        return True, "Removed."
+    shown = ", ".join(package for package, _reason in failed[:10])
+    if len(failed) > 10:
+        shown += "…"
+    first_reason = failed[0][1].splitlines()[0]
+    return False, (
+        f"{len(failed)} of {len(packages)} package(s) could not be "
+        f"removed: {shown}.\n\n{first_reason}"
+    )
 
 
 def handle_purge_residual(request, stream):
@@ -1582,11 +1645,30 @@ def handle_remove_snap(request, stream):
     results = []
     ok_all = True
     for package in request["packages"]:
+        if getattr(stream, "cancelled", False):
+            break
         result = _run_streaming(
             stream, [snap, "remove", "--", package], uses_apt=False
         )
         results.append((package, result.success))
         ok_all = ok_all and result.success
+        # One outcome per snap: the caller labels each app with its own
+        # result instead of the group's worst case. A run the user
+        # cancelled emits nothing, so the caller can still call it
+        # cancelled rather than failed.
+        if not getattr(result, "cancelled", False):
+            _emit_package_result(
+                stream,
+                package,
+                result.success,
+                (
+                    "Removed."
+                    if result.success
+                    else describe_exit(
+                        result.returncode, result.output, "Snap removal"
+                    )
+                ),
+            )
     message = "\n".join(
         f"{'OK' if success else 'FAILED'} {package}"
         for package, success in results
@@ -1729,17 +1811,45 @@ def handle_remove_flatpak_system(request, stream):
         return {"ok": False, "message": "flatpak is not available."}
     installation = request.get("installation", "system")
     scope = ["--system"] if installation == "system" else [f"--installation={installation}"]
-    command = [flatpak, "uninstall", "-y", *scope, "--", *request["packages"]]
-    result = _run_streaming(stream, command, uses_apt=False)
-    # ASYNC-1: a sentence, never flatpak's raw output.
-    return {
-        "ok": result.success,
-        "message": (
-            "Removed."
-            if result.success
-            else describe_exit(result.returncode, result.output, "Flatpak removal")
-        ),
-    }
+    # One ref per run with its own outcome: flatpak resolves every ref
+    # before uninstalling, so one unknown ref would otherwise cancel the
+    # whole group's removal.
+    results = []
+    ok_all = True
+    for package in request["packages"]:
+        if getattr(stream, "cancelled", False):
+            break
+        result = _run_streaming(
+            stream,
+            [flatpak, "uninstall", "-y", *scope, "--", package],
+            uses_apt=False,
+        )
+        results.append((package, result.success))
+        ok_all = ok_all and result.success
+        if not getattr(result, "cancelled", False):
+            _emit_package_result(
+                stream,
+                package,
+                result.success,
+                (
+                    "Removed."
+                    if result.success
+                    else describe_exit(
+                        result.returncode, result.output, "Flatpak removal"
+                    )
+                ),
+            )
+    if ok_all and len(results) == len(request["packages"]):
+        message = "Removed."
+    else:
+        message = "\n".join(
+            f"{'OK' if success else 'FAILED'} {package}"
+            for package, success in results
+        )
+    # ASYNC-1: a sentence on success; on failure the OK/FAILED lines name
+    # the refs (the per-package events carry each reason), never the raw
+    # stream.
+    return {"ok": ok_all, "message": message}
 
 
 def handle_apt_autoremove(request, stream):

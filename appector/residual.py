@@ -110,6 +110,55 @@ CONFFILE_LINE_RE = re.compile(
     re.MULTILINE,
 )
 
+# dpkg replaces the checksum with a marker when it has none: a conffile
+# added by the running upgrade ("newconffile", dpkg's NEWCONFFILEFLAG),
+# an empty hash ("-"), or a file that does not exist ("nonexistent").
+# Trailing words are conffile flags such as "obsolete" or
+# "remove-on-upgrade" (deb-conffiles(5), dpkg 1.20.6) — the form that
+# blocked a whole purge when this parser demanded an md5.
+CONFFILE_FLAGGED_RE = re.compile(
+    r"^[ \t]*(/.+?)[ \t]+(?:newconffile|-|nonexistent)"
+    r"(?:[ \t]+[a-z0-9][a-z0-9-]*)*$",
+    re.MULTILINE,
+)
+
+
+def parse_conffile_line(line):
+    """Parse one ``dpkg-query ${Conffiles}`` record into ``(path, md5)``.
+
+    Returns None for a line that is not a record (blank or noise), and
+    raises ValueError for a line that looks like a record but cannot be
+    parsed safely — callers turn that into a hard refusal rather than
+    guessing which file a purge would delete. A flagged record carries
+    no checksum, so its second field is returned as an empty md5.
+    """
+    match = CONFFILE_LINE_RE.match(line)
+    if match:
+        return match.group(1), match.group(2)
+    match = CONFFILE_FLAGGED_RE.match(line)
+    if match:
+        return match.group(1), ""
+    if line.lstrip().startswith("/"):
+        raise ValueError(line)
+    return None
+
+
+def find_conffile_paths(text):
+    """Conffile paths from ``dpkg-query`` output, flagged records included.
+
+    Lenient by design: used for previews that list what they can parse
+    instead of refusing the whole listing on one odd line.
+    """
+    paths = []
+    for line in text.splitlines():
+        try:
+            parsed = parse_conffile_line(line)
+        except ValueError:
+            continue
+        if parsed is not None:
+            paths.append(parsed[0])
+    return paths
+
 
 def _dpkg_query_command():
     """The absolute ``dpkg-query`` path, or ``None`` when it is missing.
@@ -210,15 +259,15 @@ def _dpkg_conffile_entries(package_id, timeout=30):
     for line in result.stdout.splitlines():
         if not line.strip():
             continue
-        match = CONFFILE_LINE_RE.match(line)
-        if not match:
-            if line.lstrip().startswith("/"):
-                raise OSError(
-                    "Could not safely parse dpkg conffile entry for "
-                    f"{package_id}: {line}"
-                )
-            continue
-        entries.append((match.group(1), match.group(2)))
+        try:
+            parsed = parse_conffile_line(line)
+        except ValueError:
+            raise OSError(
+                "Could not safely parse dpkg conffile entry for "
+                f"{package_id}: {line}"
+            ) from None
+        if parsed is not None:
+            entries.append(parsed)
     return entries
 
 

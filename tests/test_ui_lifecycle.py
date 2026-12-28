@@ -993,8 +993,13 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             "blocked_keys": set(),
             "removed_packages": list(cascade),
             "warnings": [warning],
-            "plan": {"simulate": "passed"},
+            "plan": Plan(
+                action="batch-remove",
+                package_ids=["vim", "nano"],
+                removed_preview=list(cascade),
+            ),
         }
+        original_plan_hash = apt_preview["plan"].plan_hash
         prepare = Mock(return_value=apt_preview)
         results = [(app, True, "removed") for app in apps]
         execution = Mock(return_value=(results, "Removed 2 apps."))
@@ -1071,6 +1076,19 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
                 apt_preview["plan"],
                 "the confirmed simulation plan did not reach the executor",
             )
+            apt_plan = execution.call_args.kwargs.get("apt_plan")
+            self.assertEqual(
+                apt_plan.action,
+                "batch-purge",
+                "confirming with purge ticked must re-bind the plan to "
+                "the operation the user consented to",
+            )
+            self.assertNotEqual(
+                apt_plan.plan_hash,
+                original_plan_hash,
+                "the re-bound operation must travel in a fresh plan hash",
+            )
+            self.assertEqual(apt_plan.plan_hash, apt_plan.compute_hash())
 
             self.assertTrue(_wait_until(lambda: self.window.marked_keys == set()))
             flow.message.assert_called_once()

@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from appector import actions, policy, residual
@@ -112,6 +113,84 @@ class ResidualValidationTests(unittest.TestCase):
         self.assertEqual(
             [m.group(1) for m in residual.CONFFILE_LINE_RE.finditer(output)],
             ["/etc/ok.conf"],
+        )
+
+    def test_flagged_conffile_record_parses_without_an_md5(self):
+        # dpkg 1.20.6+ declarative conffile removal: the checksum field
+        # carries a marker instead, and flags follow (deb-conffiles(5)).
+        # This exact line blocked every purge with "Could not safely
+        # parse dpkg conffile entry".
+        parsed = residual.parse_conffile_line(
+            "/etc/dbus-1/system.d/org.mate.CPUFreqSelector.conf "
+            "newconffile remove-on-upgrade"
+        )
+        self.assertEqual(
+            parsed,
+            (
+                "/etc/dbus-1/system.d/org.mate.CPUFreqSelector.conf",
+                "",
+            ),
+        )
+
+    def test_conffile_markers_and_trailing_flags_parse(self):
+        self.assertEqual(
+            residual.parse_conffile_line("/etc/sysctl.conf newconffile"),
+            ("/etc/sysctl.conf", ""),
+        )
+        self.assertEqual(
+            residual.parse_conffile_line("/etc/empty.conf -"),
+            ("/etc/empty.conf", ""),
+        )
+        self.assertEqual(
+            residual.parse_conffile_line("/etc/gone.conf nonexistent"),
+            ("/etc/gone.conf", ""),
+        )
+        self.assertEqual(
+            residual.parse_conffile_line(
+                "/etc/old.conf 0123456789abcdef0123456789abcdef obsolete"
+            ),
+            ("/etc/old.conf", "0123456789abcdef0123456789abcdef"),
+        )
+
+    def test_unparsable_conffile_record_still_refuses(self):
+        with self.assertRaises(ValueError):
+            residual.parse_conffile_line("/etc/foo not-a-record")
+        with self.assertRaises(ValueError):
+            residual.parse_conffile_line("/etc/foo newconffile ???")
+
+    def test_noise_lines_are_not_records(self):
+        self.assertIsNone(residual.parse_conffile_line(""))
+        self.assertIsNone(residual.parse_conffile_line("  Reading lists..."))
+
+    def test_find_conffile_paths_includes_flagged_records(self):
+        output = (
+            "/etc/a.conf 0123456789abcdef0123456789abcdef\n"
+            "/etc/b.conf newconffile remove-on-upgrade\n"
+            "not-a-path noise\n"
+            "/etc/c.conf 0123456789abcdef0123456789abcdef obsolete\n"
+        )
+        self.assertEqual(
+            residual.find_conffile_paths(output),
+            ["/etc/a.conf", "/etc/b.conf", "/etc/c.conf"],
+        )
+
+    def test_conffile_entries_from_dpkg_query_include_flagged_records(self):
+        stdout = (
+            "/etc/keep.conf 0123456789abcdef0123456789abcdef\n"
+            "/etc/drop.conf newconffile remove-on-upgrade\n"
+        )
+        completed = SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+        with (
+            patch.object(residual, "_dpkg_query_command", return_value="q"),
+            patch.object(residual.subprocess, "run", return_value=completed),
+        ):
+            entries = residual._dpkg_conffile_entries("some-pkg")
+        self.assertEqual(
+            entries,
+            [
+                ("/etc/keep.conf", "0123456789abcdef0123456789abcdef"),
+                ("/etc/drop.conf", ""),
+            ],
         )
 
     def test_purge_blocks_invalid_names_without_touching_system(self):
