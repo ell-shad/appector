@@ -234,6 +234,7 @@ def _plan_payload(plan: Plan | None) -> dict | None:
         "text": "",
         "plan_hash": plan.plan_hash,
         "effects": list(plan.effects),
+        "cap_override": plan.cap_override,
     }
 
 

@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from appector import _proc, actions, policy, scanners
+from appector.plans import Plan
 from appector.helper_client import HelperUnavailable
 
 
@@ -234,7 +235,7 @@ class UX1AptLockAdvisoryTests(unittest.TestCase):
             patch("appector.actions._log_action"),
         ):
             success, message = actions.execute_apt_removal(
-                self._apt_app(), plan=object()
+                self._apt_app(), plan=Plan(action="remove")
             )
         self.assertFalse(success)
         self.assertIn("Another package manager", message)
@@ -261,7 +262,7 @@ class UX1AptLockAdvisoryTests(unittest.TestCase):
             patch("appector.actions._log_action"),
         ):
             success, message = actions.execute_apt_removal(
-                self._apt_app(), plan=object()
+                self._apt_app(), plan=Plan(action="remove")
             )
         self.assertFalse(success)
         self.assertIn("Another package manager", message)

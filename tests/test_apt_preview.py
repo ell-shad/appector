@@ -10,6 +10,7 @@ confirmation and critical-package and size checks, the plan — runs for real.
 import unittest
 from unittest.mock import patch
 
+from appector import plans
 from appector.actions import (
     app_key,
     prepare_apt_batch_preview,
@@ -245,7 +246,7 @@ class SafetyLimitTests(unittest.TestCase):
         self.assertEqual(preview["blocked_keys"], {"APT::nano", "APT::vim"})
         self.assertIsNone(preview["plan"])
 
-    def test_a_cascade_over_the_limit_blocks_the_batch(self):
+    def test_a_cascade_over_the_limit_is_a_consent_not_a_dead_end(self):
         removed = ["nano"] + [
             f"package{index}" for index in range(APT_MAX_REMOVALS)
         ]
@@ -257,14 +258,72 @@ class SafetyLimitTests(unittest.TestCase):
         ):
             preview = prepare_apt_batch_preview([_apt("Nano", "nano")])
 
-        self.assertFalse(preview["apt_ok"])
-        self.assertIn(str(len(removed)), preview["preview"])
-        self.assertIn(str(APT_MAX_REMOVALS), preview["preview"])
-        self.assertEqual(
-            preview["blocked"],
-            [("Nano", "Too many packages would be removed.")],
-        )
-        self.assertIsNone(preview["plan"])
+        # The preview survives with a warning instead of blocking. The
+        # plan stays clean: the consent is the confirm dialog's
+        # "Remove anyway" press, not the preview itself.
+        self.assertTrue(preview["apt_ok"])
+        self.assertTrue(preview["over_cap"])
+        self.assertEqual(preview["blocked"], [])
+        warning = "\n".join(preview["warnings"])
+        self.assertIn(str(len(removed)), warning)
+        self.assertIn(str(APT_MAX_REMOVALS), warning)
+
+        plan = preview["plan"]
+        self.assertIsNotNone(plan)
+        self.assertFalse(plan.cap_override)
+        self.assertEqual(plan.removed_preview, removed)
+
+        # Without the bound consent the execution gate refuses; with it
+        # (the flag is part of the plan hash) the very same plan passes.
+        ok, message = plans.check_apt_removal_plan(plan, ["nano"], removed)
+        self.assertFalse(ok)
+        self.assertIn("safety limit", message)
+
+        plan.allow_over_cap()
+        ok, message = plans.check_apt_removal_plan(plan, ["nano"], removed)
+        self.assertTrue(ok, message)
+
+    def test_marking_more_apps_than_the_limit_needs_the_same_consent(self):
+        apps = [
+            _apt(f"App{index}", f"pkg{index}")
+            for index in range(APT_MAX_REMOVALS + 1)
+        ]
+        removed = [f"pkg{index}" for index in range(APT_MAX_REMOVALS + 1)]
+
+        with patch(
+            "appector.actions.simulate_apt_remove_multiple",
+            return_value=(True, "simulated", removed),
+        ):
+            preview = prepare_apt_batch_preview(apps)
+
+        self.assertTrue(preview["apt_ok"])
+        self.assertTrue(preview["over_cap"])
+        self.assertEqual(preview["blocked"], [])
+        self.assertFalse(preview["plan"].cap_override)
+
+    def test_a_single_removal_over_the_limit_warns_and_needs_consent(self):
+        removed = ["nano"] + [
+            f"package{index}" for index in range(APT_MAX_REMOVALS)
+        ]
+
+        with patch(
+            "appector.actions.simulate_apt_remove_multiple",
+            return_value=(True, "simulated", removed),
+        ):
+            success, message, plan, warnings = prepare_apt_removal(
+                _apt("Nano", "nano")
+            )
+
+        self.assertTrue(success, message)
+        self.assertIn("safety limit", warnings)
+        self.assertFalse(plan.cap_override)
+
+        ok, _message = plans.check_apt_removal_plan(plan, ["nano"], removed)
+        self.assertFalse(ok)
+
+        plan.allow_over_cap()
+        ok, message = plans.check_apt_removal_plan(plan, ["nano"], removed)
+        self.assertTrue(ok, message)
 
 
 class CascadeFormattingTests(unittest.TestCase):

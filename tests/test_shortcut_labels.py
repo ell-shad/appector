@@ -22,7 +22,7 @@ import unittest
 import uuid
 from unittest.mock import Mock, patch
 
-from appector.ui.shortcuts import SHORTCUT_GROUPS
+from appector.ui.shortcuts import SHORTCUT_ACCELERATORS, SHORTCUT_GROUPS
 
 try:
     import gi
@@ -56,11 +56,37 @@ MENU_VOCABULARY = (
     ("win.settings", "Settings…", None),
     ("win.about", "About Appector", None),
     ("app.quit", "Quit", None),
+    # The Clean up… chooser (Tools menu) and the residuals row inside it:
+    # one vocabulary from menu to shortcuts window.
+    ("win.clean-package-cache", "Clean up…", "Clean up"),
     # The residuals shortcut opens the Clean up… chooser row (the old
     # "Cleanup and residuals" menu entry is gone; the row label is the
     # vocabulary now).
     ("win.cleanup-residuals", None, "Residual configurations"),
 )
+
+
+class ShortcutBindingPins(unittest.TestCase):
+    """The keybindings themselves, not only their labels (N-4)."""
+
+    def test_the_clean_up_chooser_opens_with_ctrl_shift_c(self):
+        accels = dict(SHORTCUT_ACCELERATORS)
+        self.assertEqual(
+            accels.get("win.clean-package-cache"),
+            ["<Ctrl><Shift>c"],
+        )
+
+    def test_the_clean_up_binding_does_not_collide(self):
+        seen = {}
+        for action, accelerators in SHORTCUT_ACCELERATORS:
+            for accelerator in accelerators:
+                with self.subTest(accelerator=accelerator):
+                    self.assertNotIn(
+                        accelerator, seen,
+                        f"{accelerator} is bound to both {seen.get(accelerator)} "
+                        f"and {action}",
+                    )
+                    seen[accelerator] = action
 
 
 def _application():

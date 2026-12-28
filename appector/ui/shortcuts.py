@@ -10,6 +10,7 @@ SHORTCUT_ACCELERATORS = (
     ("win.toggle-search", ["<Ctrl>f"]),
     ("win.refresh", ["<Ctrl>r"]),
     ("win.install", ["<Ctrl>o"]),
+    ("win.clean-package-cache", ["<Ctrl><Shift>c"]),
     ("win.cleanup-residuals", ["<Ctrl><Shift>k"]),
     ("win.show-log", ["<Ctrl>l"]),
     ("win.check-updates", ["<Ctrl>u"]),
@@ -33,6 +34,9 @@ SHORTCUT_GROUPS = (
             ("Search apps", "win.toggle-search"),
             ("Refresh installed app list", "win.refresh"),
             ("Install apps", "win.install"),
+            # The chooser itself (Tools → Clean up…): the parent of every
+            # cleaner row, including the residuals one below.
+            ("Clean up", "win.clean-package-cache"),
             # Single-source label for what the shortcut really opens:
             # the residuals dialog, now reachable as a row inside the
             # one Clean up… chooser (the old "Cleanup and residuals"

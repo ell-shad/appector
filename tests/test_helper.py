@@ -140,6 +140,54 @@ class ValidationTests(unittest.TestCase):
         with self.assertRaises(RequestError):
             validate_request(_request(packages=[f"pkg{i}" for i in range(200)]))
 
+    def test_an_over_cap_plan_lifts_the_request_ceiling(self):
+        """The one-shot consent raises the request cap to the plan cap.
+
+        The client's own payload builder serialises the plan, so the flag
+        and the hash it is bound to travel exactly as the real flow sends
+        them.
+        """
+        packages = [f"pkg{index}" for index in range(150)]
+        plan = Plan(action="remove", package_ids=packages,
+                    removed_preview=packages)
+        plan.allow_over_cap()
+
+        request = _request(packages=packages)
+        request["plan"] = helper_client._plan_payload(plan)
+        request["plan_hash"] = plan.plan_hash
+
+        normalized = validate_request(request)
+        self.assertTrue(normalized["plan"].cap_override)
+
+    def test_the_same_list_without_the_consent_is_still_rejected(self):
+        packages = [f"pkg{index}" for index in range(150)]
+        plan = Plan(action="remove", package_ids=packages,
+                    removed_preview=packages)
+
+        request = _request(packages=packages)
+        request["plan"] = helper_client._plan_payload(plan)
+        request["plan_hash"] = plan.plan_hash
+
+        with self.assertRaises(RequestError):
+            validate_request(request)
+
+    def test_cap_override_must_be_a_boolean(self):
+        # Coercion is not validation: "yes" is truthy but not a JSON
+        # boolean, so it may not relax the cap.
+        request = _request()
+        request["plan"]["cap_override"] = "yes"
+        with self.assertRaises(RequestError) as caught:
+            validate_request(request)
+        self.assertIn("cap_override", str(caught.exception))
+
+    def test_a_cap_override_with_a_stale_hash_is_rejected(self):
+        # The flag is part of the hashed payload: flipping it without
+        # re-hashing fails the very hash check the consent relies on.
+        request = _request()
+        request["plan"]["cap_override"] = True
+        with self.assertRaises(RequestError):
+            validate_request(request)
+
     def test_missing_plan_is_rejected_for_apt_actions(self):
         request = _request()
         del request["plan"]

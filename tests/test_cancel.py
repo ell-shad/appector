@@ -472,6 +472,7 @@ class CancellationReviewTests(unittest.TestCase):
 
     def test_autoremove_forwards_cancel_and_reports_cancellation(self):
         from appector import actions
+        from appector.plans import Plan
 
         cancel = threading.Event()
         result = helper_client.HelperResult(
@@ -489,7 +490,7 @@ class CancellationReviewTests(unittest.TestCase):
             ) as run,
         ):
             success, message = actions.execute_apt_autoremove(
-                plan=object(), cancel=cancel
+                plan=Plan(action="autoremove"), cancel=cancel
             )
 
         self.assertFalse(success)
@@ -611,6 +612,7 @@ class CancellationReviewTests(unittest.TestCase):
 
     def test_single_item_apt_removal_forwards_cancel(self):
         from appector import actions
+        from appector.plans import Plan
 
         cancel = threading.Event()
         app = types.SimpleNamespace(
@@ -638,7 +640,7 @@ class CancellationReviewTests(unittest.TestCase):
             ) as run,
         ):
             success, message = actions.execute_apt_removal(
-                app, plan=object(), cancel=cancel
+                app, plan=Plan(action="remove"), cancel=cancel
             )
 
         self.assertFalse(success)

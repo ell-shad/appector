@@ -24,6 +24,7 @@ from unittest.mock import Mock, patch
 from appector.actions import CANCELLED_MESSAGE, app_key
 from appector.flow import InvalidTransition
 from appector.models import AppEntry
+from appector.plans import Plan
 
 try:
     import gi
@@ -1076,6 +1077,71 @@ class MarkPreviewConfirmExecuteTests(_MainWindowHarness, unittest.TestCase):
             self.assertEqual(flow.message.call_args.args[0], "Removal finished")
             self.assertEqual(flow.requests[-1], "scan")
 
+    def test_an_over_cap_batch_is_confirmed_only_by_name(self):
+        apps = [
+            AppEntry(
+                name="Vim",
+                manager="APT",
+                source="Ubuntu 24.04",
+                package_id="vim",
+                version="2:9.1.0",
+            )
+        ]
+        self._select_and_mark(apps)
+
+        removed = ["vim"] + [f"pkg{index}" for index in range(100)]
+        plan = Plan(
+            action="batch-remove",
+            package_ids=["vim"],
+            removed_preview=list(removed),
+        )
+        apt_preview = {
+            "has_apt": True,
+            "apt_ok": True,
+            "preview": "The following packages will be REMOVED:\n  "
+            + " ".join(removed),
+            "blocked": [],
+            "blocked_keys": set(),
+            "removed_packages": list(removed),
+            "warnings": [
+                "Over the safety limit: 101 packages would be removed; "
+                "the safety limit is 100."
+            ],
+            "over_cap": True,
+            "plan": plan,
+        }
+        prepare = Mock(return_value=apt_preview)
+        results = [(app, True, "removed") for app in apps]
+        execution = Mock(return_value=(results, "Removed 1 app."))
+
+        with self._removal_workflow(execution, prepare=prepare) as flow:
+            self.window.on_remove_marked_clicked()
+
+            self.assertTrue(
+                _wait_until(lambda: len(flow.confirm_dialogs) == 1),
+                "the over-cap preview never reached a confirm dialog",
+            )
+            self.assertEqual(flow.plans["confirm_label"], "Remove anyway")
+            self.assertIn("safety limit", flow.plans["warnings"][0])
+            self.assertFalse(
+                plan.cap_override,
+                "the preview must not bind the consent itself",
+            )
+
+            flow.confirm_dialogs[0]._on_confirm_clicked(
+                flow.confirm_dialogs[0]._confirm_button
+            )
+
+            self.assertTrue(
+                plan.cap_override,
+                "the destructive press never bound the consent",
+            )
+            self.assertEqual(
+                execution.call_args.kwargs.get("apt_plan"), plan
+            )
+            self.assertTrue(_wait_until(lambda: self.window.marked_keys == set()))
+            flow.message.assert_called_once()
+
     def test_blocked_and_unsafe_apt_items_are_dropped_with_a_reason(self):
         # Bash is refused by the safety policy, the second id apt would refuse
         # itself, and Nano is the only item that should survive.
@@ -1525,6 +1591,73 @@ class DetailsAutoCleanTests(unittest.TestCase):
         # finished removal.
         show_result.assert_called_once_with(True, "Hero removed.")
         close.assert_called_once()
+
+
+@unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
+class DetailsOverCapConsentTests(unittest.TestCase):
+    """The over-cap single removal is confirmed by name, then bound.
+
+    The plan stays clean through the preview; only the destructive
+    "Remove anyway" press calls ``allow_over_cap``, folding the consent
+    into the plan hash before the execution worker — and then the root
+    side — ever sees the plan.
+    """
+
+    def setUp(self):
+        if not GTK_AVAILABLE:
+            self.skipTest("GTK 4 + a display are not available")
+        from appector.ui.details_window import DetailsWindow
+
+        self.parent = Gtk.Window()
+        self.addCleanup(self.parent.destroy)
+        app = SimpleNamespace(
+            name="Hero", manager="APT", version="1.0", source="apt",
+            package_id="hero", installed_at="", category="Apps", details="",
+        )
+        self.dialog = DetailsWindow(self.parent, app)
+        self.addCleanup(self.dialog.force_close)
+
+    def test_an_over_cap_cascade_confirms_with_remove_anyway(self):
+        import appector.ui.details_window as details_module
+
+        removed = ["hero"] + [f"pkg{index}" for index in range(100)]
+        plan = Plan(
+            action="remove",
+            package_ids=["hero"],
+            removed_preview=list(removed),
+        )
+        message = (
+            "APT simulation preview:\n\n"
+            "The following packages will be removed:\n\n"
+            + "\n".join(f"• {entry}" for entry in removed)
+        )
+        warnings = (
+            "Over the safety limit: 101 packages would be removed; the "
+            "safety limit is 100. Review the full list and confirm to "
+            "proceed anyway."
+        )
+
+        with patch.object(details_module, "ConfirmPlanDialog") as dialog_cls, \
+                patch.object(details_module, "run_async") as run_async:
+            dialog_cls.return_value._on_confirm = None
+            self.dialog.on_apt_simulation_finished(
+                None, True, message, plan, warnings
+            )
+
+            kwargs = dialog_cls.call_args.kwargs
+            self.assertEqual(kwargs["confirm_label"], "Remove anyway")
+            self.assertIn("safety limit", kwargs["warnings"][0])
+            self.assertFalse(plan.cap_override)
+
+            # The destructive press is the consent: it binds before the
+            # execution worker is scheduled.
+            dialog_cls.return_value._on_confirm()
+            self.assertTrue(plan.cap_override)
+            run_async.assert_called_once()
+            self.assertEqual(
+                run_async.call_args.kwargs.get("name"),
+                "details-apt-removal",
+            )
 
 
 @unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
