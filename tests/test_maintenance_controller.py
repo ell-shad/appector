@@ -1424,6 +1424,14 @@ class AppLeftoverFlowTests(MainWindowHarness):
 
     def test_a_failed_folder_ends_the_flow_failed_for_review(self):
         leftover = self._leftover(self.root)
+        # A dialog only opens two frame ticks after it maps, and a close
+        # before that is silently dropped — no "closed" means the gate
+        # would never free. Real windows are always mapped, so show this
+        # one like the other windowed tests do.
+        self.window.present()
+        self.assertTrue(
+            _wait_until(lambda: self.window.get_mapped()), "window must map"
+        )
         with self._scan_finds([leftover]), self._plan_dialog() as plan_cls, \
                 patch.object(
                     maintenance.app_leftovers,
@@ -1449,8 +1457,16 @@ class AppLeftoverFlowTests(MainWindowHarness):
                 "the flow must end failed",
             )
             # The failure dialog stays up for review; closing it is what
-            # frees the gate (CONCUR-1).
-            self.window.coordinator.dialog.close()
+            # frees the gate (CONCUR-1). Wait until the dialog has mapped
+            # and pumped real frames, so libadwaita has actually opened
+            # it and the close is not dropped.
+            dialog = self.window.coordinator.dialog
+            self.assertTrue(
+                _wait_until(lambda: dialog.get_mapped()),
+                "the review dialog must map",
+            )
+            _wait_until(lambda: False, timeout=0.2)  # pump real frames
+            dialog.close()
             self.assertTrue(
                 _wait_until(lambda: not self.window.coordinator.busy),
                 "closing the review dialog must free the gate",
