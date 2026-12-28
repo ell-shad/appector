@@ -675,6 +675,213 @@ class RemovePurgeBackupTests(unittest.TestCase):
         self.assertEqual(events[0][1]["files"], 2)
 
 
+class PerPackageIsolationTests(unittest.TestCase):
+    """One refused package must not cancel the rest of its group."""
+
+    @staticmethod
+    def _stream():
+        stream = io.StringIO()
+        events = []
+        stream.emit = lambda kind, **fields: events.append((kind, fields))
+        return stream, events
+
+    @staticmethod
+    def _apt_patches():
+        return (
+            patch("appector.helper.shutil.which",
+                  return_value="/usr/bin/apt-get"),
+            patch("appector.helper._simulate_apt",
+                  return_value=(0, "Remv p1 p2 p3", ["p1", "p2", "p3"])),
+            patch("appector.helper._critical_apt_gate", return_value=(True, "")),
+        )
+
+    def test_failed_apt_batch_retries_each_package_and_reports_each(self):
+        stream, events = self._stream()
+        outcomes = [
+            # The whole-batch run apt refused…
+            SimpleNamespace(success=False, output="Reading lists...",
+                            returncode=100),
+            # …then one retry per package: p1 and p3 go, p2 stays.
+            SimpleNamespace(success=True, output="", returncode=0),
+            SimpleNamespace(success=False, output="E: p2 is held",
+                            returncode=100),
+            SimpleNamespace(success=True, output="", returncode=0),
+        ]
+        commands = []
+
+        def fake_stream(_stream, command, uses_apt=True):
+            commands.append(command)
+            return outcomes[len(commands) - 1]
+
+        which, simulate, gate = self._apt_patches()
+        with (
+            which,
+            simulate,
+            gate,
+            patch("appector.helper._run_streaming",
+                  side_effect=fake_stream),
+        ):
+            result = helper.handle_remove_apt(
+                {"packages": ["p1", "p2", "p3"], "plan": None,
+                 "purge": False},
+                stream,
+            )
+
+        self.assertFalse(result["ok"])
+        # One batch run plus one retry per package — not one run total.
+        self.assertEqual(len(commands), 4)
+        self.assertEqual(
+            [command[-1] for command in commands[1:]], ["p1", "p2", "p3"]
+        )
+        self.assertIn("1 of 3 package(s) could not be removed", result["message"])
+        self.assertIn("p2", result["message"])
+        self.assertNotIn("Reading lists", result["message"])
+
+        package_events = [
+            fields for kind, fields in events if kind == "package"
+        ]
+        self.assertEqual(
+            [(fields["package"], fields["ok"]) for fields in package_events],
+            [("p1", True), ("p2", False), ("p3", True)],
+        )
+        # The failed package carries its own mapped reason, never raw apt.
+        self.assertIn("E: p2 is held", package_events[1]["message"])
+        self.assertNotIn("Reading lists", package_events[1]["message"])
+
+    def test_successful_apt_batch_stays_one_run_without_events(self):
+        stream, events = self._stream()
+        runs = []
+
+        def fake_stream(_stream, command, uses_apt=True):
+            runs.append(command)
+            return SimpleNamespace(success=True, output="", returncode=0)
+
+        which, simulate, gate = self._apt_patches()
+        with (
+            which,
+            simulate,
+            gate,
+            patch("appector.helper._run_streaming",
+                  side_effect=fake_stream),
+        ):
+            result = helper.handle_remove_apt(
+                {"packages": ["p1", "p2", "p3"], "plan": None,
+                 "purge": False},
+                stream,
+            )
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["message"], "Removed.")
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(
+            [fields for kind, fields in events if kind == "package"], []
+        )
+
+    def test_cancelled_apt_batch_does_not_retry(self):
+        stream, events = self._stream()
+        runs = []
+
+        def fake_stream(_stream, command, uses_apt=True):
+            runs.append(command)
+            stream.cancelled = True
+            return SimpleNamespace(success=False, output="", returncode=130,
+                                   cancelled=True)
+
+        which, simulate, gate = self._apt_patches()
+        with (
+            which,
+            simulate,
+            gate,
+            patch("appector.helper._run_streaming",
+                  side_effect=fake_stream),
+        ):
+            result = helper.handle_remove_apt(
+                {"packages": ["p1", "p2"], "plan": None, "purge": False},
+                stream,
+            )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(
+            [fields for kind, fields in events if kind == "package"], []
+        )
+        self.assertIn("cancelled", result["message"].lower())
+
+    def test_snap_reports_each_package_separately(self):
+        stream, events = self._stream()
+        outcomes = [
+            SimpleNamespace(success=True, output="", returncode=0),
+            SimpleNamespace(success=False, output="snap refused b",
+                            returncode=1),
+        ]
+        runs = []
+
+        def fake_stream(_stream, command, uses_apt=False):
+            runs.append(command)
+            return outcomes[len(runs) - 1]
+
+        with (
+            patch("appector.helper.shutil.which",
+                  return_value="/usr/bin/snap"),
+            patch("appector.helper._run_streaming",
+                  side_effect=fake_stream),
+        ):
+            result = helper.handle_remove_snap(
+                {"packages": ["a", "b"]}, stream
+            )
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(len(runs), 2)
+        self.assertIn("FAILED b", result["message"])
+        package_events = [
+            fields for kind, fields in events if kind == "package"
+        ]
+        self.assertEqual(
+            [(fields["package"], fields["ok"]) for fields in package_events],
+            [("a", True), ("b", False)],
+        )
+        self.assertIn("Snap removal failed", package_events[1]["message"])
+
+    def test_flatpak_removes_one_ref_at_a_time_with_events(self):
+        stream, events = self._stream()
+        outcomes = [
+            SimpleNamespace(success=True, output="", returncode=0),
+            SimpleNamespace(success=False, output="No installed ref matches b",
+                            returncode=1),
+        ]
+        runs = []
+
+        def fake_stream(_stream, command, uses_apt=False):
+            runs.append(command)
+            return outcomes[len(runs) - 1]
+
+        with (
+            patch("appector.helper.shutil.which",
+                  return_value="/usr/bin/flatpak"),
+            patch("appector.helper._run_streaming",
+                  side_effect=fake_stream),
+        ):
+            result = helper.handle_remove_flatpak_system(
+                {"packages": ["org.a", "org.b"], "installation": "system"},
+                stream,
+            )
+
+        self.assertFalse(result["ok"])
+        # One ref per run: a single unknown ref can no longer cancel the
+        # whole group before anything is uninstalled.
+        self.assertEqual(len(runs), 2)
+        self.assertEqual(runs[0][-1], "org.a")
+        self.assertEqual(runs[1][-1], "org.b")
+        self.assertIn("FAILED org.b", result["message"])
+        package_events = [
+            fields for kind, fields in events if kind == "package"
+        ]
+        self.assertEqual(
+            [(fields["package"], fields["ok"]) for fields in package_events],
+            [("org.a", True), ("org.b", False)],
+        )
+
+
 class InstallDebSwapTests(unittest.TestCase):
     """S1 acceptance: a swapped staged file results in refusal."""
 

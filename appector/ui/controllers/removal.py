@@ -324,6 +324,19 @@ class RemovalController:
         dialog.set_status("Preparing removal…")
 
         apt_plan = apt_preview.get("plan") if apt_preview else None
+        action = getattr(apt_plan, "action", None)
+        if action in ("batch-remove", "batch-purge"):
+            # The preview runs before the confirm dialog exists, so the
+            # plan is built for a plain remove while the purge checkbox
+            # only exists at consent. Re-bind the plan to the operation
+            # the user just confirmed — the same consent-time mutation as
+            # Plan.allow_over_cap: the hash is recomputed, and remove and
+            # purge simulate the identical package set, so the confirmed
+            # list does not change.
+            wanted = "batch-purge" if purge else "batch-remove"
+            if action != wanted:
+                apt_plan.action = wanted
+                apt_plan.plan_hash = apt_plan.compute_hash()
         # The dialog is captured in the closure (G-07): the worker never
         # reads a shared attribute that a later flow could have replaced.
         dialog.connect("closed", lambda *_args: self.window._release_flow(flow))

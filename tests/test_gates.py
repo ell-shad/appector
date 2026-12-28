@@ -282,6 +282,93 @@ class BatchAptPlanTests(unittest.TestCase):
         self.assertIn("extra", message)
         remove.assert_not_called()
 
+    def _run(self, apps, purge, apt_plan):
+        from appector.helper_client import HelperResult
+
+        fake = HelperResult(ok=True, message="Removed.")
+        with (
+            patch("appector.actions.simulate_apt_remove_multiple") as simulate,
+            patch("appector.actions.helper_client.remove_apt",
+                  return_value=fake) as remove,
+            patch("appector.actions._log_action"),
+            patch("appector.actions.running_package_manager",
+                  return_value=None),
+        ):
+            simulate.return_value = (
+                True,
+                "Remv " + " ".join(
+                    getattr(app, "package_id", "") for app in apps
+                ),
+                [getattr(app, "package_id", "") for app in apps],
+            )
+            results, summary = actions.execute_batch_removal(
+                apps, purge=purge, apt_plan=apt_plan
+            )
+        return results, summary, remove
+
+    def test_batch_purge_plan_with_purge_flag_reaches_the_helper(self):
+        # The consent-time rebind (removal.py) produces exactly this
+        # pair; without it every app failed the check below before the
+        # helper was ever asked.
+        plan = Plan(action="batch-purge", package_ids=["demo-pkg"],
+                    removed_preview=["demo-pkg"])
+        results, _summary, remove = self._run(
+            [_app()], purge=True, apt_plan=plan
+        )
+        remove.assert_called_once()
+        self.assertTrue(results[0][1])
+
+    def test_batch_remove_plan_with_purge_flag_is_still_refused(self):
+        # The safety check itself stays: only the UI's consent-time
+        # rebind may change the plan's operation, never the executor.
+        plan = Plan(action="batch-remove", package_ids=["demo-pkg"],
+                    removed_preview=["demo-pkg"])
+        results, _summary, remove = self._run(
+            [_app()], purge=True, apt_plan=plan
+        )
+        remove.assert_not_called()
+        _app_obj, success, message = results[0]
+        self.assertFalse(success)
+        self.assertIn("does not match", message)
+
+    def test_per_package_events_split_the_group_results(self):
+        from appector.helper_client import HelperResult
+
+        plan = Plan(action="batch-remove", package_ids=["pkg-a", "pkg-b"],
+                    removed_preview=["pkg-a", "pkg-b"])
+        fake = HelperResult(
+            ok=False,
+            message="1 of 2 package(s) could not be removed: pkg-b.",
+            events=[
+                {"type": "package", "package": "pkg-a", "ok": True,
+                 "message": "Removed."},
+                {"type": "package", "package": "pkg-b", "ok": False,
+                 "message": "APT removal failed: E: pkg-b is held"},
+            ],
+        )
+        apps = [_app(package_id="pkg-a"), _app(package_id="pkg-b")]
+        with (
+            patch("appector.actions.simulate_apt_remove_multiple") as simulate,
+            patch("appector.actions.helper_client.remove_apt",
+                  return_value=fake),
+            patch("appector.actions._log_action"),
+            patch("appector.actions.running_package_manager",
+                  return_value=None),
+        ):
+            simulate.return_value = (
+                True, "Remv pkg-a pkg-b", ["pkg-a", "pkg-b"]
+            )
+            results, summary = actions.execute_batch_removal(
+                apps, apt_plan=plan
+            )
+
+        by_name = {app.name: (ok, message) for app, ok, message in results}
+        self.assertTrue(by_name["pkg-a"][0])
+        self.assertEqual(by_name["pkg-a"][1], "Removed.")
+        self.assertFalse(by_name["pkg-b"][0])
+        self.assertIn("pkg-b is held", by_name["pkg-b"][1])
+        self.assertEqual(summary, "1 removed, 1 failed.")
+
 
 class UserFlatpakSafetyGateTests(unittest.TestCase):
     """F-01: the user-scope Flatpak batch branch enforces is_blocked."""

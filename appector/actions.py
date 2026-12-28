@@ -85,8 +85,8 @@ from .managers.deb import (  # noqa: F401
     install_deb_batch,
 )
 from .residual import (
-    CONFFILE_LINE_RE,
     _purge_backup_note,
+    find_conffile_paths,
 )
 
 logger = logging.getLogger(__name__)
@@ -220,8 +220,7 @@ def get_removal_size_estimate(
                 )
                 if result.returncode == 0:
                     residual_conf_files.extend(
-                        match.group(1)
-                        for match in CONFFILE_LINE_RE.finditer(result.stdout)
+                        find_conffile_paths(result.stdout)
                     )
             except (OSError, subprocess.TimeoutExpired):
                 pass
@@ -2203,6 +2202,26 @@ def prepare_apt_batch_preview(apps, purge=False):
 # Batch removal
 # ------------------------------------------------------------
 
+def _per_package_results(result):
+    """Per-package outcomes the helper emitted, if any.
+
+    An installed helper that predates per-package events reports only the
+    group outcome; callers then fall back to it for every app, which is
+    the old all-or-nothing labelling.
+    """
+    outcomes = {}
+    for event in getattr(result, "events", None) or ():
+        if event.get("type") != "package":
+            continue
+        package = event.get("package")
+        if isinstance(package, str):
+            outcomes[package] = (
+                bool(event.get("ok")),
+                str(event.get("message") or ""),
+            )
+    return outcomes
+
+
 def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=None,
                           cancel=None):
 
@@ -2538,13 +2557,22 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
                 snap_message = result.message or (
                     "Removed." if result.ok else "Snap removal failed."
                 )
+                per_package = _per_package_results(result)
+                cancelled = getattr(result, "cancelled", False)
                 for app in snaps:
                     if result_key(app) not in results_by_key:
-                        cancelled = getattr(result, "cancelled", False)
-                        results_by_key[result_key(app)] = (
-                            False if cancelled else result.ok,
-                            CANCELLED_MESSAGE if cancelled else snap_message,
+                        own = per_package.get(
+                            getattr(app, "package_id", "") or ""
                         )
+                        if own is not None:
+                            results_by_key[result_key(app)] = own
+                        else:
+                            results_by_key[result_key(app)] = (
+                                False if cancelled else result.ok,
+                                CANCELLED_MESSAGE
+                                if cancelled
+                                else snap_message,
+                            )
             except (HelperUnavailable, OSError) as error:
                 fail_group(
                     [app for app in snaps if result_key(app) not in results_by_key],
@@ -2578,11 +2606,20 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
                         "Removed." if result.ok else "Flatpak removal failed."
                     )
                     cancelled = getattr(result, "cancelled", False)
+                    per_package = _per_package_results(result)
                     for app in group_apps:
-                        results_by_key[result_key(app)] = (
-                            False if cancelled else result.ok,
-                            CANCELLED_MESSAGE if cancelled else flatpak_message,
+                        own = per_package.get(
+                            getattr(app, "package_id", "") or ""
                         )
+                        if own is not None:
+                            results_by_key[result_key(app)] = own
+                        else:
+                            results_by_key[result_key(app)] = (
+                                False if cancelled else result.ok,
+                                CANCELLED_MESSAGE
+                                if cancelled
+                                else flatpak_message,
+                            )
                 except (HelperUnavailable, OSError) as error:
                     fail_group(group_apps, str(error))
 
@@ -2619,25 +2656,45 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
                     output_callback=None,
                     cancel=cancel,
                 )
-                if getattr(result, "cancelled", False):
-                    fail_group(apt_valid_apps, CANCELLED_MESSAGE)
-                else:
-                    apt_message = result.message or (
-                        "Removed." if result.ok else "APT removal failed."
+                cancelled = getattr(result, "cancelled", False)
+                apt_message = result.message or (
+                    "Removed." if result.ok else "APT removal failed."
+                )
+                if not result.ok and is_apt_lock_busy(apt_message):
+                    apt_message = apt_lock_busy_message("the dpkg lock was held")
+                events_note = ""
+                for event in result.events:
+                    if event.get("type") == "backup":
+                        events_note = _purge_backup_note(
+                            event.get("path"), int(event.get("files", 0) or 0)
+                        )
+                if events_note:
+                    apt_message = f"{apt_message}\n\n{events_note}"
+                # Per-package outcomes win over the group outcome: one
+                # package apt refused must not fail the apps that were
+                # removed. A package with no event (an older helper, or a
+                # run the user cancelled) keeps the group/cancelled label.
+                per_package = _per_package_results(result)
+                for app in apt_valid_apps:
+                    if result_key(app) in results_by_key:
+                        continue
+                    own = per_package.get(
+                        getattr(app, "package_id", "") or ""
                     )
-                    if not result.ok and is_apt_lock_busy(apt_message):
-                        apt_message = apt_lock_busy_message("the dpkg lock was held")
-                    events_note = ""
-                    for event in result.events:
-                        if event.get("type") == "backup":
-                            events_note = _purge_backup_note(
-                                event.get("path"), int(event.get("files", 0) or 0)
-                            )
+                    if own is None:
+                        results_by_key[result_key(app)] = (
+                            False if cancelled else result.ok,
+                            CANCELLED_MESSAGE if cancelled else apt_message,
+                        )
+                        continue
+                    own_ok, own_message = own
+                    if not own_ok and is_apt_lock_busy(own_message):
+                        own_message = apt_lock_busy_message(
+                            "the dpkg lock was held"
+                        )
                     if events_note:
-                        apt_message = f"{apt_message}\n\n{events_note}"
-                    for app in apt_valid_apps:
-                        if result_key(app) not in results_by_key:
-                            results_by_key[result_key(app)] = (result.ok, apt_message)
+                        own_message = f"{own_message}\n\n{events_note}"
+                    results_by_key[result_key(app)] = (own_ok, own_message)
             except (HelperUnavailable, OSError) as error:
                 fail_group(
                     [app for app in apt_valid_apps
