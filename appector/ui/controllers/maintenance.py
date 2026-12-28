@@ -88,6 +88,10 @@ class MaintenanceController:
         # The autoremove's cancel token: a fresh one is created each time
         # the user accepts the preview.
         self._autoremove_cancel = None
+        # The open Clean up chooser, if any: the chooser stays open
+        # between cleaners, so a second shortcut press raises it instead
+        # of stacking a second chooser. Cleared on "closed".
+        self._cleanup_chooser = None
 
     # ------------------------------------------------------------
     # APT residual configuration cleanup
@@ -807,11 +811,22 @@ class MaintenanceController:
         rules run in-process against this user's files; system rules are
         handed to the privileged helper, which re-measures root-side
         before it deletes anything.
+
+        The chooser stays open after a cleaner finishes, so one pass
+        over several options does not reopen it; pressing the shortcut
+        again raises the open chooser rather than stacking a second one.
         """
         # U5: accelerators are evaluated in the capture phase, so
         # Ctrl+Shift+C must not open the chooser while the user is
         # editing text (same rule as mark-all/remove-marked).
         if self.window.filtering._focus_is_editable():
+            return
+
+        if self._cleanup_chooser is not None:
+            # Already open — raise it to the top of the dialog stack.
+            # (Adw.Dialog presents into the window's dialog host: an
+            # already-stacked dialog is raised, never duplicated.)
+            self._cleanup_chooser.present()
             return
 
         user_rules = cleanup_rules.rules_for_scope(cleanup_rules.SCOPE_USER)
@@ -922,7 +937,7 @@ class MaintenanceController:
             section_rows = []
             for response_id, row_title, subtitle in rows:
                 row = self._cleanup_choice_row(
-                    dialog, response_id, row_title, subtitle
+                    response_id, row_title, subtitle
                 )
                 box.append(row)
                 section_rows.append((row, row_title, subtitle or ""))
@@ -986,16 +1001,27 @@ class MaintenanceController:
         # not start a cleaner. ``map`` runs after libadwaita's own
         # initial-focus pass, so the Cancel button wins.
         dialog.connect("map", lambda *_args: cancel.grab_focus())
+        # Captured before presenting so a close during the transition
+        # still clears the reference; the identity check keeps a late
+        # "closed" from an older chooser from dropping the current one.
+        self._cleanup_chooser = dialog
+        dialog.connect("closed", self._on_cleanup_chooser_closed)
         dialog.present(self.window)
 
-    def _cleanup_choice_row(self, dialog, response_id, title, subtitle):
+    def _on_cleanup_chooser_closed(self, dialog, *_args):
+        if self._cleanup_chooser is dialog:
+            self._cleanup_chooser = None
+
+    def _cleanup_choice_row(self, response_id, title, subtitle):
         """One choice in the Clean up chooser: an activatable row.
 
         The catalogue id rides on the widget name so the dispatch and
         the tests point at the same identifier the rules are keyed by.
-        Closing the dialog any other way (Cancel, Escape, the header
-        bar's close button) dispatches nothing — that is the cancel
-        answer.
+        Activating a row dispatches and leaves the chooser open — the
+        user runs one cleaner after another without reopening it, and
+        the cleaner's own dialogs open above it. Closing the dialog any
+        other way (Cancel, Escape, the header bar's close button)
+        dispatches nothing — that is the cancel answer.
         """
         row = Adw.ActionRow()
         row.set_title(title)
@@ -1006,7 +1032,6 @@ class MaintenanceController:
         row.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
 
         def on_activated(*_args):
-            dialog.close()
             self._on_package_cleanup_chosen(response_id)
 
         row.connect("activated", on_activated)

@@ -1038,7 +1038,9 @@ class UserCleanupFlowTests(MainWindowHarness):
         self.assertFalse(handled)
         close.assert_not_called()
 
-    def test_activating_a_choice_closes_then_dispatches(self):
+    def test_activating_a_choice_dispatches_without_closing_the_chooser(self):
+        # The chooser stays open after a cleaner: one pass over several
+        # options must not reopen it each time.
         dialog = self._open_chooser(None)
         rows = self._chooser_rows(dialog)
 
@@ -1047,7 +1049,7 @@ class UserCleanupFlowTests(MainWindowHarness):
         ) as leftovers, patch.object(dialog, "close") as close:
             rows["app-leftovers"].emit("activated")
 
-        close.assert_called_once()
+        close.assert_not_called()
         leftovers.assert_called_once()
 
     def test_the_chooser_offers_system_leftovers(self):
@@ -1065,8 +1067,58 @@ class UserCleanupFlowTests(MainWindowHarness):
         ) as handler, patch.object(dialog, "close") as close:
             rows["system-leftovers"].emit("activated")
 
-        close.assert_called_once()
+        close.assert_not_called()
         handler.assert_called_once()
+
+    def test_pressing_the_shortcut_again_raises_the_open_chooser(self):
+        # The chooser stays open between cleaners, so the shortcut's
+        # normal second press must raise it — never stack a second one.
+        presented = []
+        real_present = maintenance.Adw.Dialog.present
+
+        def record(dialog, *_args, **_kwargs):
+            presented.append(dialog)
+            real_present(dialog)
+
+        with patch.object(
+            maintenance.Adw.Dialog, "present", record
+        ), patch.object(maintenance.shutil, "which", return_value=None):
+            self.controller.on_package_cleanup_clicked()
+            self.controller.on_package_cleanup_clicked()
+
+        self.assertEqual(
+            len(presented), 2, "the second press did not present anything"
+        )
+        self.assertIs(
+            presented[0],
+            presented[1],
+            "an open chooser must be raised, not rebuilt",
+        )
+        self.addCleanup(self._close_quietly, presented[0])
+
+    def test_a_closed_chooser_is_rebuilt_on_the_next_open(self):
+        first = self._open_chooser(None)
+        # "closed" is what clears the reference; the identity check
+        # keeps a late close from an older chooser dropping the current.
+        first.emit("closed")
+
+        presented = []
+        real_present = maintenance.Adw.Dialog.present
+
+        def record(dialog, *_args, **_kwargs):
+            presented.append(dialog)
+            real_present(dialog)
+
+        with patch.object(
+            maintenance.Adw.Dialog, "present", record
+        ), patch.object(maintenance.shutil, "which", return_value=None):
+            self.controller.on_package_cleanup_clicked()
+
+        self.assertEqual(len(presented), 1)
+        self.assertIsNot(
+            presented[0], first, "a closed chooser must not be re-raised"
+        )
+        self.addCleanup(self._close_quietly, presented[0])
 
     def test_dismissing_the_chooser_dispatches_nothing(self):
         flow_patcher = patch.object(self.window, "begin_flow")
