@@ -216,6 +216,12 @@ APT_CRITICAL_PREFIXES_LOWER = tuple(
     for prefix in APT_CRITICAL_PREFIXES
 )
 
+# Development and debug-symbol packages carry no runtime payload: apt may
+# autoremove leftovers like ``libsystemd-dev`` or a kernel ``-dbgsym``
+# package without touching anything the system needs. Only prefix matches
+# are relaxed — an exact name in APT_CRITICAL_PACKAGES still wins.
+APT_DEVELOPMENT_SUFFIXES = ("-dev", "-dbg", "-dbgsym")
+
 # Exact names that stay "high risk" without dpkg metadata (S11). Kept small
 # on purpose: the metadata-driven rules below carry the general cases.
 APT_HIGH_RISK_EXACT = {
@@ -310,6 +316,9 @@ def is_critical_apt_package_name(name: str) -> bool:
 
     if base in APT_CRITICAL_PACKAGES_LOWER:
         return True
+
+    if base.endswith(APT_DEVELOPMENT_SUFFIXES):
+        return False
 
     for prefix in APT_CRITICAL_PREFIXES_LOWER:
         if base.startswith(prefix):

@@ -2223,7 +2223,7 @@ def _per_package_results(result):
 
 
 def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=None,
-                          cancel=None):
+                          cancel=None, output_callback=None):
 
     """
     Batch removal designed to reduce repeated privilege prompts.
@@ -2236,6 +2236,10 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
 
     Snap/system Flatpak/APT:
         grouped into one privileged shell script where possible
+
+    ``output_callback`` receives each streamed line of the privileged runs
+    as it happens — every other long-running flow passes one, and without
+    it the batch dialog sits silent for the whole transaction.
 
     Returns:
 
@@ -2552,7 +2556,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
         if snap_ids and not cancel_requested():
             try:
                 result = helper_client.remove_snap(
-                    snap_ids, output_callback=None, cancel=cancel
+                    snap_ids, output_callback=output_callback, cancel=cancel
                 )
                 snap_message = result.message or (
                     "Removed." if result.ok else "Snap removal failed."
@@ -2599,7 +2603,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
                     result = helper_client.remove_flatpak_system(
                         group_ids,
                         installation=installation or None,
-                        output_callback=None,
+                        output_callback=output_callback,
                         cancel=cancel,
                     )
                     flatpak_message = result.message or (
@@ -2653,7 +2657,7 @@ def execute_batch_removal(apps, progress_callback=None, purge=False, apt_plan=No
                     apt_ids,
                     plan=apt_plan,
                     purge=purge,
-                    output_callback=None,
+                    output_callback=output_callback,
                     cancel=cancel,
                 )
                 cancelled = getattr(result, "cancelled", False)

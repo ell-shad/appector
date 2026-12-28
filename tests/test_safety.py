@@ -70,6 +70,33 @@ class RemovalSafetyTests(unittest.TestCase):
                 app = SimpleNamespace(manager="APT", package_id=package_id)
                 self.assertTrue(actions.is_blocked(app))
 
+    def test_development_packages_are_not_critical(self):
+        # Autoremove should be able to take -dev and debug-symbol
+        # leftovers off: the libsystemd/linux-image prefixes must not turn
+        # libsystemd-dev or a -dbgsym package into a whole-run blocker.
+        for package_id in (
+            "libsystemd-dev",
+            "linux-image-6.8.0-41-generic-dbgsym",
+        ):
+            with self.subTest(package_id=package_id):
+                self.assertFalse(
+                    actions.is_critical_apt_package_name(package_id)
+                )
+        # The runtime names behind the same prefixes stay critical.
+        for package_id in ("libsystemd0", "linux-image-custom"):
+            with self.subTest(package_id=package_id):
+                self.assertTrue(
+                    actions.is_critical_apt_package_name(package_id)
+                )
+
+    def test_an_exact_critical_name_wins_over_the_development_suffix(self):
+        with patch(
+            "appector.policy.APT_CRITICAL_PACKAGES_LOWER", {"libfoo-dev"}
+        ):
+            self.assertTrue(
+                actions.is_critical_apt_package_name("libfoo-dev")
+            )
+
     def test_apt_removal_simulation_uses_c_locale(self):
         with (
             patch("appector.actions._log_action"),
