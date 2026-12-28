@@ -10,6 +10,68 @@ published as a GitHub pre-release, which GitHub excludes from
 `/releases/latest`; Appector's in-app update check reads that endpoint and
 therefore cannot see pre-releases.
 
+## [0.6.0] - 2026-12-28
+
+### Added
+
+- Headless read-only commands: `appector list`, `appector updates` and
+  `appector leftovers` print the same reports as the GUI (with `--json` for
+  scripts) without touching the network or requiring privileges; documented
+  in the README and a new man page.
+- `appector install` headless verb: installs by package name or `.flatpak`
+  bundle through the same plan-bound chain as the GUI, with desktop and man
+  documentation; drag-and-drop and MIME/CLI installs join the same path.
+- Storage-health Tools page: a read-only aggregation of disk usage topped by
+  a squarified treemap of the biggest space consumers.
+- Cleanup phases behind the **Clean up…** chooser: a curated cleaner
+  catalogue with a safe walker (APT clean, user trash, temp files,
+  thumbnails), plus the folders left behind by uninstalled apps — shown per
+  app, with an opt-in auto-remove after uninstall.
+- Post-removal report: after a batch, one dialog says what was removed, what
+  was kept and what was left behind.
+- System-scope leftovers of uninstalled apps, and removal of disabled Snap
+  revisions through snapd's own `snap remove --revision` command — both
+  plan-bound confirmations with a root-side re-check.
+- Changelog pane behind every "Update available" flag: the package's own
+  `apt changelog` rendered in-app before you update.
+- Type-ahead filter in the Clean up chooser, and update-all controls with
+  the auto-clean pass moved off the main loop.
+- Every launcher of a multi-app package now appears as its own row.
+- `<Ctrl><Shift>C` opens the Clean up… chooser; shortcut labels are pinned
+  to the surfaces they open.
+- The main table remembers its layout: column widths, visible columns and
+  sort order survive restarts.
+
+### Changed
+
+- Background update checks are now on by default (they were opt-in in 0.5.0).
+  **Settings…** still holds both toggles and the interval, and with both off
+  Appector makes no background network requests of its own.
+- An Updates column in the main table replaces the per-row badge.
+- The three cleanup menu entries are now a single **Clean up…** chooser, a
+  closable dialog with a type-ahead filter.
+- The APT safety limit is a one-shot override instead of a dead end. A
+  simulation over the limit (100 packages) adds a warning to the preview,
+  and the four confirm dialogs — single removal, marked batch, autoremove
+  and residual purge — confirm by name ("Remove anyway" / "Purge anyway").
+  The consent is folded into the confirmed plan's hash at the destructive
+  press and re-checked by the client gate, the helper and the root side,
+  every override is logged as `over_cap=1`, critical packages remain
+  non-overridable, and the helper validates the flag strictly.
+- Restore hardening and a single auto-clean policy from the post-0.5.0
+  review follow-ups.
+
+### Fixed
+
+- Failures rendered through the silent `.error` class showed as plain white
+  text; they now carry their error styling.
+- Discovery of installed `.deb` apps no longer breaks when a package's first
+  desktop file is malformed.
+- python-apt's cache progress no longer leaks onto stdout, keeping headless
+  output clean.
+- The two failure messages curated from the bug screenshots now read as
+  sentences you can act on.
+
 ## [0.5.0] - 2026-12-21
 
 ### Added
