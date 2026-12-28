@@ -245,6 +245,29 @@ class MainWindow(Adw.ApplicationWindow):
         header.pack_end(self.scan_spinner)
 
         # ------------------------------------------------------------
+        # Quick access to the two Tools destinations users reach for
+        # most: both are action-linked, so they share the menu items'
+        # behaviour and the shortcuts bound to the same actions.
+        # ------------------------------------------------------------
+        self.storage_health_button = Gtk.Button(
+            icon_name="drive-harddisk-symbolic",
+            tooltip_text="Storage health…",
+        )
+        _set_accessible_label(self.storage_health_button, "Storage health")
+        self.storage_health_button.add_css_class("flat")
+        self.storage_health_button.set_action_name("win.storage-health")
+        header.pack_end(self.storage_health_button)
+
+        self.cleanup_button = Gtk.Button(
+            icon_name="edit-clear-all-symbolic",
+            tooltip_text="Clean up…",
+        )
+        _set_accessible_label(self.cleanup_button, "Clean up")
+        self.cleanup_button.add_css_class("flat")
+        self.cleanup_button.set_action_name("win.clean-package-cache")
+        header.pack_end(self.cleanup_button)
+
+        # ------------------------------------------------------------
         # Primary menu
         # ------------------------------------------------------------
         primary_menu_model = Gio.Menu()

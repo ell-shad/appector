@@ -248,14 +248,12 @@ class DetailsCard(Adw.Dialog):
     # -- removal ------------------------------------------------------------
 
     def on_remove_clicked(self, _button):
-        if self._removal_in_progress:
-            return
-        self._removal_in_progress = True
-        try:
-            if self._on_remove is not None:
-                self._on_remove(self)
-        finally:
-            self._removal_in_progress = False
+        # Thin dispatch: _removal_in_progress belongs to start_removal.
+        # Setting it here used to trip that guard on its first line, so
+        # every click — from any details window, Storage Health's
+        # included — returned without ever reaching a removal flow.
+        if self._on_remove is not None:
+            self._on_remove(self)
 
 
 class DetailsWindow(DetailsCard):

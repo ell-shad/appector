@@ -52,7 +52,7 @@ MENU_VOCABULARY = (
      "Export installed app list as JSON"),
     ("win.show-log", "Activity Log", "Activity Log"),
     ("win.shortcuts", "Keyboard Shortcuts", "Keyboard shortcuts"),
-    ("win.storage-health", "Storage health…", None),
+    ("win.storage-health", "Storage health…", "Storage health"),
     ("win.settings", "Settings…", None),
     ("win.about", "About Appector", None),
     ("app.quit", "Quit", None),
@@ -74,6 +74,15 @@ class ShortcutBindingPins(unittest.TestCase):
         self.assertEqual(
             accels.get("win.clean-package-cache"),
             ["<Ctrl><Shift>c"],
+        )
+
+    def test_storage_health_opens_with_ctrl_shift_s(self):
+        # The header-bar button and the menu entry share this binding;
+        # the help window renders it from the same table.
+        accels = dict(SHORTCUT_ACCELERATORS)
+        self.assertEqual(
+            accels.get("win.storage-health"),
+            ["<Ctrl><Shift>s"],
         )
 
     def test_the_clean_up_binding_does_not_collide(self):

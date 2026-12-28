@@ -372,6 +372,54 @@ class StorageHealthPageTests(unittest.TestCase):
             self.window.main_stack.get_visible_child_name(), "health"
         )
 
+    def test_the_details_remove_button_works_from_storage_health(self):
+        # The Remove button on a Storage Health-opened details window
+        # was dead everywhere: the shared card set the in-progress flag
+        # around the dispatch, tripping the flow's own guard.
+        target = AppEntry(
+            name="Browser", manager="APT", source="local",
+            package_id="browser",
+        )
+        row = storage_health.HealthRow(
+            title="Browser", action="details", target=target
+        )
+        self.page.render([self._section("biggest", "ok", rows=[row])])
+        self.window.main_stack.set_visible_child_name("health")
+
+        from appector.ui.details_window import DetailsWindow as RealDetails
+
+        created = []
+
+        def factory(parent, app):
+            dialog = RealDetails(parent, app)
+            created.append(dialog)
+            return dialog
+
+        with patch.object(
+            storage_health_page, "DetailsWindow", side_effect=factory
+        ), patch("appector.ui.details_window.run_async") as run_async:
+            _rows(self.page.page)[0].emit("activated")
+
+            self.assertEqual(len(created), 1, "no details window opened")
+            dialog = created[0]
+            self.addCleanup(dialog.force_close)
+            self.assertIsNotNone(
+                dialog.remove_button,
+                "an APT app must offer Remove in details",
+            )
+
+            dialog.remove_button.emit("clicked")
+
+            # The click reached the real flow: the preview worker is
+            # scheduled and the button locks while it runs.
+            run_async.assert_called_once()
+            self.assertEqual(
+                run_async.call_args.kwargs.get("name"),
+                "details-apt-preview",
+            )
+            self.assertTrue(dialog._removal_in_progress)
+            self.assertFalse(dialog.remove_button.get_sensitive())
+
     def test_a_duplicates_row_flips_the_existing_filter(self):
         row = storage_health.HealthRow(
             title="Browser", action="duplicates", target=None
