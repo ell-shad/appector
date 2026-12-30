@@ -359,7 +359,7 @@ def _bucket_paths(buckets):
 
 def _preview_install(arguments, buckets):
     """The no-``--yes`` half: what would be installed, and nothing else."""
-    from .managers.deb import review_deb_batch
+    from .managers.deb import AlreadyInstalledMessage, review_deb_batch
 
     payload = {"command": "install", "preview": True, "buckets": {}}
     review = None
@@ -381,7 +381,13 @@ def _preview_install(arguments, buckets):
         # dialog shows before its consent button.
         if buckets["deb"]:
             review, error = review_deb_batch(buckets["deb"])
-            if error:
+            if isinstance(error, AlreadyInstalledMessage):
+                # Informational: the exact version is installed, so the
+                # preview has nothing to show and nothing would change.
+                payload["deb_review"] = {"already_installed": str(error)}
+                if not arguments.json:
+                    print(error)
+            elif error:
                 payload["deb_review"] = {"error": error}
                 _warn(f"deb review failed: {error}")
             else:
@@ -416,7 +422,11 @@ def _run_install(arguments, buckets):
     """The ``--yes`` half: consent is the flag, the managers do the work."""
     from .actions import install_flatpak_ref_batch
     from .managers.appimage import install_appimage_batch
-    from .managers.deb import install_deb_batch, review_deb_batch
+    from .managers.deb import (
+        AlreadyInstalledMessage,
+        install_deb_batch,
+        review_deb_batch,
+    )
     from .managers.flatpak import install_flatpak_bundle_batch
 
     user_install = not arguments.system
@@ -433,7 +443,11 @@ def _run_install(arguments, buckets):
         success, message = False, ""
         if name == "deb":
             review, error = review_deb_batch(paths)
-            if error:
+            if isinstance(error, AlreadyInstalledMessage):
+                # Desired state already holds: report success so an
+                # idempotent re-install exits with the install code.
+                success, message = True, str(error)
+            elif error:
                 message = error
             else:
                 try:

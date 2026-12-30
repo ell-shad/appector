@@ -32,6 +32,13 @@ from ..icons import IconPixbufCache
 # column's fixed width to 0, which hides the column and its title.
 MIN_COLUMN_WIDTH = 48
 
+# Columns the view cannot do without: "marked" is the selection itself
+# and "name" is the row's identity. Hiding either produces a table no
+# one can read, so the chooser never offers them, the toggle never
+# reaches them and a saved layout from an older build is corrected
+# instead of honoured (ui_state restores them visible).
+STRUCTURAL_COLUMNS = frozenset({"marked", "name"})
+
 
 def compare_version_items(first, second, _user_data=None):
     """Sort two app rows by their package versions."""
@@ -77,7 +84,11 @@ class ColumnsController:
         return popover
 
     def populate_chooser(self):
-        """One check button per built column, starting from its state."""
+        """One check button per *hideable* column, starting from its state.
+
+        Structural columns (marked, name) are skipped: offering a
+        toggle that must never take effect is a lie to the user.
+        """
         if self._chooser_box is None or getattr(
             self, "_chooser_populated", False
         ):
@@ -85,6 +96,8 @@ class ColumnsController:
         self._chooser_populated = True
 
         for key, column in self.window.column_widgets.items():
+            if key in STRUCTURAL_COLUMNS:
+                continue
             title = column.get_title() or key
             check = Gtk.CheckButton(label=title)
             check.set_active(bool(column.get_visible()))
@@ -92,27 +105,15 @@ class ColumnsController:
             self._chooser_box.append(check)
 
     def _on_column_toggled(self, check, key, column):
-        """Apply a chooser toggle; the last visible column stays put.
+        """Apply a chooser toggle.
 
         The immediate save follows the view-mode precedent: the choice
         is on disk before the popover closes, so a crash cannot lose it.
+        The table can never end up empty — the structural columns
+        (marked, name) are always visible and are not offered here —
+        so there is no last-column refusal left to make.
         """
-        visible = bool(check.get_active())
-
-        if not visible:
-            others = [
-                other
-                for other_key, other in self.window.column_widgets.items()
-                if other_key != key and other.get_visible()
-            ]
-            if not others:
-                # Refuse the click: flipping the switch back re-enters
-                # this handler once with active=True and changes
-                # nothing on screen.
-                check.set_active(True)
-                return
-
-        column.set_visible(visible)
+        column.set_visible(bool(check.get_active()))
         self.sync_last_column_expand()
         self.window.save_ui_state()
 

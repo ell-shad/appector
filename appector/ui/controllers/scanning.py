@@ -27,6 +27,12 @@ class ScanningController:
 
     def __init__(self, window):
         self.window = window
+        # The problem set the user dismissed — ``(failed, missing)``,
+        # both sorted tuples of source names, or None when nothing was
+        # dismissed. Kept on the controller (the window is not built yet
+        # when ui.json is restored) and persisted by UiState, so the
+        # same warning does not return on the next launch.
+        self.scan_banner_dismissed = None
 
     def try_load_cache(self):
         """Try to load cached scan results for instant startup display.
@@ -311,16 +317,48 @@ class ScanningController:
     def detect_duplicates(self):
         mark_duplicate_apps(self.window.current_apps)
 
+    @staticmethod
+    def _scan_problems(statuses):
+        """The signature of what is wrong: ``(failed, missing)``, sorted.
+
+        Compared instead of the rendered message: sources are scanned in
+        parallel and reported in completion order, so the same problem
+        set can render in a different order (with different messages) on
+        the next run — an exact-string match would then bring back a
+        warning the user already dismissed.
+        """
+        failed = sorted(
+            source for source, status, _m in statuses if status == "failed"
+        )
+        missing = sorted(
+            source for source, status, _m in statuses
+            if status == "tool-missing"
+        )
+        # Tuples, not lists: the restored dismissal comes back as
+        # tuples and must compare equal to the recomputed one.
+        return (tuple(failed), tuple(missing))
+
     def _update_scan_banner(self):
         """F6/U8: surface per-source scan problems instead of a short count."""
         banner = getattr(self.window, "scan_banner", None)
         if banner is None:
             return
-        statuses = getattr(self.window, "scan_source_status", [])
-        failed = [source for source, status, _m in statuses if status == "failed"]
-        missing = [source for source, status, _m in statuses
-                   if status == "tool-missing"]
+        statuses = getattr(self.window, "scan_source_status", []) or []
+        failed, missing = self._scan_problems(statuses)
         if not failed and not missing:
+            banner.set_revealed(False)
+            # A scan that really ran and found nothing wrong starts a
+            # clean slate. An empty status list carries no information
+            # (a window built before any scan), and must not forget what
+            # the user dismissed.
+            if statuses:
+                self.scan_banner_dismissed = None
+            return
+        if (failed, missing) == self.scan_banner_dismissed:
+            # The user dismissed exactly this problem set: a refresh —
+            # or any operation that rescans — must not bring back what
+            # they already put away. A *different* problem set still
+            # shows; that is news.
             banner.set_revealed(False)
             return
         parts = []
@@ -334,6 +372,26 @@ class ScanningController:
             + ")."
         )
         banner.set_revealed(True)
+
+    def dismiss_scan_banner(self, *_args):
+        """Hide the scan banner until its problem set changes.
+
+        AdwBanner offers no close button, so the window's overlay close
+        button calls this. The dismissed problem set is remembered (and persisted by
+        UiState) so neither a refresh, a later operation nor the next
+        launch repeats it, while a changed problem set — a source that
+        starts failing, a tool that goes missing — shows again.
+        """
+        banner = getattr(self.window, "scan_banner", None)
+        if banner is None:
+            return
+        failed, missing = self._scan_problems(
+            getattr(self.window, "scan_source_status", []) or []
+        )
+        if not failed and not missing:
+            return  # nothing on screen to dismiss
+        self.scan_banner_dismissed = (failed, missing)
+        banner.set_revealed(False)
 
     def on_scan_banner_details(self, *_args):
         statuses = getattr(self.window, "scan_source_status", [])

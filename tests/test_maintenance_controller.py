@@ -622,6 +622,11 @@ class Phase6ActionGuiTests(MainWindowHarness):
         self.assertEqual(kwargs["confirm_label"], "Restore")
         self.assertEqual(kwargs["selected"], summary["packages"])
         self.assertTrue(kwargs["destructive"])
+        # U2: the consent button waits on the estimate — restoring
+        # frees nothing and must say so instead of spinning forever.
+        estimate = dialog_cls.return_value.set_disk_estimate
+        estimate.assert_called_once()
+        self.assertIn("No space is freed", estimate.call_args.args[0])
         self.window._release_flow(flow)
 
     def test_undo_opens_a_plan_bound_to_the_newest_backup(self):
@@ -637,6 +642,9 @@ class Phase6ActionGuiTests(MainWindowHarness):
         kwargs = dialog_cls.call_args.kwargs
         self.assertEqual(kwargs["confirm_label"], "Undo purge")
         self.assertEqual(kwargs["selected"], summary["packages"])
+        estimate = dialog_cls.return_value.set_disk_estimate
+        estimate.assert_called_once()
+        self.assertIn("No space is freed", estimate.call_args.args[0])
         self.window._release_flow(flow)
 
     def test_the_residual_purge_plan_warns_over_the_cap(self):
@@ -717,6 +725,10 @@ class Phase6ActionGuiTests(MainWindowHarness):
         notes = "\n".join(kwargs["notes"])
         self.assertIn("deb [signed-by=", notes)
         self.assertIn("https://example.com/deb", notes)
+        # U2: adding a source frees nothing — say that, don't spin.
+        estimate = dialog_cls.return_value.set_disk_estimate
+        estimate.assert_called_once()
+        self.assertIn("No space is freed", estimate.call_args.args[0])
         flow = self.window.coordinator.flow
         self.assertIsNotNone(flow)
         self.window._release_flow(flow)
@@ -1753,6 +1765,13 @@ class SnapRevisionFlowTests(MainWindowHarness):
                     f"({maintenance.cleanup.format_bytes(maintenance.snap_revisions.revision_bytes('core22', revision))})"
                     for revision in ("99", "101")
                 ],
+            )
+            # U2: the consent button waits on the estimate, and these
+            # revisions do free their payload size.
+            estimate = plan_cls.return_value.set_disk_estimate
+            estimate.assert_called_once()
+            self.assertIn(
+                "Estimated space to be freed", estimate.call_args.args[0]
             )
 
             remove.return_value = SimpleNamespace(

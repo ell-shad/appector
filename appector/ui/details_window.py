@@ -533,6 +533,18 @@ class DetailsWindow(DetailsCard):
         )
         dialog._on_confirm = on_confirm
         connect_closed(dialog)
+        # U2: the confirm button waits on this estimate like every
+        # other plan dialog's — without it the row spun on
+        # "Estimating space to be freed…" forever with Remove disabled.
+        # The removed set is the simulation's own list.
+        dialog.set_disk_estimate_async(
+            lambda: get_removal_size_estimate(
+                [self.app],
+                apt_package_ids=list(
+                    getattr(plan, "removed_preview", None) or []
+                ),
+            )
+        )
         dialog.present(self._parent_window)
         return False
 

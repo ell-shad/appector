@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from appector import actions
+from appector.managers.deb import AlreadyInstalledMessage
 
 
 class DebInstallReviewTests(unittest.TestCase):
@@ -25,10 +26,17 @@ class DebInstallReviewTests(unittest.TestCase):
         host_architecture="amd64",
         package_architecture="all",
         simulation=(0, "Inst example [1.0]"),
+        installed_record=None,
     ):
         def run_command(command, **kwargs):
             if command[1:] == ["--print-architecture"]:
                 return 0, host_architecture
+            if command[1:2] == ["-W"]:
+                # The already-installed fast path's dpkg-query: by
+                # default no package of this name is on the system.
+                if installed_record is None:
+                    return 1, ""
+                return 0, installed_record
             if command[1:2] == ["--field"]:
                 return (
                     0,
@@ -64,6 +72,57 @@ class DebInstallReviewTests(unittest.TestCase):
         self.assertIn("Package: example", review.summary)
         self.assertIn("Maintainer: Example Publisher", review.summary)
         self.assertIn(hashlib.sha256(b"package bytes").hexdigest(), review.summary)
+        self.assertIn("Inst example [1.0]", review.summary)
+
+    def test_a_same_version_reinstall_is_informed_without_a_review(self):
+        # Reinstalling the exact version already on the system is a
+        # no-op: say so up front instead of staging, hashing, running
+        # the security scan and simulating the transaction — apt would
+        # report "0 upgraded, 0 newly installed" after all of it.
+        package = self._make_package(contents=b"package bytes")
+        commands = []
+
+        def run_command(command, **kwargs):
+            commands.append(list(command))
+            if command[1:] == ["--print-architecture"]:
+                return 0, "amd64"
+            if command[1:2] == ["--field"]:
+                return 0, "Package: example\nVersion: 1.0\nArchitecture: all\n"
+            if command[1:2] == ["-W"]:
+                return 0, "install ok installed\t1.0\tall\n"
+            self.fail(f"Unexpected command: {command!r}")
+
+        with patch(
+            "appector.managers.deb.shutil.which",
+            side_effect=lambda name: f"/usr/bin/{name}",
+        ), patch(
+            "appector.managers.deb._run_command_raw",
+            side_effect=run_command,
+        ):
+            review, error = actions.review_deb_batch([str(package)])
+
+        self.assertIsNone(review)
+        self.assertIsInstance(error, AlreadyInstalledMessage)
+        self.assertIn("example 1.0 (all)", error)
+        self.assertIn("nothing to install", error)
+        self.assertFalse(
+            any("--simulate" in command for command in commands),
+            "the APT simulation must not run for a no-op reinstall",
+        )
+
+    def test_another_installed_version_still_gets_the_full_review(self):
+        # An upgrade is not a no-op: it goes through the same review
+        # as a fresh install.
+        package = self._make_package(contents=b"package bytes")
+        patches = self._mock_tools(
+            installed_record="install ok installed\t2.0\tall\n"
+        )
+        with patches[0], patches[1]:
+            review, error = actions.review_deb_batch([str(package)])
+
+        self.assertEqual(error, "")
+        self.assertIsNotNone(review)
+        self.addCleanup(review.close)
         self.assertIn("Inst example [1.0]", review.summary)
 
     def test_review_refuses_an_incompatible_architecture(self):
