@@ -50,6 +50,23 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.7.0" date="2026-12-30">
+      <description>
+        <p>Batch-removal reliability, live progress and Tools quick-access release.</p>
+        <ul>
+          <li>Batch removal streams its privileged output live into the dialog and the Details pane, and labels each app with its own outcome instead of the group's worst case.</li>
+          <li>Batch purge plans are re-bound to the confirmed operation, dpkg's flagged conffile records are parsed, and a refused APT batch retries one package at a time inside the same privileged run.</li>
+          <li>The Remove button in details windows, Storage Health's included, works again.</li>
+          <li>Choosing files to install — Browse, a drop into the dialog or a drop on the window — enables Install again, and the scan warning bar can now be dismissed for good.</li>
+          <li>The Clean up… chooser stays open between cleaners and Ctrl+Shift+C raises it instead of stacking a second one.</li>
+          <li>Header quick access to Storage health and Clean up…, with Ctrl+Shift+S opening Storage health.</li>
+          <li>Autoremovable -dev/-dbg/-dbgsym packages are no longer blocked by the critical-package prefixes.</li>
+          <li>Reinstalling a .deb whose exact version is already installed reports "Already installed" instead of repeating the whole review.</li>
+          <li>Removal confirmations no longer wait forever on "Estimating space to be freed": the details-window APT removal and four maintenance plans fill the row now.</li>
+          <li>The Marked and Name columns are always shown and are no longer offered in the Columns chooser.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.6.0" date="2026-12-28">
       <description>
         <p>Cleanup, storage-health and headless-commands release.</p>

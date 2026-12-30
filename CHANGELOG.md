@@ -10,6 +10,91 @@ published as a GitHub pre-release, which GitHub excludes from
 `/releases/latest`; Appector's in-app update check reads that endpoint and
 therefore cannot see pre-releases.
 
+## [0.7.0] - 2026-12-30
+
+### Added
+
+- Quick-access header buttons for the two Tools destinations reached for
+  most — **Storage health…** and **Clean up…** — action-linked to the same
+  actions as the menu items, so they share behaviour and shortcuts;
+  `<Ctrl><Shift>S` now opens Storage health and is listed in the shortcuts
+  window alongside the other labels.
+- A dismiss button on the scan warning bar. AdwBanner has one action
+  button and no close button of its own, so the × rides at the bar's left
+  edge and hides with the bar. The dismissed set of problems is
+  remembered in `ui.json`, so neither a refresh, a later operation nor
+  the next launch repeats a warning the user already put away — a
+  *different* problem (a source that starts failing, a tool that goes
+  missing) is news and shows again.
+
+### Changed
+
+- The **Clean up…** chooser stays open between cleaners: activating a row
+  dispatches and leaves the chooser in place (the cleaner's own dialogs open
+  above it), so one pass over several options no longer reopens it for every
+  choice. Pressing `<Ctrl><Shift>C` again raises the open chooser instead of
+  stacking a second one; Cancel, Escape and the header close button still
+  dismiss without dispatching.
+- Batch removal streams the privileged transaction live: each output line
+  mirrors into the status label and is queued for the Details pane, which
+  expands when the run finishes — the dialog no longer sits silent for
+  minutes while snap, Flatpak and APT run.
+- Development and debug-symbol packages (`-dev`, `-dbg`, `-dbgsym`) no longer
+  match the critical-package prefix rule, so APT may autoremove leftovers
+  such as `libsystemd-dev` without the run being blocked. Only prefix
+  matches are relaxed: an exact critical name still wins, and the runtime
+  names behind the same prefixes (`libsystemd0`, `linux-image-*`) stay
+  critical.
+- The full GTK test suite now runs on every pull request under Xvfb with the
+  release environment (`dpkg-deb`, `gpg`), so the tagged run is a formality
+  rather than a first execution — the gap through which v0.6.0's flow-gate
+  failure reached its tag.
+
+### Fixed
+
+- The **Install** button was dead for every selected file: the dialog's
+  state handler unpacked four of the five buckets
+  `classify_install_paths` returns (the offline `.flatpak` bundle was
+  added later), so choosing a `.deb` — through **Browse files…**, a drop
+  into the dialog or a drop on the window — raised before the button was
+  ever enabled. All five buckets are read now, and the status line counts
+  `.flatpak` bundles too.
+- The **Remove** button in a details window — Storage Health's included —
+  never started a removal: the handler set the in-progress flag around the
+  dispatch, which tripped `start_removal`'s own guard on its first line, so
+  every click returned without reaching a flow.
+- Batch removal no longer fails as a whole when one package goes wrong:
+  the confirmed plan is re-bound to the remove/purge operation at consent
+  (the preview built it before the purge checkbox existed, so the
+  client-side plan check refused every batch purge), dpkg's flagged
+  conffile records (`newconffile`, `-`, `nonexistent` and flags such as
+  `remove-on-upgrade`) are parsed instead of refusing the whole pre-purge
+  backup, a refused APT batch retries one package at a time inside the same
+  privileged run, Flatpak uninstalls one ref per run so an unknown ref
+  cannot cancel the group, and each app is labelled with its own outcome —
+  falling back to the group label when an older helper emits none.
+- Residual previews list the conffiles they can parse instead of aborting
+  the listing on one odd line.
+- Reinstalling a `.deb` whose exact version is already installed says so
+  up front — an informational **Already installed** dialog — instead of
+  staging, hashing, security-scanning and simulating the whole review
+  and then reporting "Installation finished" for a transaction that
+  changed nothing. Any doubt (an upgrade, another architecture, an
+  unreadable control file) still goes through the full review, in the
+  GUI and the CLI alike.
+- Plan confirmations no longer hang on **"Estimating space to be
+  freed…"** with the confirm button disabled forever: the APT removal
+  from a details window (Storage Health's rows among them) and four
+  maintenance plans — disabled Snap revisions, conffile restore,
+  undo-purge and enable-repository — never supplied the estimate the
+  dialog waits for. Each fills the row now: a real measurement where
+  space is freed, an explicit "No space is freed…" where the operation
+  frees none.
+- The **Marked** and **Name** columns are no longer offered in the
+  Columns chooser: hiding either makes the table meaningless, so both
+  are always shown — and a saved layout from an older build that hid
+  them is corrected on restore instead of honoured.
+
 ## [0.6.0] - 2026-12-28
 
 ### Added
