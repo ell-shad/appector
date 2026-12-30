@@ -1831,6 +1831,18 @@ class MaintenanceController:
         )
         plan_dialog._on_confirm = on_confirm
         connect_closed(plan_dialog)
+        # U2: the consent button waits on the estimate — and this plan
+        # frees real space (the superseded payload files), so measure
+        # it from the same source the selection line already used.
+        plan_dialog.set_disk_estimate(
+            "Estimated space to be freed: "
+            + cleanup.format_bytes(
+                sum(
+                    snap_revisions.revision_bytes(name, revision)
+                    for name, revision in pairs
+                )
+            )
+        )
         plan_dialog.present(self.window)
         return False
 
@@ -2697,6 +2709,12 @@ class MaintenanceController:
         )
         dialog._on_confirm = on_confirm
         connect_closed(dialog)
+        # U2: the consent button waits on the estimate, and this
+        # operation writes files back — say so instead of spinning.
+        dialog.set_disk_estimate(
+            "No space is freed — configuration files are restored, "
+            "not deleted."
+        )
         dialog.present(self.window)
 
     def start_restore_conffiles(self, flow, packages, plan, backup_dir):
@@ -2852,6 +2870,12 @@ class MaintenanceController:
         )
         dialog._on_confirm = on_confirm
         connect_closed(dialog)
+        # U2: same as the conffile restore — files come back, none go
+        # away, so the row must not wait for a measurement.
+        dialog.set_disk_estimate(
+            "No space is freed — the saved configuration files are "
+            "restored."
+        )
         dialog.present(self.window)
 
     def start_undo_last_purge(self, flow, packages, plan):
@@ -3053,6 +3077,11 @@ class MaintenanceController:
         )
         dialog._on_confirm = on_confirm
         connect_closed(dialog)
+        # U2: the consent button waits on the estimate; adding a
+        # package source frees nothing, so say exactly that.
+        dialog.set_disk_estimate(
+            "No space is freed — a package source is added."
+        )
         dialog.present(self.window)
 
     def start_enable_apt_repo(self, flow, repo_url, keyring_url):

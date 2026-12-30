@@ -22,6 +22,17 @@ from ..policy import (
 from .shared import _maybe_delete_source_file
 
 
+class AlreadyInstalledMessage(str):
+    """An informational outcome: the exact version is already installed.
+
+    ``review_deb_batch`` returns it as its ``error`` half so every
+    existing ``(review, error)`` unpacking keeps working, while callers
+    that care can tell it apart from a real failure with
+    ``isinstance`` — it is a *str* because these messages are also
+    printed/JSON-encoded verbatim by the CLI.
+    """
+
+
 # ------------------------------------------------------------
 # Batch .deb installation
 # ------------------------------------------------------------
@@ -325,6 +336,96 @@ def _security_findings(modes_and_paths):
     }
 
 
+def _installed_package_record(dpkg_query, package_name):
+    """dpkg's ``(status, version, architecture)`` for a package, or None.
+
+    None covers every "cannot tell" case — not installed, dpkg's odd
+    output, a multi-arch name matching several records — and always
+    means "fall through to the full review", never "block".
+    """
+    status, record = _run_command_raw(
+        [
+            dpkg_query,
+            "-W",
+            "-f=${Status}\t${Version}\t${Architecture}\n",
+            "--",
+            package_name,
+        ],
+        timeout=20,
+        env_overrides={"LC_ALL": "C"},
+    )
+    if status != 0 or not record:
+        return None
+    fields = record.strip().split("\t")
+    if len(fields) != 3:
+        return None
+    return tuple(fields)
+
+
+def _already_installed_notice(dpkg_deb, originals):
+    """``AlreadyInstalledMessage`` when *every* package is already at
+    this exact version, else None.
+
+    Reinstalling the version already on the system is a no-op: apt
+    would print "0 upgraded, 0 newly installed" after the whole
+    staging, hashing, security scan and simulation anyway. This check
+    runs *before* all of that — it reads only the original files and
+    dpkg's database — and any doubt (unreadable control, no dpkg-query,
+    another architecture, a different installed version) returns None
+    so the full review runs exactly as before.
+    """
+    dpkg_query = shutil.which("dpkg-query")
+    if not dpkg_query:
+        return None
+
+    matched = []
+    try:
+        for source in originals:
+            control_status, control = _run_command_raw(
+                [dpkg_deb, "--field", str(source)],
+                timeout=60,
+                env_overrides={"LC_ALL": "C"},
+            )
+            if control_status != 0:
+                return None
+            metadata = Parser().parsestr(control)
+            name = metadata.get("Package", "").strip()
+            version = metadata.get("Version", "").strip()
+            architecture = metadata.get("Architecture", "").strip()
+            if not name or not version or not architecture:
+                return None
+            record = _installed_package_record(dpkg_query, name)
+            if record is None:
+                return None
+            installed_status, installed_version, installed_arch = record
+            if (
+                installed_status != "install ok installed"
+                or installed_version != version
+                or installed_arch != architecture
+            ):
+                return None
+            matched.append(f"{name} {version} ({architecture})")
+    except OSError:
+        return None
+
+    if not matched:
+        return None
+    if len(matched) == 1:
+        text = (
+            f"{matched[0]} is already installed on this system.\n\n"
+            "The selected file is that exact version, so there is "
+            "nothing to install."
+        )
+    else:
+        text = (
+            "Every selected package is already installed at this "
+            "version:\n\n• "
+            + "\n• ".join(matched)
+            + "\n\nThere is nothing to install."
+        )
+    return AlreadyInstalledMessage(text)
+
+
 def review_deb_batch(paths):
     """Stage local packages, inspect metadata and simulate their APT transaction."""
     if not paths:
@@ -349,6 +450,13 @@ def review_deb_batch(paths):
     apt_get = shutil.which("apt-get")
     if not dpkg_deb or not dpkg or not apt_get:
         return None, "dpkg-deb, dpkg, and apt-get are required to review local packages."
+
+    # Same-version reinstall: inform the user instead of staging,
+    # hashing, scanning and simulating — apt would make no change
+    # after all of it. Any doubt falls through to the full review.
+    notice = _already_installed_notice(dpkg_deb, originals)
+    if notice is not None:
+        return None, notice
 
     try:
         temporary_directory = tempfile.TemporaryDirectory(

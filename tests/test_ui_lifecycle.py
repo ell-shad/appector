@@ -254,6 +254,89 @@ class MainWindowLifecycleTests(unittest.TestCase):
         self.assertIsNotNone(state)
         self.assertEqual(state["view_mode"], "grid")
 
+    # -- the scan banner (F6/U8) ---------------------------------------
+
+    def test_the_scan_banner_can_be_dismissed_until_its_message_changes(self):
+        # AdwBanner has no close button of its own, so the window
+        # carries a close (x) for it. Dismissing must survive a refresh that
+        # recomputes the very same message — on a machine without
+        # flatpak/snap that message is permanent, and a banner the user
+        # put away has no business returning — while a *different*
+        # message is news and shows again.
+        self.window.populate_apps([], [], flow=self.window.coordinator.flow)
+        banner = self.window.scan_banner
+        statuses = [
+            ("flatpak", "tool-missing", "flatpak is not installed."),
+            ("snap", "tool-missing", "snap is not installed."),
+        ]
+
+        self.window.scan_source_status = list(statuses)
+        self.window.scanning._update_scan_banner()
+        self.assertTrue(banner.get_revealed())
+
+        self.window.scan_banner_dismiss_button.emit("clicked")
+        self.assertFalse(banner.get_revealed())
+        # The row goes with it — a bare close (x) must not be left behind.
+        self.assertFalse(self.window.scan_banner_overlay.get_visible())
+
+        # The same problem set recomputed by a refresh stays away, even
+        # though a parallel scan reports its sources in completion
+        # order and may attach different messages.
+        self.window.scan_source_status = [
+            ("snap", "tool-missing", "snap is not installed."),
+            ("flatpak", "tool-missing", "flatpak is not installed."),
+        ]
+        self.window.scanning._update_scan_banner()
+        self.assertFalse(banner.get_revealed())
+        self.assertFalse(self.window.scan_banner_overlay.get_visible())
+
+        # A changed problem set is a new warning and shows again.
+        self.window.scan_source_status = [
+            *statuses,
+            ("apt", "failed", "apt-get update failed"),
+        ]
+        self.window.scanning._update_scan_banner()
+        self.assertTrue(banner.get_revealed())
+        self.assertTrue(self.window.scan_banner_overlay.get_visible())
+        self.assertIn("failed: apt", banner.get_title())
+
+        # Once every source is fine the dismissal is forgotten, so a
+        # later problem starts from a clean slate.
+        self.window.scanning.dismiss_scan_banner()
+        self.window.scan_source_status = [
+            ("apt", "ok", ""), ("flatpak", "ok", ""), ("snap", "ok", "")
+        ]
+        self.window.scanning._update_scan_banner()
+        self.assertFalse(banner.get_revealed())
+        self.assertIsNone(self.window.scanning.scan_banner_dismissed)
+
+    def test_a_dismissed_scan_banner_stays_away_after_a_restart(self):
+        # The dismissal travels in ui.json: the same warning must not
+        # come back on the next launch of a machine that still lacks the
+        # tools.
+        self.window.populate_apps([], [], flow=self.window.coordinator.flow)
+        self.window.scan_source_status = [
+            ("flatpak", "tool-missing", "flatpak is not installed."),
+            ("snap", "tool-missing", "snap is not installed."),
+        ]
+        self.window.scanning._update_scan_banner()
+        self.assertTrue(self.window.scan_banner.get_revealed())
+        self.window.scan_banner_dismiss_button.emit("clicked")
+
+        self.assertFalse(self.window.on_close_request())
+        state = self._ui_state()
+        self.assertEqual(
+            state["scan_banner_dismissed"],
+            [[], ["flatpak", "snap"]],
+        )
+
+        window = self._second_window()
+        window.scan_source_status = list(self.window.scan_source_status)
+        window.scanning._update_scan_banner()
+
+        self.assertFalse(window.scan_banner.get_revealed())
+        self.assertFalse(window.scan_banner_overlay.get_visible())
+
     # -- column layout persistence (§14 N-1) -------------------------
 
     @staticmethod
@@ -333,13 +416,16 @@ class MainWindowLifecycleTests(unittest.TestCase):
         self.window.save_ui_state()
         self.assertNotIn("width", self._ui_state()["columns"]["name"])
 
-    def test_the_column_chooser_lists_every_column_and_persists_visibility(self):
+    def test_the_column_chooser_lists_every_hideable_column_and_persists_visibility(self):
         checks = self._chooser_checks()
         titles = {
             column.get_title()
             for column in self.window.column_widgets.values()
         }
-        self.assertEqual(set(checks), titles)
+        # Marked (the selection) and Name (the row's identity) are
+        # structural: hiding either makes the view meaningless, so the
+        # chooser never offers them.
+        self.assertEqual(set(checks), titles - {"Marked", "Name"})
 
         checks["Origin"].set_active(False)
 
@@ -352,20 +438,33 @@ class MainWindowLifecycleTests(unittest.TestCase):
             self._second_window().column_widgets["source"].get_visible()
         )
 
-    def test_the_chooser_never_hides_the_last_visible_column(self):
+    def test_the_structural_columns_are_offered_nowhere_and_stay_visible(self):
+        # A toggle the user must not be able to use is worse than no
+        # toggle at all — and a saved layout from an older build that
+        # hid Marked or Name is corrected, not honoured.
         checks = self._chooser_checks()
-        for label, check in checks.items():
-            if label == "Name":
-                continue
-            check.set_active(False)
+        self.assertNotIn("Marked", checks)
+        self.assertNotIn("Name", checks)
+        self.assertTrue(self.window.column_widgets["marked"].get_visible())
+        self.assertTrue(self.window.column_widgets["name"].get_visible())
 
-        name_column = self.window.column_widgets["name"]
-        self.assertTrue(name_column.get_visible())
+        path = Path(self.state_home) / "appector" / "ui.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "columns": {
+                        "marked": {"visible": False},
+                        "name": {"visible": False},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
 
-        checks["Name"].set_active(False)
-
-        self.assertTrue(checks["Name"].get_active(), "the refusal must show")
-        self.assertTrue(name_column.get_visible())
+        window = self._second_window()
+        self.assertTrue(window.column_widgets["marked"].get_visible())
+        self.assertTrue(window.column_widgets["name"].get_visible())
 
     def test_unknown_saved_layout_keys_are_ignored(self):
         # A ui.json from another build, or a hand-edited one: nothing
@@ -1717,6 +1816,21 @@ class DetailsOverCapConsentTests(unittest.TestCase):
                 "details-apt-removal",
             )
 
+            # U2: this dialog's consent button waits on the disk
+            # estimate like every other plan dialog's — the APT path
+            # must fill it too, from the simulation's removed set.
+            estimate = dialog_cls.return_value.set_disk_estimate_async
+            estimate.assert_called_once()
+            with patch.object(
+                details_module,
+                "get_removal_size_estimate",
+                return_value="Estimated space to be freed: 1 MiB",
+            ) as measure:
+                estimate.call_args.args[0]()
+            measure.assert_called_once_with(
+                [self.dialog.app], apt_package_ids=list(removed)
+            )
+
 
 @unittest.skipUnless(GTK_AVAILABLE, "GTK 4 + a display are not available")
 class DetailsRemoveButtonTests(unittest.TestCase):
@@ -2429,6 +2543,131 @@ class InstallWorkflowTests(_MainWindowHarness, unittest.TestCase):
         clicked.assert_not_called()
         message.assert_called_once()
         self.assertEqual(message.call_args.args[2], Gtk.MessageType.WARNING)
+
+    def test_selecting_a_deb_enables_the_install_button(self):
+        # Regression: classify_install_paths returns five buckets — the
+        # offline .flatpak bundle included — while the dialog's state
+        # handler unpacked four. Every selection therefore raised, so
+        # the Install button stayed dead for browse, for a drop into the
+        # dialog and for a drop on the window alike.
+        from appector.ui import install_dialog as dialog_module
+
+        original = dialog_module.build_install_dialog
+        captured = {}
+
+        def capture(*args, **kwargs):
+            dialog = original(*args, **kwargs)
+            captured["dialog"] = dialog
+            return dialog
+
+        with (
+            patch.object(dialog_module, "build_install_dialog", capture),
+            patch("appector.ui.controllers.install_dialog.run_async"),
+        ):
+            self.window.install_dialog.show_install_dialog(
+                initial_paths=["/tmp/hero.deb"]
+            )
+
+        dialog = captured["dialog"]
+        self.assertEqual(dialog.flatpakref_paths, ["/tmp/hero.deb"])
+        self.assertEqual(dialog.file_entry.get_text(), "/tmp/hero.deb")
+        self.assertTrue(
+            dialog.install_button.get_sensitive(),
+            "a selected .deb must enable the Install button",
+        )
+        self.assertIn("1 .deb", dialog.status_label.get_text())
+
+        # The same state the browse callback writes.
+        self.window.install_dialog._set_installer_dialog_paths(
+            dialog, ["/tmp/other.deb", "/tmp/notes.txt"]
+        )
+        self.assertFalse(
+            dialog.install_button.get_sensitive(),
+            "an unsupported file must not be installable",
+        )
+        self.window.install_dialog._set_installer_dialog_paths(
+            dialog, ["/tmp/hero.deb"]
+        )
+        self.assertTrue(dialog.install_button.get_sensitive())
+
+        # …and the response routes into the deb review with its bucket.
+        with patch.object(
+            self.window.install_files, "_confirm_appimage_install"
+        ) as confirm:
+            self.window.install_dialog.on_flatpak_install_response(
+                dialog, Gtk.ResponseType.OK
+            )
+
+        confirm.assert_called_once_with(
+            ["/tmp/hero.deb"], [], [], [], True, False
+        )
+
+    def test_an_already_installed_deb_informs_instead_of_reviewing(self):
+        # Reinstalling the exact version already on the system is a
+        # no-op: the review's fast path returns an informational
+        # message, and the dialog must present it as such — an INFO
+        # message, an "ok" flow outcome, and a pending completion
+        # hook told its batch never began.
+        from appector.managers.deb import AlreadyInstalledMessage
+
+        install_files = self.window.install_files
+        hook = Mock()
+        install_files.set_completion_hook(hook)
+        flow = self.window.begin_flow("deb install")
+        self.assertIsNotNone(flow)
+
+        with (
+            patch.object(self.window, "show_message") as message,
+            patch.object(self.window, "_close_flow_dialog") as close_dialog,
+            patch.object(self.window, "_finish_flow") as finish,
+            patch.object(self.window, "_release_flow") as release,
+        ):
+            install_files.on_deb_install_review_ready(
+                flow,
+                None,
+                None,
+                AlreadyInstalledMessage(
+                    "example 1.0 (all) is already installed on this system."
+                ),
+                [],
+                [],
+                [],
+                False,
+                False,
+            )
+
+        message.assert_called_once()
+        self.assertEqual(message.call_args.args[0], "Already installed")
+        self.assertIn("already installed", message.call_args.args[1])
+        self.assertEqual(message.call_args.args[2], Gtk.MessageType.INFO)
+        finish.assert_called_once_with(flow, "ok")
+        release.assert_called_once_with(flow)
+        close_dialog.assert_called_once()
+        hook.assert_called_once_with(False, "Already installed.")
+
+    def test_an_unreviewable_deb_is_still_reported_as_an_error(self):
+        # A plain failure keeps the old behaviour: error dialog, failed
+        # flow — the already-installed notice must not soften it.
+        install_files = self.window.install_files
+        flow = self.window.begin_flow("deb install")
+        self.assertIsNotNone(flow)
+
+        with (
+            patch.object(self.window, "show_message") as message,
+            patch.object(self.window, "_close_flow_dialog"),
+            patch.object(self.window, "_finish_flow") as finish,
+            patch.object(self.window, "_release_flow"),
+        ):
+            install_files.on_deb_install_review_ready(
+                flow, None, None, "dpkg-deb exploded", [], [], [], False, False
+            )
+
+        message.assert_called_once()
+        self.assertEqual(
+            message.call_args.args[0], "Could not review Debian package"
+        )
+        self.assertEqual(message.call_args.args[2], Gtk.MessageType.ERROR)
+        finish.assert_called_once_with(flow, "failed")
 
     def test_the_bundle_consent_routes_into_the_batch(self):
         # The bundle warning is the consent step; the batch only starts

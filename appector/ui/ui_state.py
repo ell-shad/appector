@@ -37,11 +37,32 @@ from gi.repository import GLib, Gtk
 
 from .._proc import _log_action
 from ..paths import write_private_json
+from .controllers.columns import STRUCTURAL_COLUMNS
 
 # A saved width at or below 0 is not a width (0 is nonsense, -1 is
 # GTK's "never sized" sentinel); the columns controller's own
 # MIN_COLUMN_WIDTH guard raises anything too small on application.
 MIN_RESTORED_WIDTH = 1
+
+
+def _valid_dismissed(value):
+    """Whether *value* is a usable dismissed scan-problem set.
+
+    The dismissal is ``(failed, missing)`` — two tuples of source names
+    in memory, two lists in ui.json. Anything else (a stray string from
+    an older build, a truncated file, an empty set) is dropped rather
+    than trusted: forgetting a dismissal only costs the user one
+    warning, trusting garbage could hide one forever.
+    """
+    if not (isinstance(value, (tuple, list)) and len(value) == 2):
+        return False
+    if not all(
+        isinstance(part, (tuple, list))
+        and all(isinstance(source, str) for source in part)
+        for part in value
+    ):
+        return False
+    return any(value)
 
 
 class UiState:
@@ -77,6 +98,23 @@ class UiState:
             except Exception:
                 pass
             state["view_mode"] = self.window.view_mode
+
+            # The dismissed scan warning travels with the window state,
+            # so a machine that permanently lacks flatpak/snap does not
+            # repeat the same banner on every launch. The value is the
+            # problem set that was put away — ``[failed, missing]`` — so
+            # a changed problem set still shows.
+            dismissed = getattr(
+                getattr(self.window, "scanning", None),
+                "scan_banner_dismissed",
+                None,
+            )
+            if _valid_dismissed(dismissed):
+                state["scan_banner_dismissed"] = [
+                    list(part) for part in dismissed
+                ]
+            else:
+                state.pop("scan_banner_dismissed", None)
 
             # The table layout travels too; both pieces are read from
             # the live widgets, so a stub window without them saves the
@@ -166,8 +204,12 @@ class UiState:
                 continue  # a column this build does not know
 
             if isinstance(entry.get("visible"), bool):
+                # Structural columns (marked, name) are no longer
+                # hideable: a layout saved by an older build must not
+                # hide them either.
+                visible = entry["visible"] or key in STRUCTURAL_COLUMNS
                 try:
-                    column.set_visible(entry["visible"])
+                    column.set_visible(visible)
                     changed = True
                 except Exception:
                     pass
@@ -236,6 +278,18 @@ class UiState:
             # stale saved value instead of restoring it.
             state.pop("show_installed_column")
             write_private_json(self._ui_state_path(), state)
+
+        # The dismissed scan banner: restored before the first scan can
+        # finish, so the same problem set stays hidden from the first
+        # frame.
+        dismissed = state.get("scan_banner_dismissed")
+        controller = getattr(self.window, "scanning", None)
+        if controller is not None:
+            controller.scan_banner_dismissed = (
+                (tuple(dismissed[0]), tuple(dismissed[1]))
+                if _valid_dismissed(dismissed)
+                else None
+            )
 
         self._restore_columns(state)
         self._restore_sort(state)

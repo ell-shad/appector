@@ -535,10 +535,44 @@ class MainWindow(Adw.ApplicationWindow):
         # F6/U8: "1,204 apps" is not an error, but a silently short count
         # is. The banner names the sources that failed or are missing, and
         # offers the per-source detail.
+        #
+        # AdwBanner has one action button and no close button of its own,
+        # so the dismiss affordance is an overlay at the left edge: the
+        # banner keeps owning its responsive layout (centred title,
+        # Details at the right), and the close (x) hides the message until the
+        # message itself changes — remembered in ui.json, so the same
+        # warning does not come back on the next launch either.
         self.scan_banner = Adw.Banner()
         self.scan_banner.set_button_label("Details")
         self.scan_banner.connect(
             "button-clicked", self.scanning.on_scan_banner_details
+        )
+        scan_banner_overlay = Gtk.Overlay()
+        scan_banner_overlay.set_child(self.scan_banner)
+        scan_banner_dismiss = Gtk.Button(icon_name="window-close-symbolic")
+        scan_banner_dismiss.add_css_class("flat")
+        scan_banner_dismiss.set_halign(Gtk.Align.START)
+        scan_banner_dismiss.set_valign(Gtk.Align.CENTER)
+        scan_banner_dismiss.set_margin_start(6)
+        scan_banner_dismiss.set_tooltip_text("Hide this warning")
+        _set_accessible_label(scan_banner_dismiss, "Hide this warning")
+        scan_banner_dismiss.connect(
+            "clicked", self.scanning.dismiss_scan_banner
+        )
+        scan_banner_overlay.add_overlay(scan_banner_dismiss)
+        # Kept for the lifecycle test: the close (x) is the banner's only
+        # dismiss affordance (AdwBanner itself has none).
+        self.scan_banner_dismiss_button = scan_banner_dismiss
+        # The overlay *is* the banner's row, so it hides with it: while
+        # only the inner revealer collapsed, the close (x) stayed behind,
+        # floating where the warning used to be.
+        self.scan_banner_overlay = scan_banner_overlay
+        scan_banner_overlay.set_visible(self.scan_banner.get_revealed())
+        self.scan_banner.connect(
+            "notify::revealed",
+            lambda banner, *_args: self.scan_banner_overlay.set_visible(
+                banner.get_revealed()
+            ),
         )
 
         # Phase 2: the background update check's result sits below the
@@ -566,7 +600,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         outer.append(header)
-        outer.append(self.scan_banner)
+        outer.append(scan_banner_overlay)
         outer.append(self.updates_banner)
         outer.append(self.self_update_banner)
         outer.append(content)

@@ -297,14 +297,29 @@ class InstallDialogController:
                 install_enabled = True
                 add_enabled = False
 
-                deb_paths, flatpakref_paths, appimage_paths, unsupported = self._classify_install_paths(paths)
+                # classify_install_paths returns five buckets — the
+                # offline .flatpak bundle included — so unpack all five:
+                # a four-way unpack raised here on every path selection
+                # (browse, drop, drop-on-window) and left the Install
+                # button dead.
+                (
+                    deb_paths,
+                    flatpakref_paths,
+                    appimage_paths,
+                    flatpak_bundle_paths,
+                    unsupported,
+                ) = self._classify_install_paths(paths)
                 if unsupported:
                     install_enabled = False
-                    status = "Only .deb, .flatpakref, or .AppImage files can be installed here."
+                    status = (
+                        "Only .deb, .flatpakref, .flatpak, or .AppImage "
+                        "files can be installed here."
+                    )
                 else:
                     status = (
                         f"{len(deb_paths)} .deb and "
                         f"{len(flatpakref_paths)} .flatpakref and "
+                        f"{len(flatpak_bundle_paths)} .flatpak and "
                         f"{len(appimage_paths)} .AppImage file(s) selected."
                     )
                     if appimage_paths:

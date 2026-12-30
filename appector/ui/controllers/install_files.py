@@ -30,7 +30,11 @@ from ...flow import FlowState
 from ...managers.appimage import install_appimage_batch
 from ...managers.flatpak import install_flatpak_app_id_batch
 from ...managers.flatpak import install_flatpak_bundle_batch
-from ...managers.deb import install_deb_batch, review_deb_batch
+from ...managers.deb import (
+    AlreadyInstalledMessage,
+    install_deb_batch,
+    review_deb_batch,
+)
 from ..dialogs import confirm_flow
 from ..progress_dialog import TaskProgressDialog
 from ..review_dialogs import FlatpakRefReviewDialog
@@ -385,13 +389,25 @@ class InstallFilesController:
         self.window._close_flow_dialog(dialog, "ok", release=False)
 
         if review is None:
-            self._abandon_completion_hook("The package could not be reviewed.")
-            self.window._finish_flow(flow, "failed")
+            # Same version already installed: an informational outcome,
+            # not a failure. The fast path in review_deb_batch staged
+            # nothing, so nothing runs — the user is told, the flow
+            # ends cleanly and a pending completion hook learns its
+            # batch never began.
+            already = isinstance(error, AlreadyInstalledMessage)
+            self._abandon_completion_hook(
+                "Already installed."
+                if already
+                else "The package could not be reviewed."
+            )
+            self.window._finish_flow(flow, "ok" if already else "failed")
             self.window._release_flow(flow)
             self.window.show_message(
-                "Could not review Debian package",
+                "Already installed"
+                if already
+                else "Could not review Debian package",
                 error,
-                Gtk.MessageType.ERROR,
+                Gtk.MessageType.INFO if already else Gtk.MessageType.ERROR,
             )
             return False
 
