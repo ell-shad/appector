@@ -1,21 +1,53 @@
 name: Release register
 
-# Records every pull request merged into main in
-# .github/release-register.json, classified by scripts/auto_release.py
-# (labels first, title second). The automatic-release workflow reads
-# that register to decide whether enough has changed since the last
-# release tag to cut a new one; nothing else reads it at run time, so a
-# red run here never blocks development — re-run it to backfill the
-# entry.
+# Records every pull request merged into main in the release-register
+# branch's .github/release-register.json, classified by
+# scripts/auto_release.py (labels first, title second). The
+# automatic-release workflow reads that file to decide whether enough
+# has changed since the last release tag to cut a new one.
+#
+# The register lives on its own branch, not on main: the repository's
+# "Project main" ruleset requires every change on main to arrive
+# through a pull request with no bypass actors — not even
+# GITHUB_TOKEN — so a workflow appending one JSON line per merge could
+# never push there. The ruleset covers only refs/heads/main, so the
+# register branch is free to move on its own; main keeps the seed file
+# as a fallback for a first run before the branch exists. The auto
+# label step below is best effort and never fails the record.
 #
 # A pull request merged by another workflow's GITHUB_TOKEN never fires
 # pull_request events at all, so the release pull request opened and
 # merged by auto-release.yml is not recorded here. It would classify
 # as "release" (never qualifying) anyway, and releases are visible as
-# tags.
+# tags. workflow_dispatch exists to backfill an entry whose run
+# failed: pass the merged pull request's number, title and merged-at.
 on:
   pull_request:
     types: [closed]
+  workflow_dispatch:
+    inputs:
+      number:
+        description: "Pull request number to record"
+        required: true
+        type: string
+      title:
+        description: "Pull request title"
+        required: true
+        type: string
+      labels:
+        description: "Comma-separated labels the pull request carried"
+        required: false
+        type: string
+        default: ""
+      merged_at:
+        description: "Merge timestamp (ISO-8601, e.g. 2026-12-31T09:00:00Z)"
+        required: true
+        type: string
+      html_url:
+        description: "Pull request URL"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -23,11 +55,12 @@ permissions:
 jobs:
   record:
     if: >-
-      github.event.pull_request.merged == true &&
-      github.event.pull_request.base.ref == 'main'
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.merged == true &&
+       github.event.pull_request.base.ref == 'main')
     runs-on: ubuntu-24.04
     steps:
-      - name: Check out main
+      - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: main
@@ -35,20 +68,28 @@ jobs:
       - name: Append the merged pull request to the register
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
-          PR_MERGED_AT: ${{ github.event.pull_request.merged_at }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-        # main can move between check-out and push (another merge, or the
-        # register itself), so each attempt re-reads main, re-applies the
-        # append and retries instead of failing: the entry must not be
-        # lost just because two pull requests merged at once.
+          PR_NUMBER: ${{ github.event_name == 'pull_request' && github.event.pull_request.number || inputs.number }}
+          PR_TITLE: ${{ github.event_name == 'pull_request' && github.event.pull_request.title || inputs.title }}
+          PR_LABELS: ${{ github.event_name == 'pull_request' && join(github.event.pull_request.labels.*.name, ',') || inputs.labels }}
+          PR_MERGED_AT: ${{ github.event_name == 'pull_request' && github.event.pull_request.merged_at || inputs.merged_at }}
+          PR_URL: ${{ github.event_name == 'pull_request' && github.event.pull_request.html_url || inputs.html_url }}
+        # The register branch can move between attempts (another merge
+        # recorded at the same time), so each attempt re-reads it,
+        # re-applies the append and retries instead of failing: the
+        # entry must not be lost just because two pull requests merged
+        # at once. record itself is idempotent per pull request number,
+        # so a retry after a successful push is a no-op.
         run: |
           set -eu
           for attempt in 1 2 3 4 5; do
-            git fetch origin main
-            git reset --hard origin/main
+            if git ls-remote --exit-code origin refs/heads/release-register >/dev/null; then
+              git fetch origin refs/heads/release-register
+              git reset --hard FETCH_HEAD
+            else
+              # First run: seed the register branch from main's seed file.
+              git fetch origin main
+              git reset --hard origin/main
+            fi
             python3 scripts/auto_release.py record \
               --number "$PR_NUMBER" --title "$PR_TITLE" \
               --labels "$PR_LABELS" --merged-at "$PR_MERGED_AT" \
@@ -61,13 +102,13 @@ jobs:
             git -c user.name="github-actions[bot]" \
                 -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
                 commit -m "Record pull request #$PR_NUMBER in the release register"
-            if git push origin HEAD:main; then
+            if git push origin HEAD:refs/heads/release-register; then
               exit 0
             fi
-            echo "Push rejected (attempt $attempt/5); retrying on the new main."
+            echo "Push rejected (attempt $attempt/5); retrying on the new register branch."
             sleep 5
           done
-          echo "::error::Could not record pull request #$PR_NUMBER after five attempts. Re-run this workflow to backfill it."
+          echo "::error::Could not record pull request #$PR_NUMBER after five attempts. Re-run this workflow (or dispatch it with the pull request's number, title and merged-at) to backfill it."
           exit 1
 
       - name: Label the pull request with its classification
@@ -77,9 +118,9 @@ jobs:
         if: success()
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          PR_NUMBER: ${{ github.event_name == 'pull_request' && github.event.pull_request.number || inputs.number }}
+          PR_TITLE: ${{ github.event_name == 'pull_request' && github.event.pull_request.title || inputs.title }}
+          PR_LABELS: ${{ github.event_name == 'pull_request' && join(github.event.pull_request.labels.*.name, ',') || inputs.labels }}
         run: |
           set -eu
           kind=$(python3 scripts/auto_release.py classify \
