@@ -13,11 +13,13 @@ on:
     # before anything expires, and a failing refresh is visible in the Actions
     # tab long before users see "Release file is expired".
     - cron: "17 3 * * 1"
-  # Manual runs default to printing the archive public key without publishing
-  # anything. Public keys are not secret, so this exists to recover or confirm
-  # the committed key without having to keep a local copy of the private key.
-  # With `refresh` checked it re-signs and republishes the metadata instead,
-  # which also repairs an archive that has already expired.
+  # Manual runs from a branch default to printing the archive public key
+  # without publishing anything. Public keys are not secret, so this
+  # exists to recover or confirm the committed key without having to keep
+  # a local copy of the private key. With `refresh` checked it re-signs
+  # and republishes the metadata instead, which also repairs an archive
+  # that has already expired. A dispatch on a tag ref means "publish this
+  # release" and belongs to `publish` below, so it never runs this job.
   workflow_dispatch:
     inputs:
       refresh:
@@ -39,7 +41,10 @@ permissions:
 
 jobs:
   show-archive-key:
-    if: github.event_name == 'workflow_dispatch' && !inputs.refresh
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      !inputs.refresh &&
+      !startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -218,8 +223,14 @@ jobs:
   refresh:
     # Re-signs the metadata of the already published repository, so the
     # archive never expires between releases. Tag pushes go through `publish`
-    # above; this runs weekly, and on demand to repair an expired archive.
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.refresh)
+    # above (as does a dispatch on a tag ref — that means "publish this
+    # release", never "refresh"); this runs weekly, and on demand to repair
+    # an expired archive.
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' &&
+       inputs.refresh &&
+       !startsWith(github.ref, 'refs/tags/'))
     runs-on: ubuntu-24.04
     # Deliberately no `environment:`. This job republishes metadata for
     # packages a reviewer already approved for publication; requiring a

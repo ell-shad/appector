@@ -1,0 +1,96 @@
+name: Release register
+
+# Records every pull request merged into main in
+# .github/release-register.json, classified by scripts/auto_release.py
+# (labels first, title second). The automatic-release workflow reads
+# that register to decide whether enough has changed since the last
+# release tag to cut a new one; nothing else reads it at run time, so a
+# red run here never blocks development — re-run it to backfill the
+# entry.
+#
+# A pull request merged by another workflow's GITHUB_TOKEN never fires
+# pull_request events at all, so the release pull request opened and
+# merged by auto-release.yml is not recorded here. It would classify
+# as "release" (never qualifying) anyway, and releases are visible as
+# tags.
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  contents: write
+
+jobs:
+  record:
+    if: >-
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.base.ref == 'main'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: main
+
+      - name: Append the merged pull request to the register
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          PR_MERGED_AT: ${{ github.event.pull_request.merged_at }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        # main can move between check-out and push (another merge, or the
+        # register itself), so each attempt re-reads main, re-applies the
+        # append and retries instead of failing: the entry must not be
+        # lost just because two pull requests merged at once.
+        run: |
+          set -eu
+          for attempt in 1 2 3 4 5; do
+            git fetch origin main
+            git reset --hard origin/main
+            python3 scripts/auto_release.py record \
+              --number "$PR_NUMBER" --title "$PR_TITLE" \
+              --labels "$PR_LABELS" --merged-at "$PR_MERGED_AT" \
+              --html-url "$PR_URL"
+            git add .github/release-register.json
+            if git diff --cached --quiet -- .github/release-register.json; then
+              echo "Pull request #$PR_NUMBER is already in the register."
+              exit 0
+            fi
+            git -c user.name="github-actions[bot]" \
+                -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+                commit -m "Record pull request #$PR_NUMBER in the release register"
+            if git push origin HEAD:main; then
+              exit 0
+            fi
+            echo "Push rejected (attempt $attempt/5); retrying on the new main."
+            sleep 5
+          done
+          echo "::error::Could not record pull request #$PR_NUMBER after five attempts. Re-run this workflow to backfill it."
+          exit 1
+
+      - name: Label the pull request with its classification
+        # The register is the source of truth; the label only lets a
+        # human see the classification at a glance on the pull request.
+        # Best effort — a failed label never fails the record above.
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          set -eu
+          kind=$(python3 scripts/auto_release.py classify \
+            --title "$PR_TITLE" --labels "$PR_LABELS")
+          case "$kind" in
+            feature)     label=enhancement ;;
+            gui)         label=gui ;;
+            fix)         label=bug ;;
+            serious-fix) label=serious ;;
+            docs)        label=documentation ;;
+            *)           exit 0 ;;
+          esac
+          gh pr edit "$PR_NUMBER" --add-label "$label" \
+            || echo "::warning::Could not label pull request #$PR_NUMBER."
