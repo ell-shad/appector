@@ -64,6 +64,16 @@
       "merged_at": "2026-12-30T18:11:28Z",
       "kind": "release",
       "labels": []
+    },
+    {
+      "number": 112,
+      "title": "Record the register on its own branch, not on main",
+      "html_url": "https://github.com/ell-shad/appector/pull/112",
+      "merged_at": "2026-12-31T06:02:13Z",
+      "kind": "fix",
+      "labels": [
+        "bug"
+      ]
     }
   ]
 }
