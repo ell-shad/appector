@@ -4,6 +4,13 @@ on:
   push:
     tags:
       - "v*"
+  # The automatic release workflow dispatches this on the tag ref
+  # instead of relying on the tag's push: a tag pushed with
+  # GITHUB_TOKEN triggers no `push` events (recursive-workflow
+  # protection), while workflow_dispatch always does — and dispatching
+  # on the tag ref sets GITHUB_REF_NAME/GITHUB_SHA exactly like the
+  # push would, so every step below behaves identically.
+  workflow_dispatch:
 
 permissions:
   contents: read

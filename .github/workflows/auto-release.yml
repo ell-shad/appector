@@ -1,0 +1,240 @@
+name: Automatic release
+
+# Weekly decision-maker for cutting a release from the register
+# (.github/release-register.json, written by release-register.yml):
+#
+#   1. decide  — count the qualifying changes (feature, gui, fix,
+#      serious-fix) merged since the last v* tag and within the last
+#      seven days. The threshold is at least three qualifying changes
+#      AND at least one substantive change (feature, gui or
+#      serious-fix); plain fixes alone never trigger. Any feature or
+#      gui entry in the batch bumps minor, a fixes-only batch bumps
+#      patch.
+#   2. prepare — rewrite __version__, CHANGELOG.md, the AppStream
+#      release entry and SECURITY.md, then open the release pull
+#      request release/auto/v<version>.
+#   3. merge — once the pull request's checks are green.
+#   4. tag the merge commit and dispatch both publish workflows on
+#      that tag (release.yml and apt-repository.yml).
+#
+# Every step is idempotent: re-running this workflow resumes wherever
+# the last run stopped — an open release pull request is waited on, an
+# existing tag is not recreated, an already published GitHub Release is
+# not dispatched again.
+#
+# Two GitHub platform rules shape this design:
+#
+#   - A tag pushed with GITHUB_TOKEN triggers no `push` events
+#     (recursive-workflow protection), so the publish workflows cannot
+#     be started by the tag push itself. `workflow_dispatch` is exempt
+#     from that rule, and dispatching *on the tag ref* sets
+#     GITHUB_REF_NAME/GITHUB_SHA exactly like the push would.
+#   - A pull request opened by GITHUB_TOKEN puts its checks into an
+#     approval-required state: someone with write access must click
+#     "Approve workflows to run" in the pull request's merge box (one
+#     click per release pull request; CONTRIBUTING forbids a PAT).
+#     This workflow waits up to an hour for the checks, then fails
+#     with exactly that instruction — a re-run resumes the flow.
+#
+# The public-release environment reviewer still approves every actual
+# publish: automation gets as far as the tag, never past the reviewer.
+
+on:
+  schedule:
+    # Mondays, after the weekend's merges.
+    - cron: "43 5 * * 1"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Decide (and prepare into the workspace) but open no release pull request"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source with full history and tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+
+      - name: Decide whether the register clears the release threshold
+        id: decide
+        run: |
+          set -eu
+          if last_tag=$(git describe --tags --match 'v*' --abbrev=0 2>/dev/null); then
+            last_release=$(git log -1 --format=%cI "$last_tag")
+            echo "Last release: $last_tag at $last_release."
+          else
+            last_release="1970-01-01T00:00:00+00:00"
+            echo "No release tag yet; every register entry counts."
+          fi
+          python3 scripts/auto_release.py decide \
+            --last-release-date "$last_release" > decision.json
+          cat decision.json
+          {
+            echo "should_release=$(jq -r .should_release decision.json)"
+            echo "version=$(jq -r .version decision.json)"
+            echo "bump=$(jq -r .bump decision.json)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Prepare the release metadata without opening a pull request
+        if: ${{ inputs.dry_run }}
+        run: |
+          set -eu
+          if [ "$(jq -r .should_release decision.json)" = "true" ]; then
+            python3 scripts/auto_release.py prepare \
+              --decision decision.json --date "$(date -u +%F)"
+            git diff --stat
+            echo "Dry run: metadata prepared in this workspace; nothing was committed."
+          else
+            echo "Dry run: the threshold is not met; nothing to prepare."
+          fi
+
+      - name: Open, merge and tag the release
+        if: ${{ !inputs.dry_run && steps.decide.outputs.should_release == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.decide.outputs.version }}
+        run: |
+          set -eu
+          branch="release/auto/v$VERSION"
+
+          # --- Phase 1: find or create the release pull request -----
+          pr_number=""
+          pr_state=""
+          existing=$(gh pr list --state all --head "$branch" --limit 1 \
+            --json number,state || true)
+          if [ -n "$existing" ] && [ "$existing" != "[]" ]; then
+            pr_number=$(jq -r '.[0].number' <<<"$existing")
+            pr_state=$(jq -r '.[0].state' <<<"$existing")
+            echo "Release pull request #$pr_number already exists ($pr_state); resuming."
+          fi
+
+          if [ -z "$pr_number" ]; then
+            # Base the release pull request on origin/main regardless of
+            # which ref this run was dispatched on.
+            git checkout -B main origin/main
+            python3 scripts/auto_release.py prepare \
+              --decision decision.json --date "$(date -u +%F)"
+            # The gates for exactly what this pull request changes, so a
+            # broken metadata commit is caught before CI's approval
+            # click (and before anything is tagged).
+            python3 -m unittest tests.test_release_metadata
+            python3 scripts/release-notes.py "v$VERSION" CHANGELOG.md \
+              /tmp/release-notes.md /tmp/prerelease > /dev/null
+            python3 -c "import xml.etree.ElementTree as ET; ET.parse('assets/metainfo/com.appector.appector.metainfo.xml')"
+            python3 -m pip install --disable-pip-version-check --quiet ruff
+            ruff check appector tests
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git checkout -b "$branch"
+            git add appector/__init__.py CHANGELOG.md SECURITY.md \
+              assets/metainfo/com.appector.appector.metainfo.xml
+            git commit -m "Release v$VERSION"
+            git push origin "HEAD:$branch"
+            pr_number=$(gh pr create --base main --head "$branch" \
+              --title "Release v$VERSION (automatic)" \
+              --body "$(cat <<EOF
+          Automatic release prepared from the release register.
+
+          - **Version:** \`$(jq -r .current_version decision.json)\` → **v$VERSION** ($(jq -r .bump decision.json) bump)
+          - **Qualifying changes:** $(jq -r .counts.qualifying decision.json) (substantive: $(jq -r .counts.substantive decision.json))
+          - **Files:** \`__version__\`, \`CHANGELOG.md\`, AppStream metainfo, \`SECURITY.md\`
+
+          Merged by the Automatic release workflow once its checks pass; the
+          \`public-release\` reviewer still approves the actual publish.
+          EOF
+              )")
+            pr_state="OPEN"
+            echo "Opened release pull request #$pr_number."
+          fi
+
+          # --- Phase 2: merge once the checks are green -------------
+          if [ "$pr_state" = "OPEN" ]; then
+            echo "Waiting for #$pr_number's checks (up to an hour)."
+            echo "A pull request opened by GITHUB_TOKEN shows an"
+            echo "'Approve workflows to run' button in its merge box."
+            deadline=$((SECONDS + 3600))
+            while :; do
+              checks=$(gh pr checks "$pr_number" --json name,bucket 2>/dev/null || true)
+              if [ -z "$checks" ]; then
+                checks='[]'
+              fi
+              failed=$(jq '[.[] | select(.bucket == "fail" or .bucket == "startup_failure")] | length' <<<"$checks")
+              pending=$(jq '[.[] | select(.bucket == "pending")] | length' <<<"$checks")
+              total=$(jq 'length' <<<"$checks")
+              if [ "$failed" -gt 0 ]; then
+                echo "::error::Checks failed on #$pr_number; fix the branch and re-run this workflow."
+                gh pr checks "$pr_number" || true
+                exit 1
+              fi
+              if [ "$total" -gt 0 ] && [ "$pending" -eq 0 ]; then
+                echo "All $total checks passed."
+                break
+              fi
+              if [ "$SECONDS" -ge "$deadline" ]; then
+                echo "::error::Checks on #$pr_number did not finish within an hour. Approve the workflows in the pull request's merge box ('Approve workflows to run'), then re-run this workflow to resume."
+                exit 1
+              fi
+              echo "Waiting for checks ($total reported, $pending pending)..."
+              sleep 30
+            done
+            gh pr merge "$pr_number" --merge
+            echo "Merged #$pr_number."
+          fi
+          if [ "$pr_state" = "CLOSED" ]; then
+            echo "::error::Release pull request #$pr_number was closed without merging; reopen it or delete the branch and re-run."
+            exit 1
+          fi
+
+          # --- Phase 3: tag the merge commit -----------------------
+          sha=$(gh pr view "$pr_number" --json mergeCommit --jq '.mergeCommit.oid')
+          if [ -z "$sha" ] || [ "$sha" = "null" ]; then
+            echo "::error::Pull request #$pr_number has no merge commit."
+            exit 1
+          fi
+          git fetch origin main
+          if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+            echo "Tag v$VERSION already exists."
+          else
+            git tag -a "v$VERSION" -m "Appector v$VERSION" "$sha"
+            git push origin "refs/tags/v$VERSION"
+            echo "Tagged v$VERSION at $sha."
+          fi
+
+          # --- Phase 4: dispatch the publish workflows on the tag ---
+          # Dispatched rather than pushed into: a GITHUB_TOKEN tag push
+          # triggers no `push` events, while workflow_dispatch always
+          # does, and the tag ref makes GITHUB_REF_NAME/GITHUB_SHA match
+          # the tag push exactly.
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            echo "GitHub Release v$VERSION is already published; nothing to dispatch."
+          else
+            gh workflow run release.yml --ref "v$VERSION"
+            gh workflow run apt-repository.yml --ref "v$VERSION"
+            echo "Dispatched both publish workflows on v$VERSION;"
+            echo "the public-release reviewer approves the publish."
+          fi
+
+      - name: Report the decision
+        if: ${{ always() && hashFiles('decision.json') != '' }}
+        run: |
+          {
+            echo "## Automatic release decision"
+            echo ""
+            echo "- should release: **$(jq -r .should_release decision.json)**"
+            echo "- current version: $(jq -r .current_version decision.json)"
+            echo "- next version: $(jq -r '.version // "—"' decision.json) ($(jq -r '.bump // "—"' decision.json))"
+            echo "- qualifying: $(jq -r .counts.qualifying decision.json), substantive: $(jq -r .counts.substantive decision.json)"
+          } >> "$GITHUB_STEP_SUMMARY"

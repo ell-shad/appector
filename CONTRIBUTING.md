@@ -45,3 +45,60 @@ The app version in `appector/__init__.py` is the source version. Use a matching
 has a required reviewer, and the release-integrity policy has been configured.
 The release workflow publishes to this repository using GitHub's automatically
 provided Actions token; no publishing PAT should be added.
+
+### The release register
+
+Every pull request merged into `main` is recorded in
+`.github/release-register.json` by the **Release register** workflow, which
+classifies it from its labels first and its title second
+(`scripts/auto_release.py classify`):
+
+| Kind          | From                                                     | Counts toward a release |
+| ------------- | -------------------------------------------------------- | ----------------------- |
+| `feature`     | `enhancement` label, or an `Add …` / `feat …` title       | yes, substantive        |
+| `gui`         | `gui` label (or `ui` / `design` / `accessibility`)        | yes, substantive        |
+| `serious-fix` | `serious` label, or a fix title naming a crash, hang, data loss, dead feature, … | yes, substantive |
+| `fix`         | `bug` label, or a `Fix …` title                           | yes                     |
+| `docs`        | `documentation` label, or a `Docs …` title                | no                      |
+| `chore`       | anything else (`ci`, `test`, `refactor`, unrecognised)    | no                      |
+| `release`     | a `Release …` title                                       | no                      |
+
+Label pull requests before merging them: classification decides whether the
+automatic release counts the change, and an unrecognised title is a `chore`
+that never counts. The workflow also applies the matching label to the merged
+pull request so the classification stays visible.
+
+### Automatic releases
+
+The **Automatic release** workflow runs every Monday (and on manual
+`workflow_dispatch`) and cuts a release when, since the last `v*` tag, at
+least **three** qualifying changes (`feature`, `gui`, `fix`, `serious-fix`)
+have merged **and** at least one of them is substantive (`feature`, `gui` or
+`serious-fix`) — all within the last seven days. Any feature or GUI change in
+the batch bumps the minor version; a fixes-only batch bumps the patch
+version.
+
+It then opens a release pull request (`release/auto/v<version>`) that
+updates `__version__`, `CHANGELOG.md`, the AppStream metainfo and
+`SECURITY.md`, waits for that pull request's checks, merges it, tags the
+merge commit, and dispatches both publish workflows on the tag. Every step
+is idempotent — re-running the workflow resumes wherever the last run
+stopped (an open release pull request is waited on, an existing tag is not
+recreated, a published release is not dispatched again).
+
+Two GitHub platform details are worth knowing:
+
+- A pull request opened by the Actions token starts its checks in an
+  **approval-required** state: someone with write access must click
+  *Approve workflows to run* in the pull request's merge box (one click per
+  release pull request; this repository allows no PAT). The workflow waits
+  up to an hour, then fails with that instruction — a re-run resumes.
+- The publish workflows are *dispatched* on the tag instead of triggered by
+  its push, because a token-pushed tag triggers no `push` events. The
+  `public-release` reviewer still approves every actual publish.
+
+`scripts/auto_release.py` holds the classification, threshold and metadata
+preparation logic (`record`, `classify`, `decide`, `prepare`), covered by
+`tests/test_auto_release.py`. A manual run with **dry_run** checked only
+prints the decision — and prepares the metadata in the runner's workspace —
+without opening a pull request.

@@ -17,3 +17,7 @@ Describe the change and its motivation.
 ## Notes
 
 List compatibility concerns, user-visible behavior changes, and deferred tests.
+
+Label the pull request (`enhancement`, `bug`, `gui`, `serious`,
+`documentation`) — the release register classifies from labels first, and
+an unrecognised title counts as `chore` with no release credit.

@@ -1,0 +1,69 @@
+{
+  "schema": 1,
+  "entries": [
+    {
+      "number": 103,
+      "title": "Release v0.6.0",
+      "html_url": "https://github.com/ell-shad/appector/pull/103",
+      "merged_at": "2026-12-28T06:40:18Z",
+      "kind": "release",
+      "labels": []
+    },
+    {
+      "number": 104,
+      "title": "Map the window before closing the review dialog in the flow test",
+      "html_url": "https://github.com/ell-shad/appector/pull/104",
+      "merged_at": "2026-12-28T07:48:41Z",
+      "kind": "chore",
+      "labels": []
+    },
+    {
+      "number": 105,
+      "title": "Run the full GTK suite on every PR, not only on release tags",
+      "html_url": "https://github.com/ell-shad/appector/pull/105",
+      "merged_at": "2026-12-28T08:04:56Z",
+      "kind": "chore",
+      "labels": []
+    },
+    {
+      "number": 106,
+      "title": "Isolate batch removal failures and unblock purge plans",
+      "html_url": "https://github.com/ell-shad/appector/pull/106",
+      "merged_at": "2026-12-28T09:28:57Z",
+      "kind": "chore",
+      "labels": []
+    },
+    {
+      "number": 107,
+      "title": "Keep the Clean up chooser open between cleaners",
+      "html_url": "https://github.com/ell-shad/appector/pull/107",
+      "merged_at": "2026-12-28T09:43:12Z",
+      "kind": "chore",
+      "labels": []
+    },
+    {
+      "number": 108,
+      "title": "Fix the dead details Remove button and add header quick access",
+      "html_url": "https://github.com/ell-shad/appector/pull/108",
+      "merged_at": "2026-12-28T10:11:11Z",
+      "kind": "serious-fix",
+      "labels": []
+    },
+    {
+      "number": 109,
+      "title": "Stream the batch removal live and unblock autoremovable dev packages",
+      "html_url": "https://github.com/ell-shad/appector/pull/109",
+      "merged_at": "2026-12-28T14:31:48Z",
+      "kind": "chore",
+      "labels": []
+    },
+    {
+      "number": 110,
+      "title": "Release v0.7.0",
+      "html_url": "https://github.com/ell-shad/appector/pull/110",
+      "merged_at": "2026-12-30T18:11:28Z",
+      "kind": "release",
+      "labels": []
+    }
+  ]
+}
