@@ -74,6 +74,16 @@
       "labels": [
         "bug"
       ]
+    },
+    {
+      "number": 111,
+      "title": "Add the release register and an automatic weekly release workflow",
+      "html_url": "https://github.com/ell-shad/appector/pull/111",
+      "merged_at": "2026-12-31T05:53:56Z",
+      "kind": "feature",
+      "labels": [
+        "enhancement"
+      ]
     }
   ]
 }
