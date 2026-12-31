@@ -1,7 +1,9 @@
 name: Automatic release
 
 # Weekly decision-maker for cutting a release from the register
-# (.github/release-register.json, written by release-register.yml):
+# (the release-register branch's .github/release-register.json,
+# written by release-register.yml — a branch, because main's ruleset
+# allows no direct pushes):
 #
 #   1. decide  — count the qualifying changes (feature, gui, fix,
 #      serious-fix) merged since the last v* tag and within the last
@@ -72,6 +74,19 @@ jobs:
         id: decide
         run: |
           set -eu
+          # The register lives on the release-register branch: main's
+          # ruleset requires pull requests for every change and has no
+          # bypass actors, so the register workflow cannot push there.
+          # The seed file on main is the fallback before the branch
+          # exists (or when the fetch fails).
+          if git fetch origin refs/heads/release-register 2>/dev/null; then
+            git show FETCH_HEAD:.github/release-register.json \
+              > register-live.json
+            echo "Read the register from the release-register branch."
+          else
+            cp .github/release-register.json register-live.json
+            echo "No register branch yet; using the seed on main."
+          fi
           if last_tag=$(git describe --tags --match 'v*' --abbrev=0 2>/dev/null); then
             last_release=$(git log -1 --format=%cI "$last_tag")
             echo "Last release: $last_tag at $last_release."
@@ -80,6 +95,7 @@ jobs:
             echo "No release tag yet; every register entry counts."
           fi
           python3 scripts/auto_release.py decide \
+            --register register-live.json \
             --last-release-date "$last_release" > decision.json
           cat decision.json
           {

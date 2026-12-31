@@ -49,9 +49,17 @@ provided Actions token; no publishing PAT should be added.
 ### The release register
 
 Every pull request merged into `main` is recorded in
-`.github/release-register.json` by the **Release register** workflow, which
-classifies it from its labels first and its title second
-(`scripts/auto_release.py classify`):
+`.github/release-register.json` on the **`release-register` branch** by the
+**Release register** workflow, which classifies it from its labels first and
+its title second (`scripts/auto_release.py classify`):
+
+> Why a branch: the repository's *Project main* ruleset requires every
+> change on `main` to arrive through a pull request and has no bypass
+> actors — a workflow appending one JSON line per merge could never push
+> there. The ruleset covers only `refs/heads/main`, so the register
+> accumulates on its own branch; `main` keeps the seed file (the history
+> before the register existed) as the fallback a first run reads when the
+> branch does not exist yet.
 
 | Kind          | From                                                     | Counts toward a release |
 | ------------- | -------------------------------------------------------- | ----------------------- |
@@ -66,7 +74,9 @@ classifies it from its labels first and its title second
 Label pull requests before merging them: classification decides whether the
 automatic release counts the change, and an unrecognised title is a `chore`
 that never counts. The workflow also applies the matching label to the merged
-pull request so the classification stays visible.
+pull request so the classification stays visible. If a record run fails,
+re-run it — or dispatch the workflow with the pull request's number, title
+and merged-at — and the idempotent append backfills the entry.
 
 ### Automatic releases
 
